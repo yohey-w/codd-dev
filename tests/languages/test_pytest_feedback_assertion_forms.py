@@ -117,13 +117,15 @@ def test_y6_comprehension_only_shadows_reads_in_its_scope():
     before = "assert [item.check() for item in make()] == expected"
     after = "item = make()\nassert [item.check() for item in item] == expected"
     assert preserves(after, after)
-    assert preserves(before, after)
+    # The comprehension also binds `item`, so the outer name is not bound once (G4).
+    assert not preserves(before, after)
     assert not preserves(after, after.replace("item.check()", "widen(item).check()"))
     assert not preserves(before.replace("item.check()", "make().check()"), after)
 
 
 def test_lambda_default_uses_external_binding_but_body_uses_parameter():
-    assert preserves(
+    # The lambda parameter also binds `item`, and names inside a lambda are not replaced (G4, G5).
+    assert not preserves(
         "assert evaluate(lambda item=make(): item.check())",
         "item = make()\nassert evaluate(lambda item=item: item.check())",
     )
@@ -183,8 +185,9 @@ for item in items:
         assert item.check()
     assert item.check()
 """
-    assert assertion_counts(body) == ((1, 2, 2), 3)
-    assert preserves(body, "assert a.check()\nassert b.check()")
+    # The nested function also binds `item`, so the loop is not expanded (G4).
+    assert assertion_counts(body) == ((1, 2, 2), 2)
+    assert not preserves(body, "assert a.check()\nassert b.check()")
 
 
 def test_y9_expanded_count_is_unavailable_for_unreadable_or_unsupported_files():
@@ -212,8 +215,8 @@ def test_y10_expand_local_assignment_through_loop_target():
     ],
     ids=["changed", "added", "removed"],
 )
-def test_y12_accept_message_only_changes(before, after):
-    assert preserves(before, after)
+def test_y12_reject_message_only_changes(before, after):
+    assert not preserves(before, after)
 
 
 def test_y12_reject_weakened_expression_with_unchanged_message():
