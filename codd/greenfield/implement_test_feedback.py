@@ -673,7 +673,17 @@ class _Feedback:
             new_tests, new_asserts, new_disabled = new_metrics
             old_markers = _markers(rel, old_bytes)
             new_markers = _markers(rel, new_bytes)
-            if new_tests < old_tests or new_asserts < old_asserts or old_markers - new_markers:
+            assertions_decreased = new_asserts < old_asserts
+            if assertions_decreased:
+                expanded_count = getattr(self.adapter, "expanded_assertion_count", None)
+                if expanded_count is not None:
+                    old_copies, new_copies = (
+                        expanded_count(rel, content, callable_assertions=self.callable_assertions)
+                        for content in (old_bytes, new_bytes)
+                    )
+                    if old_copies is not None and new_copies is not None:
+                        assertions_decreased = new_copies < old_copies
+            if new_tests < old_tests or assertions_decreased or old_markers - new_markers:
                 return f"test functions, assertions or coverage markers decreased in {rel}"
             if new_disabled > old_disabled:
                 return f"skip/xfail increased in {rel}"

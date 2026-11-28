@@ -8,12 +8,18 @@ import os
 import shutil
 from collections import Counter, defaultdict
 from collections.abc import Collection
+from copy import copy
 from dataclasses import dataclass
+from itertools import chain, product
+from math import prod
 from pathlib import Path
 from shlex import quote
 
 
 _PROBE = Path(__file__).with_name("_pytest_feedback_probe.py")
+_MAX_ASSERTION_COPIES = 256
+_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+_SCOPES = (*_FUNCTIONS, ast.ClassDef, ast.Lambda)
 
 
 @dataclass(frozen=True)
@@ -122,10 +128,27 @@ class PytestFeedbackAdapter:
         assertions = _assertion_nodes(nodes, nodes, callable_assertions)
         return len(functions), sum(1 for _ in assertions), disabled
 
+    def expanded_assertion_count(
+        self, path: str, content: bytes, *, callable_assertions: Collection[str],
+    ) -> int | None:
+        """Count assertion copies after expanding eligible loops in the file."""
+        from codd.vb_marker_authenticity import PythonTestBlockProfile
+
+        if not PythonTestBlockProfile().handles_file(path):
+            return None
+        try:
+            tree = ast.parse(content, filename=path)
+        except (SyntaxError, ValueError):
+            return None
+        nodes = list(ast.walk(tree))
+        assertions = _assertion_nodes(nodes, nodes, callable_assertions)
+        expansions = _AssertionExpansions(nodes)
+        return sum(expansions.for_assertion(node)[0] for node in assertions)
+
     def preserves_case_assertions(
         self, path: str, case: str, before: bytes, after: bytes, *, callable_assertions: Collection[str],
     ) -> bool:
-        """Compare direct assertions for the collected test, ignoring source positions."""
+        """Match each assertion in the collected test to a distinct candidate assertion."""
         from codd.vb_marker_authenticity import PythonTestBlockProfile
 
         if not PythonTestBlockProfile().handles_file(path):
@@ -142,27 +165,238 @@ class PytestFeedbackAdapter:
 
         def assertions(tree):
             body = tree.body
-            kinds_by_name = [ast.ClassDef] * (len(names) - 1) + [(ast.FunctionDef, ast.AsyncFunctionDef)]
+            kinds_by_name = [ast.ClassDef] * (len(names) - 1) + [_FUNCTIONS]
             for name, kinds in zip(names, kinds_by_name):
                 definition = next((node for node in reversed(body) if isinstance(node, kinds) and node.name == name), None)
                 if definition is None:
-                    return Counter()
+                    return []
                 body = definition.body
-            return Counter(ast.dump(node) for node in _assertion_nodes(
-                list(_test_body_nodes(body)), ast.walk(tree), callable_assertions,
-            ))
+            nodes = list(ast.walk(tree))
+            expansions = _AssertionExpansions(nodes)
+            return [
+                forms
+                for node in _assertion_nodes(list(_test_body_nodes(body)), nodes, callable_assertions)
+                for forms in _assertion_forms(node, expansions)
+            ]
 
-        return not (assertions(old_tree) - assertions(new_tree))
+        return _match_assertions(assertions(old_tree), assertions(new_tree))
 
 
 def _test_body_nodes(body):
     pending = list(body)
     while pending:
         node = pending.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+        if isinstance(node, _SCOPES):
             continue
         yield node
         pending.extend(ast.iter_child_nodes(node))
+
+
+def _stored_names(target):
+    return (node for node in ast.walk(target) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store))
+
+
+def _bound_names(nodes):
+    comprehension_targets = {
+        name for node in nodes if isinstance(node, ast.comprehension) for name in _stored_names(node.target)
+    }
+    for node in nodes:
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node not in comprehension_targets:
+            yield node.id
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            yield from (alias.asname or alias.name.partition(".")[0] for alias in node.names)
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name is not None:
+            yield node.name
+        elif isinstance(node, ast.MatchMapping) and node.rest is not None:
+            yield node.rest
+
+
+def _argument_names(arguments):
+    return (node.arg for node in ast.iter_child_nodes(arguments) if isinstance(node, ast.arg))
+
+
+def _single_assignments(function):
+    nodes = list(_test_body_nodes(function.body))
+    counts = Counter(_bound_names(nodes))
+    counts.update(_argument_names(function.args))
+    for node in nodes:
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            counts.update(node.names)
+    return {
+        node.targets[0].id: node.value
+        for node in nodes
+        if isinstance(node, ast.Assign) and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name) and counts[node.targets[0].id] == 1
+    }
+
+
+def _loop_values(loop, assignments):
+    if loop.orelse or not isinstance(loop.target, ast.Name):
+        return None
+    iterable = loop.iter
+    if isinstance(iterable, ast.Name):
+        iterable = assignments.get(iterable.id)
+    if not isinstance(iterable, (ast.Tuple, ast.List)) or any(isinstance(item, ast.Starred) for item in iterable.elts):
+        return None
+    if loop.target.id in _bound_names(list(_test_body_nodes(loop.body))):
+        return None
+    return iterable.elts
+
+
+class _AssertionExpansions:
+    def __init__(self, nodes):
+        self.parents = {child: parent for parent in nodes for child in ast.iter_child_nodes(parent)}
+        self.assignments = {}
+        self.loop_values = {}
+
+    def for_assertion(self, node):
+        """Return the copy count, enclosing loop bindings, and single assignments."""
+        enclosing_loops = []
+        child = node
+        while (parent := self.parents.get(child)) is not None:
+            if isinstance(parent, _SCOPES):
+                if isinstance(parent, _FUNCTIONS) and child in parent.body:
+                    break
+                return 1, [], {}
+            if isinstance(parent, ast.For) and child in parent.body:
+                enclosing_loops.append(parent)
+            child = parent
+        else:
+            return 1, [], {}
+
+        if parent not in self.assignments:
+            self.assignments[parent] = _single_assignments(parent)
+        assignments = self.assignments[parent]
+        loops = []
+        for loop in reversed(enclosing_loops):
+            if loop not in self.loop_values:
+                self.loop_values[loop] = _loop_values(loop, assignments)
+            values = self.loop_values[loop]
+            if values is not None:
+                loops.append((loop.target.id, values))
+        count = prod(len(values) for _, values in loops)
+        if count > _MAX_ASSERTION_COPIES:
+            return 1, [], assignments
+        return count, loops, assignments
+
+
+class _SubstituteNames(ast.NodeTransformer):
+    """Substitute loads while keeping the input tree available for other copies."""
+
+    def __init__(self, bindings, *, recursive=False):
+        self.bindings = bindings
+        self.recursive = recursive
+        self.shadowed = set()
+        self.expanding = set()
+
+    def generic_visit(self, node):
+        return self._visit_fields(node)
+
+    def _visit_fields(self, node, **replacements):
+        result = copy(node)
+        for field, value in ast.iter_fields(node):
+            if field in replacements:
+                setattr(result, field, replacements[field])
+            elif isinstance(value, ast.AST):
+                setattr(result, field, self.visit(value))
+            elif isinstance(value, list):
+                setattr(result, field, [self.visit(item) if isinstance(item, ast.AST) else item for item in value])
+        return result
+
+    def visit_Name(self, node):
+        if not isinstance(node.ctx, ast.Load) or node.id in self.shadowed or node.id in self.expanding:
+            return node
+        value = self.bindings.get(node.id)
+        if value is None:
+            return node
+        if not self.recursive:
+            return value
+
+        # The assignment's expression is outside scopes introduced at the use site.
+        shadowed, self.shadowed = self.shadowed, set()
+        self.expanding.add(node.id)
+        try:
+            return self.visit(value)
+        finally:
+            self.expanding.remove(node.id)
+            self.shadowed = shadowed
+
+    def visit_Lambda(self, node):
+        result = copy(node)
+        result.args = self.visit(node.args)
+        locals_ = set(_argument_names(node.args))
+        locals_.update(_bound_names(list(_test_body_nodes([node.body]))))
+        shadowed = self.shadowed
+        self.shadowed = shadowed | locals_
+        result.body = self.visit(node.body)
+        self.shadowed = shadowed
+        return result
+
+    def _visit_comprehension(self, node):
+        # Only the first iterable runs outside the comprehension's scope.
+        first, *rest = node.generators
+        first_iterable = self.visit(first.iter)
+        locals_ = {name.id for generator in node.generators for name in _stored_names(generator.target)}
+        shadowed = self.shadowed
+        self.shadowed = shadowed | locals_
+        generators = [self._visit_fields(first, iter=first_iterable), *(self.visit(gen) for gen in rest)]
+        result = self._visit_fields(node, generators=generators)
+        self.shadowed = shadowed
+        return result
+
+    visit_ListComp = visit_SetComp = visit_DictComp = visit_GeneratorExp = _visit_comprehension
+
+
+def _assertion_forms(node, expansions):
+    _, loops, assignments = expansions.for_assertion(node)
+    if isinstance(node, ast.Assert):
+        node = ast.Assert(test=node.test, msg=None)
+    for elements in product(*(values for _, values in loops)):
+        loop_bindings = {name: element for (name, _), element in zip(loops, elements)}
+        bindings = {}
+        for name, element in loop_bindings.items():
+            bindings[name] = _SubstituteNames(bindings).visit(element) if bindings else element
+        assertion = _SubstituteNames(bindings).visit(node) if bindings else node
+        forms = {ast.dump(assertion)}
+        if assignments or loop_bindings:
+            forms.add(ast.dump(_SubstituteNames(assignments | loop_bindings, recursive=True).visit(node)))
+        yield forms
+
+
+def _match_assertions(before, after):
+    if len(before) > len(after):
+        return False
+    by_form = defaultdict(list)
+    for candidate, forms in enumerate(after):
+        for form in forms:
+            by_form[form].append(candidate)
+
+    owners = {}
+    matches = {}
+    for original in range(len(before)):
+        # Search for an unused candidate, allowing earlier matches to move.
+        pending = [original]
+        reached_from = {}
+        for current in pending:
+            candidates = chain.from_iterable(by_form.get(form, ()) for form in before[current])
+            for candidate in candidates:
+                if candidate in reached_from:
+                    continue
+                reached_from[candidate] = current
+                if candidate not in owners:
+                    break
+                pending.append(owners[candidate])
+            else:
+                continue
+            break
+        else:
+            return False
+
+        while candidate is not None:
+            current = reached_from[candidate]
+            owners[candidate] = current
+            candidate, matches[current] = matches.get(current), candidate
+    return True
 
 
 def _assertion_nodes(nodes, alias_nodes, callable_assertions):
