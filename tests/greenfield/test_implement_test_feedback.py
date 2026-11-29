@@ -375,6 +375,7 @@ def test_candidate_rejection_restores_bytes(project_factory, mode):
     ("missing", "external import"),
     ("permission", "denied access"),
     ("connection", "denied access"),
+    ("address", "denied access"),
     ("executable", "test executable unavailable"),
     ("provision", "missing fixture asset"),
     ("timeout", "exceeded"),
@@ -385,6 +386,7 @@ def test_environment_failure_skips_feedback(project_factory, change, reason):
         "missing": "def test_environment():\n    import no_such_feedback_fixture_dependency\n",
         "permission": "def test_environment():\n    raise PermissionError('fixture blocked')\n",
         "connection": "def test_environment():\n    raise ConnectionRefusedError('fixture offline')\n",
+        "address": "import errno\ndef test_environment():\n    raise OSError(errno.EADDRINUSE, 'fixture port taken')\n",
         "executable": "import subprocess\ndef test_environment():\n    subprocess.run(['/fixture-not-present'])\n",
     }
     command = shlex.join((sys.executable, "-c", "import time; time.sleep(2)")) if change == "timeout" else None
@@ -401,6 +403,26 @@ def test_environment_failure_skips_feedback(project_factory, change, reason):
     assert "feedback case" not in trace.read_text()
     assert any("skipped" in line and reason in line for line in stdout)
     assert "verify" in trace.read_text().splitlines()
+
+
+def test_tls_library_error_code_is_not_an_environment_failure(project_factory):
+    # ssl.SSLError keeps the TLS library's code in errno. Its general code is 1,
+    # the value of EPERM, so a failed certificate check looked like denied access.
+    trailer = (
+        "import ssl\n"
+        "def test_tls_fixture():\n"
+        "    error = ssl.SSLCertVerificationError(1, '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed')\n"
+        "    assert error.errno == 1\n"
+        "    raise RuntimeError('fixture could not connect') from error\n"
+    )
+    pipeline, root, trace, stdout = project_factory(initial={"case": {TEST_FILE: TESTS + "\n" + trailer}})
+    result = pipeline.run(root)
+    assert result.status == "success", result.error
+    state = feedback(root)
+    assert "skipped" not in state
+    assert "skipped" not in state["rounds"][0]
+    assert not any("denied access" in line for line in stdout)
+    assert "feedback case" in trace.read_text()
 
 
 def test_resume_restores_interrupted_candidate_without_returning_it_again(project_factory, monkeypatch):

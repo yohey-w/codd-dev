@@ -15,6 +15,11 @@ from pathlib import Path
 
 import pytest
 
+try:
+    from ssl import SSLError as _TLS_LIBRARY_ERROR
+except ImportError:  # An interpreter built without TLS support.
+    _TLS_LIBRARY_ERROR = ()
+
 
 _ENVIRONMENT_ERRNOS = {
     errno.EACCES, errno.EPERM, errno.ECONNREFUSED, errno.ECONNRESET,
@@ -257,7 +262,9 @@ class _Probe:
             if not isinstance(exc, AssertionError) and _ENVIRONMENT_DIAGNOSTIC.search(str(exc)):
                 return f"test environment denied access: {exc}"
             if isinstance(exc, OSError):
-                if exc.errno in _ENVIRONMENT_ERRNOS:
+                # A TLS library error stores the library's own code in errno, not
+                # an OS error number. Its general code has the same value as EPERM.
+                if not isinstance(exc, _TLS_LIBRARY_ERROR) and exc.errno in _ENVIRONMENT_ERRNOS:
                     return f"test environment denied access: {exc}"
                 if isinstance(exc, FileNotFoundError):
                     tb = exc.__traceback__
