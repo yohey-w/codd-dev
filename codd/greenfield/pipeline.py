@@ -116,6 +116,7 @@ if TYPE_CHECKING:
     from codd.greenfield.implement_test_feedback import DeclaredOutputs
     from codd.languages.adapters.implement_oracle import PreparedTestExecutable
     from codd.planner import PlanInitResult
+    from codd.repair.verify_runner import VerificationResult
 
 
 SESSION_FILENAME = "greenfield_session.yaml"
@@ -3449,7 +3450,13 @@ class GreenfieldPipeline:
         # profile realizer registry — never a language-name branch).
         self._provision_env(project_root)
 
-        runner = self.verify_runner or _default_verify_runner
+        runner = self.verify_runner
+        if runner is None:
+            record.pop("verification_warnings", None)
+            runner = partial(
+                _default_verify_runner,
+                record_flake=lambda message: record.setdefault("verification_warnings", []).append(message),
+            )
         detail = str(
             runner(
                 project_root,
@@ -5546,17 +5553,101 @@ def _format_verify_failure_lines(failures) -> list[str]:
     return out
 
 
+_MAX_VERIFY_RESTARTS = 2
+
+
+def _passed_runtime_checks(result: Any) -> set[str]:
+    """Per-node checks that ran and passed in this verification, by node or command."""
+    passed: set[str] = set()
+    for item in getattr(result, "runtime_results", None) or []:
+        get = item.get if isinstance(item, Mapping) else lambda key, _item=item: getattr(_item, key, None)
+        if get("passed") is True and not get("skipped"):
+            passed.add(str(get("node_id") or get("command") or ""))
+    return passed
+
+
+class _VerifyStageRuns:
+    """Share the verification restart and fresh post-repair budgets across the stage."""
+
+    def __init__(
+        self,
+        project_root: Path,
+        echo: Callable[[str], None],
+        record_flake: Callable[[str], None] | None = None,
+    ) -> None:
+        self.project_root = project_root
+        self.echo = echo
+        self.record_flake = record_flake
+        self._restarts_left = _MAX_VERIFY_RESTARTS
+        self._post_repair_retry_used = False
+
+    def verify(self) -> VerificationResult:
+        from codd.repair.verify_runner import rerun_verification_tests, run_standalone_verify
+
+        flaky_result = None
+        flaky_checks: set[str] = set()
+        while True:
+            result = run_standalone_verify(self.project_root)
+            if result.passed and flaky_checks - _passed_runtime_checks(result):
+                # The restarted run did not execute a check that failed before
+                # (for example, it was skipped at the total time limit). A pass
+                # that omits it certifies nothing, so keep the failed result.
+                return flaky_result
+            if result.passed or not self._restarts_left or not result.failures:
+                return result
+            if any(
+                failure.source != "verification_test_runtime"
+                or failure.details.get("failure_class") == "environment_build_error"
+                or not str(failure.details.get("command") or "").strip()
+                for failure in result.failures
+            ):
+                return result
+            if not rerun_verification_tests(self.project_root, result.failures):
+                return result
+
+            flaky_result = result
+            for failure in result.failures:
+                node = failure.details.get("node_id") or failure.details["command"]
+                flaky_checks.add(str(node))
+                message = f"flaky verification: {node} failed initially but passed on rerun"
+                result.warnings.append(message)
+                self.echo(f"[greenfield] {message}; restarting full verification")
+                if self.record_flake is not None:
+                    self.record_flake(message)
+            self._restarts_left -= 1
+
+    def repair(self, seed: VerificationResult, run_repair: Callable[[Any], Any]) -> Any:
+        while True:
+            outcome = run_repair(seed)
+            if outcome.status != "REPAIR_SUCCESS":
+                return outcome
+            # Certify with a fresh full run on the repaired state, independently
+            # of the verification inside the repair loop.
+            seed = self.verify()
+            if seed.passed:
+                _certify_verify_executed(self.project_root, seed)
+                return outcome
+            if self._post_repair_retry_used:
+                raise StageError(
+                    "automatic repair reported success but a fresh verification failed "
+                    f"({len(seed.failures)} failure(s))"
+                )
+            self._post_repair_retry_used = True
+            self.echo("[greenfield] fresh verification failed after automatic repair; retrying repair")
+
+
 def _default_verify_runner(
     project_root: Path,
     *,
     ai_command: str | None,
     max_repair_attempts: int,
     echo: Callable[[str], None],
+    record_flake: Callable[[str], None] | None = None,
 ) -> str:
     """``codd verify --auto-repair --max-attempts N --repair-mode automatic``."""
-    from codd.repair.verify_runner import run_standalone_verify
 
-    result = run_standalone_verify(project_root)
+    verification = _VerifyStageRuns(project_root, echo, record_flake)
+    result = verification.verify()
     if result.passed:
         return _certify_verify_executed(project_root, result)
 
@@ -5577,13 +5668,6 @@ def _default_verify_runner(
         dag = build_dag(project_root)
     except (FileNotFoundError, ValueError):
         dag = DAG()
-    failure = result.failure or VerificationFailureReport(
-        check_name="verify",
-        failed_nodes=[],
-        error_messages=[item.message for item in result.failures],
-        dag_snapshot={},
-        timestamp=_utc_now(),
-    )
     loop_config = RepairLoopConfig(
         max_attempts=max(1, int(max_repair_attempts)),
         approval_mode=str(repair_section.get("approval_mode") or "auto"),  # type: ignore[arg-type]
@@ -5598,6 +5682,7 @@ def _default_verify_runner(
         # autopilot dies at REPAIR_FAILED instead of self-healing.
         codd_yaml=config,
     )
+
     def _run_repair(seed_result: Any) -> Any:
         seed_failure = seed_result.failure or VerificationFailureReport(
             check_name="verify",
@@ -5609,16 +5694,13 @@ def _default_verify_runner(
         return RepairLoop(loop_config, project_root).run(
             seed_failure,
             dag,
-            verify_callable=lambda: run_standalone_verify(project_root),
+            # Confirm per-node failures inside the loop too, so a flaky check is
+            # re-verified instead of being handed to the repair engine.
+            verify_callable=verification.verify,
             initial_verify_result=seed_result,
         )
 
-    outcome = RepairLoop(loop_config, project_root).run(
-        failure,
-        dag,
-        verify_callable=lambda: run_standalone_verify(project_root),
-        initial_verify_result=result,
-    )
+    outcome = verification.repair(result, _run_repair)
     if outcome.status != "REPAIR_SUCCESS":
         # F7 — impl-blind test RE-DERIVATION intercept. When repair dead-ended on a
         # DEFECTIVE test transcription (a scope-guard block whose offenders were all
@@ -5630,7 +5712,8 @@ def _default_verify_runner(
         # keeps surfacing FRESH blocked tests for DISTINCT tasks (the per-task budget
         # bounds it → no oscillation) before the honest terminal.
         rederived = _drive_test_rederivation(
-            project_root, outcome, config, ai_command, echo, run_repair=_run_repair
+            project_root, outcome, config, ai_command, echo,
+            run_repair=_run_repair, verification=verification,
         )
         if rederived is not None:
             return rederived
@@ -5638,17 +5721,6 @@ def _default_verify_runner(
             f"verification failed and automatic repair ended with {outcome.status} "
             f"(history: {outcome.history_session_dir})"
         )
-    # Repair declared success from its own verify_callable; re-run standalone
-    # verify once so the executed-anything honesty gate also covers the
-    # post-repair state (a repair that fixed the DAG but left the build with
-    # nothing executable must not be certified either).
-    final = run_standalone_verify(project_root)
-    if not final.passed:
-        raise StageError(
-            f"automatic repair reported success but a fresh verification failed "
-            f"({len(final.failures)} failure(s))"
-        )
-    _certify_verify_executed(project_root, final)
     return f"verification passed after automatic repair ({len(outcome.attempts)} attempt(s))"
 
 
@@ -5660,6 +5732,7 @@ def _drive_test_rederivation(
     echo: Callable[[str], None],
     *,
     run_repair: Callable[[Any], Any],
+    verification: _VerifyStageRuns | None = None,
 ) -> str | None:
     """F7 route — re-derive blocked test transcription(s), then fresh-verify + certify.
 
@@ -5688,10 +5761,11 @@ def _drive_test_rederivation(
         run_test_rederivation,
     )
     from codd.implementer import implement_tasks
-    from codd.repair.verify_runner import run_standalone_verify
 
     if not rederivation_enabled(config) or not blocked_test_paths(outcome):
         return None
+    if verification is None:
+        verification = _VerifyStageRuns(project_root, echo)
 
     try:
         tasks = _default_task_lister(project_root)
@@ -5759,7 +5833,7 @@ def _drive_test_rederivation(
             config=config,
             tasks=tasks,
             implement_runner=_implement_runner,
-            verify=lambda: run_standalone_verify(project_root),
+            verify=verification.verify,
             echo=echo,
             budget_used=budget_used,
             history_session_dir=getattr(outcome, "history_session_dir", None),
@@ -5771,7 +5845,7 @@ def _drive_test_rederivation(
             # GREEN only via fresh verify; re-run standalone once more so the
             # executed-anything honesty gate also covers the re-derived state
             # (pipeline.py:4608-4614 re-check parity).
-            final = run_standalone_verify(project_root)
+            final = verification.verify()
             if not final.passed:
                 raise StageError(
                     "test re-derivation reported green but a fresh verification failed "
@@ -5804,19 +5878,12 @@ def _drive_test_rederivation(
         any_ran = True
         # RED after re-derivation. A fresh verify (a re-derivation may already be
         # green even though the outcome carried RED), else a follow-up repair.
-        result2 = run_standalone_verify(project_root)
+        result2 = verification.verify()
         if result2.passed:
             _certify_verify_executed(project_root, result2)
             return "verification passed after impl-blind test re-derivation"
-        followup = run_repair(result2)
+        followup = verification.repair(result2, run_repair)
         if followup.status == "REPAIR_SUCCESS":
-            final = run_standalone_verify(project_root)
-            if not final.passed:
-                raise StageError(
-                    "automatic repair reported success but a fresh verification failed "
-                    f"({len(final.failures)} failure(s))"
-                )
-            _certify_verify_executed(project_root, final)
             return "verification passed after test re-derivation + repair"
 
         # FIXPOINT: does the follow-up name FRESH blocked test(s)? If so, re-enter
