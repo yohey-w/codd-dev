@@ -117,14 +117,13 @@ def test_y6_comprehension_only_shadows_reads_in_its_scope():
     before = "assert [item.check() for item in make()] == expected"
     after = "item = make()\nassert [item.check() for item in item] == expected"
     assert preserves(after, after)
-    # The comprehension also binds `item`, so the outer name is not bound once (G4).
-    assert not preserves(before, after)
+    assert preserves(before, after)
     assert not preserves(after, after.replace("item.check()", "widen(item).check()"))
     assert not preserves(before.replace("item.check()", "make().check()"), after)
 
 
 def test_lambda_default_uses_external_binding_but_body_uses_parameter():
-    # The lambda parameter also binds `item`, and names inside a lambda are not replaced (G4, G5).
+    # Names inside the lambda, including its default expression, are not replaced (G5).
     assert not preserves(
         "assert evaluate(lambda item=make(): item.check())",
         "item = make()\nassert evaluate(lambda item=item: item.check())",
@@ -138,43 +137,61 @@ def test_nested_loop_values_use_outer_targets():
     )
 
 
-def assertion_counts(body, *, callable_assertions=()):
+def written_metrics(body, *, callable_assertions=()):
     content = b"@mark.skip\n" + source(body) + b"\ndef helper():\n    mark.xfail()\n"
-    return (
-        ADAPTER.test_metrics(PATH, content, callable_assertions=callable_assertions),
-        ADAPTER.expanded_assertion_count(PATH, content, callable_assertions=callable_assertions),
+    return ADAPTER.test_metrics(PATH, content, callable_assertions=callable_assertions)
+
+
+def preserves_file(before, after, *, callable_assertions=()):
+    return ADAPTER.preserves_file_assertions(
+        PATH, source(before), source(after), callable_assertions=callable_assertions,
     )
 
 
 @pytest.mark.parametrize("setup, subjects", [("", "(a, b, c)"), ("subjects = [a, b, c]\n", "subjects")])
-def test_y9_assertion_count_survives_grouping(setup, subjects):
+def test_y9_file_assertions_survive_grouping(setup, subjects):
     bundled = THREE_SUBJECTS + setup + f"for item in {subjects}:\n    assert item.check()"
-    assert assertion_counts(THREE_ASSERTIONS) == ((1, 3, 2), 3)
-    assert assertion_counts(bundled) == ((1, 1, 2), 3)
+    assert written_metrics(THREE_ASSERTIONS) == (1, 3, 2)
+    assert written_metrics(bundled) == (1, 1, 2)
+    assert preserves_file(THREE_ASSERTIONS, bundled)
+    assert preserves_file(bundled, THREE_ASSERTIONS)
 
 
 @pytest.mark.parametrize(
-    "body",
+    "body, assertion",
     [
-        "for item in (a, b):\n    item = widen(item)\n    assert item.check()",
-        "for item in make_items():\n    assert item.check()",
-        "for item in (a, b):\n    assert item.check()\nelse:\n    pass",
-        "for item in (a, *others):\n    assert item.check()",
-        "for left, right in [(a, b), (c, d)]:\n    assert check(left, right)",
-        "items = (a, b)\nitems = (c, d)\nfor item in items:\n    assert item.check()",
-        nested_loop(17, 16),
+        ("for item in (a, b):\n    item = widen(item)\n    assert item.check()", "assert item.check()"),
+        ("for item in make_items():\n    assert item.check()", "assert item.check()"),
+        ("for item in (a, b):\n    assert item.check()\nelse:\n    pass", "assert item.check()"),
+        ("for item in (a, *others):\n    assert item.check()", "assert item.check()"),
+        ("for left, right in [(a, b), (c, d)]:\n    assert check(left, right)", "assert check(left, right)"),
+        ("items = (a, b)\nitems = (c, d)\nfor item in items:\n    assert item.check()", "assert item.check()"),
+        (nested_loop(17, 16), "assert check(x, y)"),
     ],
 )
-def test_y9_ineligible_loops_count_as_written(body):
-    assert assertion_counts(body) == ((1, 1, 2), 1)
+def test_y9_ineligible_loops_match_as_written(body, assertion):
+    assert written_metrics(body) == (1, 1, 2)
+    assert preserves_file(assertion, body)
+    assert not preserves_file(f"{assertion}\n{assertion}", body)
 
 
-def test_y9_nested_loop_counts_and_configured_assertions():
+def test_y9_nested_loop_copies_and_configured_assertions():
     body = "for x in [a, b]:\n    for y in [c, d, e]:\n        compare(x, y)"
-    assert assertion_counts(body, callable_assertions=("compare",)) == ((1, 1, 2), 6)
-    assert assertion_counts(body) == ((1, 0, 2), 0)
-    assert assertion_counts(nested_loop(16, 16)) == ((1, 1, 2), 256)
-    assert assertion_counts("for item in []:\n    assert item.check()") == ((1, 1, 2), 0)
+    unrolled = "\n".join(f"compare({x}, {y})" for x in "ab" for y in "cde")
+    assert written_metrics(body, callable_assertions=("compare",)) == (1, 1, 2)
+    assert written_metrics(body) == (1, 0, 2)
+    assert preserves_file(unrolled, body, callable_assertions=("compare",))
+    assert not preserves_file(f"{unrolled}\ncompare(a, c)", body, callable_assertions=("compare",))
+
+    capped = nested_loop(16, 16)
+    assert written_metrics(capped) == (1, 1, 2)
+    assert preserves_file("assert check(first(), second())\n" * 256, capped)
+    assert not preserves_file("assert check(first(), second())\n" * 257, capped)
+
+    empty = "for item in []:\n    assert item.check()"
+    assert written_metrics(empty) == (1, 1, 2)
+    assert preserves_file(empty, "pass")
+    assert not preserves_file("assert item.check()", empty)
 
 
 def test_y9_assertions_keep_their_own_function_scope():
@@ -186,13 +203,18 @@ for item in items:
     assert item.check()
 """
     # The nested function also binds `item`, so the loop is not expanded (G4).
-    assert assertion_counts(body) == ((1, 2, 2), 2)
+    assert written_metrics(body) == (1, 2, 2)
+    assert preserves_file("assert item.check()\n" * 2, body)
+    assert not preserves_file("assert item.check()\n" * 3, body)
     assert not preserves(body, "assert a.check()\nassert b.check()")
 
 
-def test_y9_expanded_count_is_unavailable_for_unreadable_or_unsupported_files():
-    assert ADAPTER.expanded_assertion_count(PATH, b"def test_subject(", callable_assertions=()) is None
-    assert ADAPTER.expanded_assertion_count("checks/observer.txt", source("assert ok()"), callable_assertions=()) is None
+def test_file_matching_rejects_unreadable_or_unsupported_files():
+    valid = source("assert ok()")
+    invalid = b"def test_subject("
+    assert not ADAPTER.preserves_file_assertions(PATH, valid, invalid, callable_assertions=())
+    assert not ADAPTER.preserves_file_assertions(PATH, invalid, valid, callable_assertions=())
+    assert not ADAPTER.preserves_file_assertions("checks/observer.txt", valid, valid, callable_assertions=())
 
 
 def test_y10_expand_local_assignment_through_loop_target():

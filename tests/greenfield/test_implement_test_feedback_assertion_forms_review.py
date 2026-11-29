@@ -21,8 +21,10 @@ def preserves(before, after, *, args="", calls=()):
     )
 
 
-def expanded_count(body, *, args=""):
-    return ADAPTER.expanded_assertion_count(TEST, source(body, args).encode(), callable_assertions=())
+def preserves_file(before, after, *, args=""):
+    return ADAPTER.preserves_file_assertions(
+        TEST, source(before, args).encode(), source(after, args).encode(), callable_assertions=(),
+    )
 
 
 @pytest.mark.parametrize("binding", [
@@ -33,14 +35,14 @@ def expanded_count(body, *, args=""):
     "@register(subject := fallback)\ndef helper():\n    pass",
     "def helper(subject):\n    return subject",
     "def helper():\n    subject = fallback",
-    "observations = [subject for subject in samples]",
+    "observations = [(subject := sample) for sample in samples]",
 ])
 def test_y13_nested_bindings_prevent_single_assignment_expansion(binding):
     candidate = f"subject = make()\n{binding}\nassert check(subject)"
     assert not preserves("assert check(make())", candidate)
 
 
-def test_y13_nested_definition_prevents_loop_expansion_and_copy_count():
+def test_y13_nested_definition_prevents_loop_expansion_in_case_and_file():
     original = 'assert make("one")()\nassert make("two")()'
     candidate = (
         'for item in (make("one"), make("two")):\n'
@@ -49,7 +51,8 @@ def test_y13_nested_definition_prevents_loop_expansion_and_copy_count():
         '    assert item()'
     )
     assert not preserves(original, candidate)
-    assert expanded_count(candidate) == 1
+    assert preserves_file("assert item()", candidate)
+    assert not preserves_file("assert item()\nassert item()", candidate)
 
 
 @pytest.mark.parametrize("expression", [
@@ -73,8 +76,8 @@ def test_comprehension_substitution_reaches_only_the_first_iterable():
     )
 
 
-@pytest.mark.parametrize("args, copies", [("inner", 1), ("", 2)])
-def test_y13_inner_targets_do_not_replace_names_in_outer_iterables(args, copies):
+@pytest.mark.parametrize("args", ["inner", ""])
+def test_y13_inner_targets_do_not_replace_names_in_outer_iterables(args):
     original = 'assert check(make("one"))\nassert check(make("two"))'
     candidate = (
         'for captured in (inner,):\n'
@@ -82,7 +85,8 @@ def test_y13_inner_targets_do_not_replace_names_in_outer_iterables(args, copies)
         '        assert check(captured)'
     )
     assert not preserves(original, candidate, args=args)
-    assert expanded_count(candidate, args=args) == copies
+    assert preserves_file("assert check(inner)", candidate, args=args)
+    assert not preserves_file("assert check(inner)\nassert check(inner)", candidate, args=args)
 
 
 def test_loop_target_does_not_expand_an_assignment_outside_its_body():
@@ -120,7 +124,7 @@ def test_y13_long_alias_chain_allows_unrelated_edits():
     bindings = "\n".join(["alias0 = make()", *(f"alias{i} = alias{i - 1}" for i in range(1, 1101))])
     original = bindings + "\nassert alias1100.check()"
     assert preserves(original, original + "\nnote = 'diagnostic'")
-    assert expanded_count(original) == 1
+    assert preserves_file(original, original + "\nnote = 'diagnostic'")
     assert preserves("assert make().check()", bindings + "\nassert alias63.check()")
     assert not preserves("assert make().check()", bindings + "\nassert alias64.check()")
 
@@ -133,9 +137,9 @@ def test_deep_tree_fallback_compares_written_assertion_multiplicity():
     assert not preserves(original, f"reference = make()\n{assertion}")
 
 
-def test_expanded_count_is_unavailable_if_copy_calculation_recurses(monkeypatch):
+def test_file_matching_cannot_override_written_count_if_copy_calculation_recurses(monkeypatch):
     def recurse(*args):
         raise RecursionError
 
     monkeypatch.setattr(pytest_feedback._AssertionExpansions, "for_assertion", recurse)
-    assert expanded_count("for item in (a, b):\n    assert check(item)") is None
+    assert not preserves_file("assert check(a)\nassert check(b)", "for item in (a, b):\n    assert check(item)")

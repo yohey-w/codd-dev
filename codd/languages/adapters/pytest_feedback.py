@@ -131,22 +131,25 @@ class PytestFeedbackAdapter:
         assertions = _assertion_nodes(nodes, nodes, callable_assertions)
         return len(functions), sum(1 for _ in assertions), disabled
 
-    def expanded_assertion_count(
-        self, path: str, content: bytes, *, callable_assertions: Collection[str],
-    ) -> int | None:
-        """Count assertion copies after expanding eligible loops in the file."""
+    def preserves_file_assertions(
+        self, path: str, before: bytes, after: bytes, *, callable_assertions: Collection[str],
+    ) -> bool:
+        """Match each assertion in the original file to a distinct candidate assertion."""
         from codd.vb_marker_authenticity import PythonTestBlockProfile
 
         if not PythonTestBlockProfile().handles_file(path):
-            return None
-        try:
+            return False
+
+        def forms(content):
             tree = ast.parse(content, filename=path)
             nodes = list(ast.walk(tree))
             assertions = _assertion_nodes(nodes, nodes, callable_assertions)
-            expansions = _AssertionExpansions(nodes)
-            return sum(expansions.for_assertion(node)[0] for node in assertions)
+            return _expanded_forms(assertions, nodes)
+
+        try:
+            return _match_assertions(forms(before), forms(after))
         except (SyntaxError, ValueError, RecursionError):
-            return None
+            return False
 
     def preserves_case_assertions(
         self, path: str, case: str, before: bytes, after: bytes, *, callable_assertions: Collection[str],
@@ -179,12 +182,10 @@ class PytestFeedbackAdapter:
         old_nodes, new_nodes = list(ast.walk(old_tree)), list(ast.walk(new_tree))
         old_assertions, new_assertions = assertions(old_tree, old_nodes), assertions(new_tree, new_nodes)
 
-        def forms(assertions, nodes):
-            expansions = _AssertionExpansions(nodes)
-            return [form for node in assertions for form in _assertion_forms(node, expansions)]
-
         try:
-            return _match_assertions(forms(old_assertions, old_nodes), forms(new_assertions, new_nodes))
+            return _match_assertions(
+                _expanded_forms(old_assertions, old_nodes), _expanded_forms(new_assertions, new_nodes),
+            )
         except RecursionError:
             return not (Counter(map(_written_form, old_assertions)) - Counter(map(_written_form, new_assertions)))
 
@@ -215,30 +216,40 @@ def _bound_names(nodes):
             yield from node.names
 
 
+def _target_names(target):
+    pending = [target]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.Name):
+            yield node
+        elif isinstance(node, (ast.Tuple, ast.List)):
+            pending.extend(node.elts)
+        elif isinstance(node, ast.Starred):
+            pending.append(node.value)
+
+
 def _function_bindings(function):
-    # The function's own name is bound outside it. Count all descendants,
-    # including bindings in nested scopes, before selecting its assignments.
-    nodes = ast.walk(function)
-    next(nodes)
-    counts = Counter(_bound_names(nodes))
+    # Count descendants, including nested scopes. Comprehension targets and
+    # lambda parameters are local to expressions where substitution is blocked.
+    nodes = list(ast.walk(function))[1:]
+    local_bindings = set()
+    for_bindings = defaultdict(list)
+    for node in nodes:
+        if isinstance(node, ast.comprehension):
+            local_bindings.update(_target_names(node.target))
+        elif isinstance(node, ast.Lambda):
+            local_bindings.update(arg for arg in ast.iter_child_nodes(node.args) if isinstance(arg, ast.arg))
+        elif isinstance(node, ast.For):
+            for target in _target_names(node.target):
+                for_bindings[target.id].append(node)
+    counts = Counter(_bound_names(node for node in nodes if node not in local_bindings))
     assignments = {
         node.targets[0].id: node.value
         for node in _test_body_nodes(function.body)
         if isinstance(node, ast.Assign) and len(node.targets) == 1
         and isinstance(node.targets[0], ast.Name) and counts[node.targets[0].id] == 1
     }
-    return counts, assignments
-
-
-def _loop_values(loop, counts, assignments):
-    if loop.orelse or not isinstance(loop.target, ast.Name) or counts[loop.target.id] != 1:
-        return None
-    iterable = loop.iter
-    if isinstance(iterable, ast.Name):
-        iterable = assignments.get(iterable.id)
-    if not isinstance(iterable, (ast.Tuple, ast.List)) or any(isinstance(item, ast.Starred) for item in iterable.elts):
-        return None
-    return iterable.elts
+    return counts, assignments, for_bindings
 
 
 class _AssertionExpansions:
@@ -282,26 +293,49 @@ class _AssertionExpansions:
             previous, node = node, parent
         return True
 
+    def _ancestors(self, node):
+        while (node := self.parents.get(node)) is not None:
+            yield node
+
+    def _loop_values(self, loop, counts, assignments, for_bindings):
+        if loop.orelse or not isinstance(loop.target, ast.Name):
+            return None
+        name = loop.target.id
+        if counts[name] != 1:
+            # Reusing the name in an unrelated for does not rebind this loop.
+            bindings = for_bindings[name]
+            if len(bindings) != counts[name]:
+                return None
+            ancestors = set(self._ancestors(loop))
+            if any(other in ancestors or loop in self._ancestors(other) for other in bindings if other is not loop):
+                return None
+
+        iterable = loop.iter
+        if isinstance(iterable, ast.Name):
+            iterable = assignments.get(iterable.id)
+        if not isinstance(iterable, (ast.Tuple, ast.List)) or any(isinstance(item, ast.Starred) for item in iterable.elts):
+            return None
+        return iterable.elts
+
     def for_assertion(self, node):
-        """Return the copy count, enclosing loop bindings, and single assignments."""
+        """Find the enclosing loops and single assignments eligible for substitution."""
         function, enclosing_loops = self.location(node)
         if function is None:
-            return 1, [], {}
+            return [], {}
 
         if function not in self.function_bindings:
             self.function_bindings[function] = _function_bindings(function)
-        counts, assignments = self.function_bindings[function]
+        counts, assignments, for_bindings = self.function_bindings[function]
         loops = []
         for loop in reversed(enclosing_loops):
             if loop not in self.loop_values:
-                self.loop_values[loop] = _loop_values(loop, counts, assignments)
+                self.loop_values[loop] = self._loop_values(loop, counts, assignments, for_bindings)
             values = self.loop_values[loop]
             if values is not None:
                 loops.append((loop, values))
-        count = prod(len(values) for _, values in loops)
-        if count > _MAX_ASSERTION_COPIES:
-            return 1, [], assignments
-        return count, loops, assignments
+        if prod(len(values) for _, values in loops) > _MAX_ASSERTION_COPIES:
+            return [], assignments
+        return loops, assignments
 
 
 class _SubstituteNames(ast.NodeTransformer):
@@ -362,21 +396,37 @@ class _SubstituteNames(ast.NodeTransformer):
     visit_ListComp = visit_SetComp = visit_DictComp = visit_GeneratorExp = _visit_comprehension
 
 
-def _assertion_forms(node, expansions):
-    count, loops, assignments = expansions.for_assertion(node)
-    if (not loops and not assignments) or not expansions.can_substitute(node):
-        forms = {ast.dump(node)}
-        for _ in range(count):
-            yield forms
-        return
+def _expanded_forms(assertions, nodes):
+    expansions = _AssertionExpansions(nodes)
+    return [form for node in assertions for form in _assertion_forms(node, expansions)]
 
-    for elements in product(*(values for _, values in loops)):
-        loop_bindings = {loop.target.id: (loop, element) for (loop, _), element in zip(loops, elements)}
-        assertion = _SubstituteNames({}, loop_bindings, expansions).visit(node) if loops else node
-        forms = {ast.dump(assertion)}
-        if assignments:
-            forms.add(ast.dump(_SubstituteNames(assignments, loop_bindings, expansions).visit(node)))
-        yield forms
+
+def _assertion_forms(node, expansions):
+    loops, assignments = expansions.for_assertion(node)
+    substitute = bool(loops or assignments) and expansions.can_substitute(node)
+    while True:
+        targets = {loop.target.id for loop, _ in loops}
+        unexpanded = set()
+        copies = []
+        for elements in product(*(values for _, values in loops)):
+            variants = [node]
+            if substitute:
+                bindings = {loop.target.id: (loop, element) for (loop, _), element in zip(loops, elements)}
+                if bindings:
+                    variants[0] = _SubstituteNames({}, bindings, expansions).visit(node)
+                if assignments:
+                    variants.append(_SubstituteNames(assignments, bindings, expansions).visit(node))
+            if targets:
+                unexpanded.update(
+                    child.id for variant in variants for child in ast.walk(variant)
+                    if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load) and child.id in targets
+                )
+            copies.append({ast.dump(variant) for variant in variants})
+        if not unexpanded:
+            return copies
+        # A copy only stands for an iteration when neither form retains its
+        # target. Rebuild the copies with the remaining enclosing loops.
+        loops = [(loop, values) for loop, values in loops if loop.target.id not in unexpanded]
 
 
 def _written_form(node):

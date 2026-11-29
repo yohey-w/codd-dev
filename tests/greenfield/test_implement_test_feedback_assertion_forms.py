@@ -82,7 +82,7 @@ GROUPED_WITH_CASE_ID = PARAMETRIZED.replace('["a", "b", "c"]', '["a"]').replace(
     pytest.param(WRITTEN, WRITTEN.replace('    assert check("c")\n', ''), B, False, id="deleted"),
     pytest.param(WRITTEN, GROUPED.replace('("a", "b", "c")', '("a", "b")'), B, False, id="short-loop"),
 ])
-def test_y11_written_and_expanded_counts_in_regular_feedback(
+def test_y16_file_assertions_in_regular_feedback(
     tmp_path, monkeypatch, original, candidate, case_id, accepted,
 ):
     runs = []
