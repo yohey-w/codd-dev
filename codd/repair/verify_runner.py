@@ -1581,6 +1581,37 @@ def run_standalone_verify(
     return VerifyRunner(root, codd_yaml, runtime_skip=runtime_skip).run()
 
 
+def rerun_verification_tests(project_root: Path, failures: list[VerificationFailure]) -> bool:
+    """Replay recorded runtime commands with the verifier's template and spawn settings."""
+    import codd.deployment.providers.verification  # noqa: F401
+
+    runner = VerifyRunner(project_root, None)
+    try:
+        settings = runner._load_settings()
+        template_settings = _verification_template_settings(settings)
+        per_node_seconds = _verification_per_node_seconds(settings)
+        spawn_env = runner._verification_spawn_env()
+    except (OSError, ValueError, yaml.YAMLError):
+        return False
+
+    all_passed = True
+    for failure in failures:
+        template_ref = failure.details.get("template_ref")
+        try:
+            template = _new_template(
+                VERIFICATION_TEMPLATES[template_ref],
+                template_settings.get(template_ref, {}),
+                per_node_seconds=per_node_seconds,
+            )
+            result = _template_execute(
+                template, failure.details["command"], cwd=runner.project_root, env=spawn_env
+            )
+            all_passed = bool(getattr(result, "passed", False)) and all_passed
+        except Exception:  # noqa: BLE001 - a runtime execution error is a failed confirmation.
+            all_passed = False
+    return all_passed
+
+
 def _skip_reason(result: Any) -> str | None:
     """The recorded skip reason of a runtime result, or ``None`` if it ran."""
     if isinstance(result, Mapping):
