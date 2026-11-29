@@ -8,6 +8,8 @@ from pathlib import Path
 import subprocess
 from typing import Any, Mapping
 
+from codd.repair.test_failure_attribution import CODE_ADDRESSABLE_CLASSES
+
 
 TEMPLATE_DIR = Path(__file__).with_name("templates")
 VALID_GROUPS = {"repairable", "pre_existing", "unrepairable"}
@@ -194,6 +196,12 @@ def _affected_paths(item: Any, repo_path: Path) -> set[str]:
 #: typecheck — i.e. observed at verify time, hence describing the current tree.
 _OBSERVED_EXECUTION_CHECKS = frozenset({"test_command", "typecheck_command"})
 
+#: Per-node verification failures that executed project code and failed: the
+#: node's tests ran and failed, or importing them raised. A harness contract
+#: violation (for example, the runner's own config excludes the node's test
+#: file) is not an observed test failure, so it keeps the existing judgment.
+_PER_NODE_EXECUTED_FAILURE_CLASSES = CODE_ADDRESSABLE_CLASSES - {"harness_contract_violation"}
+
 #: Failure class (from the attribution layer) whose root cause is the execution
 #: ENVIRONMENT, not project code — a missing interpreter/tool/service, a shell
 #: resolution error, an un-provisioned dependency. Never patchable by editing
@@ -213,29 +221,30 @@ def _is_environment_failure(item: Any) -> bool:
     details. D3 runs first, so an observed-execution failure that reaches F1 is a
     real code failure, never an environment one.
     """
-    direct = _value(item, "failure_class")
-    if direct is None:
-        details = _value(item, "details")
-        if isinstance(details, Mapping):
-            direct = details.get("failure_class")
-    return str(direct or "") == _ENVIRONMENT_FAILURE_CLASS
+    return _failure_class(item) == _ENVIRONMENT_FAILURE_CLASS
 
 
 def _is_observed_execution_failure(item: Any) -> bool:
-    """F1: was this an EXECUTED test/typecheck failure observed in this verify run?
+    """F1: can the observed execution failure go straight to repair?
 
-    Such a failure reflects the CURRENT tree, so it cannot be "pre-existing/
-    unrelated" and must bypass the changed-files gate (empty in the greenfield
-    single-commit path) straight to repairable. Repairability keys ONLY on the
-    check being an observed-execution check — NOT on ``code_addressable`` or on
-    resolved editable paths, which gate the addressing HINTS, not repairability.
-    The deterministic environment/build guard (D3, :func:`_is_environment_failure`)
-    has already pulled un-patchable infrastructure failures to unrepairable BEFORE
-    this runs, so an observed-execution failure reaching here is a real code
-    failure the engine should attempt (bounded by budget + engine-failure strikes).
+    After the environment guard (D3), test and typecheck command failures qualify
+    even without attribution. A per-node verification failure qualifies when its
+    tests ran and failed (``_PER_NODE_EXECUTED_FAILURE_CLASSES``). Editable path
+    hints are optional in all three cases.
     """
     check_name = str(_value(item, "check_name") or "")
-    return check_name in _OBSERVED_EXECUTION_CHECKS
+    return check_name in _OBSERVED_EXECUTION_CHECKS or (
+        check_name == "verification_test_runtime" and _failure_class(item) in _PER_NODE_EXECUTED_FAILURE_CLASSES
+    )
+
+
+def _failure_class(item: Any) -> str:
+    failure_class = _value(item, "failure_class")
+    if failure_class is None:
+        details = _value(item, "details")
+        if isinstance(details, Mapping):
+            failure_class = details.get("failure_class")
+    return str(failure_class or "")
 
 
 def _value(item: Any, key: str) -> Any:
