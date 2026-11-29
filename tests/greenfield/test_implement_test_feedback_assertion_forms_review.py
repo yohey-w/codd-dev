@@ -85,7 +85,7 @@ def test_y13_inner_targets_do_not_replace_names_in_outer_iterables(args):
         '        assert check(captured)'
     )
     assert not preserves(original, candidate, args=args)
-    assert preserves_file("assert check(inner)", candidate, args=args)
+    assert preserves_file("assert check(inner)", candidate, args=args) is bool(args)
     assert not preserves_file("assert check(inner)\nassert check(inner)", candidate, args=args)
 
 

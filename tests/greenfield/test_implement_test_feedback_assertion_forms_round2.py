@@ -5,7 +5,7 @@ from textwrap import dedent
 
 import pytest
 
-from .test_implement_test_feedback_assertion_forms_review import preserves, source
+from .test_implement_test_feedback_assertion_forms_review import ADAPTER, preserves, source
 from .test_implement_test_feedback_w21b_review import B, TEST, attempts, fake, ref, write
 
 
@@ -71,15 +71,14 @@ def test_residual_read_in_assignment_form_prevents_copying_the_written_form():
     assert not preserves(original, candidate)
 
 
-def test_opaque_inner_target_does_not_prevent_expanding_an_independent_outer_target():
+def test_opaque_inner_target_prevents_expanding_an_independent_outer_target():
     original = "assert check(a, lambda: inner())\nassert check(b, lambda: inner())"
     candidate = dedent('''\
         for outer in (a, b):
             for inner in (c, d):
                 assert check(outer, lambda: inner())
     ''')
-    assert preserves(original, candidate)
-    assert not preserves(original + "\n" + original, candidate)
+    assert not preserves(original, candidate)
 
 
 @pytest.mark.parametrize("extra", [
@@ -108,9 +107,10 @@ def test_y15_nested_loops_with_the_same_target_are_not_expanded(candidate):
     assert not preserves("assert check(a)\nassert check(b)", candidate)
 
 
-def test_y16_file_assertions_can_match_across_functions(tmp_path, monkeypatch):
+def test_y16_file_match_across_functions_does_not_relax_regular_feedback(tmp_path, monkeypatch):
     original = source('assert check("a")') + '\ndef helper():\n    assert check("b")\n'
     candidate = source("helper()") + (
         '\ndef helper():\n    for item in ("a", "b"):\n        assert check(item)\n'
     )
-    check_feedback(tmp_path, monkeypatch, original, candidate, decision="accepted", reason="failures decreased")
+    assert ADAPTER.preserves_file_assertions(TEST, original.encode(), candidate.encode(), callable_assertions=())
+    check_feedback(tmp_path, monkeypatch, original, candidate, decision="rejected", reason=DECREASED)

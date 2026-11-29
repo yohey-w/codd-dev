@@ -19,6 +19,7 @@ from shlex import quote
 _PROBE = Path(__file__).with_name("_pytest_feedback_probe.py")
 _MAX_ASSERTION_COPIES = 256
 _MAX_NAME_EXPANSION_DEPTH = 64
+_MAX_EXPANDED_FORM_NODES = 2_000
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _SCOPES = (*_FUNCTIONS, ast.ClassDef, ast.Lambda)
 _COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
@@ -228,6 +229,41 @@ def _target_names(target):
             pending.append(node.value)
 
 
+def _lambda_local_names(node):
+    names = set(_bound_names(ast.iter_child_nodes(node.args)))
+    pending = [node.body]
+    while pending:
+        child = pending.pop()
+        if isinstance(child, ast.NamedExpr):
+            names.add(child.target.id)
+        # A nested lambda's defaults run in the enclosing scope.
+        pending.extend(ast.iter_child_nodes(child.args if isinstance(child, ast.Lambda) else child))
+    return names
+
+
+def _remaining_reads(node):
+    """Collect loads that are free relative to the assertion's inner scopes."""
+    reads = set()
+    pending = [(node, frozenset())]
+    while pending:
+        node, local_names = pending.pop()
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if node.id not in local_names:
+                reads.add(node.id)
+        elif isinstance(node, ast.Lambda):
+            pending.append((node.args, local_names))
+            pending.append((node.body, local_names | _lambda_local_names(node)))
+        elif isinstance(node, _COMPREHENSIONS):
+            first = node.generators[0]
+            pending.append((first.iter, local_names))
+            local_names = local_names | {name.id for gen in node.generators for name in _target_names(gen.target)}
+            pending.extend((child, local_names) for child in ast.iter_child_nodes(first) if child is not first.iter)
+            pending.extend((child, local_names) for child in ast.iter_child_nodes(node) if child is not first)
+        else:
+            pending.extend((child, local_names) for child in ast.iter_child_nodes(node))
+    return reads
+
+
 def _function_bindings(function):
     # Count descendants, including nested scopes. Comprehension targets and
     # lambda parameters are local to expressions where substitution is blocked.
@@ -249,7 +285,8 @@ def _function_bindings(function):
         if isinstance(node, ast.Assign) and len(node.targets) == 1
         and isinstance(node.targets[0], ast.Name) and counts[node.targets[0].id] == 1
     }
-    return counts, assignments, for_bindings
+    locals_except_parameters = counts.keys() - _bound_names(ast.iter_child_nodes(function.args))
+    return counts, assignments, for_bindings, locals_except_parameters
 
 
 class _AssertionExpansions:
@@ -321,11 +358,11 @@ class _AssertionExpansions:
         """Find the enclosing loops and single assignments eligible for substitution."""
         function, enclosing_loops = self.location(node)
         if function is None:
-            return [], {}
+            return [], {}, set()
 
         if function not in self.function_bindings:
             self.function_bindings[function] = _function_bindings(function)
-        counts, assignments, for_bindings = self.function_bindings[function]
+        counts, assignments, for_bindings, local_names = self.function_bindings[function]
         loops = []
         for loop in reversed(enclosing_loops):
             if loop not in self.loop_values:
@@ -334,8 +371,8 @@ class _AssertionExpansions:
             if values is not None:
                 loops.append((loop, values))
         if prod(len(values) for _, values in loops) > _MAX_ASSERTION_COPIES:
-            return [], assignments
-        return loops, assignments
+            loops = []
+        return loops, assignments, local_names
 
 
 class _SubstituteNames(ast.NodeTransformer):
@@ -347,8 +384,24 @@ class _SubstituteNames(ast.NodeTransformer):
         self.expansions = expansions
         self.active_loops = {loop for loop, _ in loop_bindings.values()}
         self.expanding = set()
+        self.remaining_nodes = _MAX_EXPANDED_FORM_NODES
+
+    def _count_node(self):
+        self.remaining_nodes -= 1
+        if self.remaining_nodes < 0:
+            raise RecursionError("assertion expansion exceeds the node limit")
+
+    def _count_unchanged(self, node, *, except_subtree=None):
+        pending = [node]
+        while pending:
+            child = pending.pop()
+            if child is not except_subtree:
+                self._count_node()
+                pending.extend(ast.iter_child_nodes(child))
+        return node
 
     def generic_visit(self, node):
+        self._count_node()
         result = copy(node)
         for field, value in ast.iter_fields(node):
             if isinstance(value, ast.AST):
@@ -363,10 +416,10 @@ class _SubstituteNames(ast.NodeTransformer):
             not isinstance(node.ctx, ast.Load) or name in self.expanding
             or len(self.expanding) >= _MAX_NAME_EXPANSION_DEPTH
         ):
-            return node
+            return self._count_unchanged(node)
         loop, value = self.loop_bindings.get(name, (None, self.assignments.get(name)))
         if value is None or (loop is not None and loop not in self.active_loops):
-            return node
+            return self._count_unchanged(node)
 
         # Resolve each replacement where its expression was written. A loop's
         # elements can refer only to loops that enclose its iterable.
@@ -383,12 +436,13 @@ class _SubstituteNames(ast.NodeTransformer):
             self.active_loops = active_loops
 
     def visit_Lambda(self, node):
-        return node
+        return self._count_unchanged(node)
 
     def _visit_comprehension(self, node):
         # Only the first iterable runs outside the comprehension's scope.
         result = copy(node)
         first = copy(node.generators[0])
+        self._count_unchanged(node, except_subtree=first.iter)
         first.iter = self.visit(first.iter)
         result.generators = [first, *node.generators[1:]]
         return result
@@ -402,7 +456,7 @@ def _expanded_forms(assertions, nodes):
 
 
 def _assertion_forms(node, expansions):
-    loops, assignments = expansions.for_assertion(node)
+    loops, assignments, local_names = expansions.for_assertion(node)
     substitute = bool(loops or assignments) and expansions.can_substitute(node)
     while True:
         targets = {loop.target.id for loop, _ in loops}
@@ -417,10 +471,13 @@ def _assertion_forms(node, expansions):
                 if assignments:
                     variants.append(_SubstituteNames(assignments, bindings, expansions).visit(node))
             if targets:
-                unexpanded.update(
-                    child.id for variant in variants for child in ast.walk(variant)
-                    if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load) and child.id in targets
-                )
+                expanded_reads = _remaining_reads(variants[-1])
+                if expanded_reads & local_names:
+                    unexpanded = targets
+                    break
+                unexpanded.update(targets & expanded_reads)
+                if len(variants) > 1:
+                    unexpanded.update(targets & _remaining_reads(variants[0]))
             copies.append({ast.dump(variant) for variant in variants})
         if not unexpanded:
             return copies

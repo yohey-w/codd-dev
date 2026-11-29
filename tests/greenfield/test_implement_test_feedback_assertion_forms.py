@@ -77,7 +77,7 @@ GROUPED_WITH_CASE_ID = PARAMETRIZED.replace('["a", "b", "c"]', '["a"]').replace(
 
 
 @pytest.mark.parametrize("original, candidate, case_id, accepted", [
-    pytest.param(WRITTEN, GROUPED, B, True, id="grouped"),
+    pytest.param(WRITTEN, GROUPED, B, False, id="grouped"),
     pytest.param(GROUPED_WITH_CASE_ID, PARAMETRIZED, f"{B}[a]", True, id="parametrized"),
     pytest.param(WRITTEN, WRITTEN.replace('    assert check("c")\n', ''), B, False, id="deleted"),
     pytest.param(WRITTEN, GROUPED.replace('("a", "b", "c")', '("a", "b")'), B, False, id="short-loop"),
