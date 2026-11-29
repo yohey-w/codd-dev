@@ -656,7 +656,7 @@ class _Feedback:
     def has_helper(failures) -> bool:
         return any(origin != f["file"] for f in failures for origin in _failure_origins(f))
 
-    def integrity_problem(self, before, after) -> str | None:
+    def integrity_problem(self, before, after, unstable_files: set[str]) -> str | None:
         for rel in sorted(before.keys() | after.keys()):
             if not self.in_test_tree(rel) or before.get(rel) == after.get(rel):
                 continue
@@ -673,7 +673,14 @@ class _Feedback:
             new_tests, new_asserts, new_disabled = new_metrics
             old_markers = _markers(rel, old_bytes)
             new_markers = _markers(rel, new_bytes)
-            if new_tests < old_tests or new_asserts < old_asserts or old_markers - new_markers:
+            assertions_decreased = new_asserts < old_asserts
+            if assertions_decreased and rel in unstable_files:
+                preserves_file = getattr(self.adapter, "preserves_file_assertions", None)
+                if preserves_file is not None:
+                    assertions_decreased = not preserves_file(
+                        rel, old_bytes, new_bytes, callable_assertions=self.callable_assertions,
+                    )
+            if new_tests < old_tests or assertions_decreased or old_markers - new_markers:
                 return f"test functions, assertions or coverage markers decreased in {rel}"
             if new_disabled > old_disabled:
                 return f"skip/xfail increased in {rel}"
@@ -704,7 +711,8 @@ class _Feedback:
                 new_bytes = new.data if new and stat.S_ISREG(new.mode) else b""
                 if not preserves(path, case, old.data, new_bytes, callable_assertions=self.callable_assertions):
                     return f"{_UNSTABLE_ASSERTIONS_REASON}: {case}"
-        return self.integrity_problem(before, after)
+        unstable_files = {observation["file"] for observation in unstable.values()}
+        return self.integrity_problem(before, after, unstable_files)
 
     def assess(self, round_record, attempt, suite, failures, owner, before, target) -> tuple[str | None, _Suite]:
         from codd.greenfield.pipeline import _enforce_stage_coverage_gate
