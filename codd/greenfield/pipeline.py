@@ -5556,6 +5556,16 @@ def _format_verify_failure_lines(failures) -> list[str]:
 _MAX_VERIFY_RESTARTS = 2
 
 
+def _passed_runtime_checks(result: Any) -> set[str]:
+    """Per-node checks that ran and passed in this verification, by node or command."""
+    passed: set[str] = set()
+    for item in getattr(result, "runtime_results", None) or []:
+        get = item.get if isinstance(item, Mapping) else lambda key, _item=item: getattr(_item, key, None)
+        if get("passed") is True and not get("skipped"):
+            passed.add(str(get("node_id") or get("command") or ""))
+    return passed
+
+
 class _VerifyStageRuns:
     """Share the verification restart and fresh post-repair budgets across the stage."""
 
@@ -5574,8 +5584,15 @@ class _VerifyStageRuns:
     def verify(self) -> VerificationResult:
         from codd.repair.verify_runner import rerun_verification_tests, run_standalone_verify
 
+        flaky_result = None
+        flaky_checks: set[str] = set()
         while True:
             result = run_standalone_verify(self.project_root)
+            if result.passed and flaky_checks - _passed_runtime_checks(result):
+                # The restarted run did not execute a check that failed before
+                # (for example, it was skipped at the total time limit). A pass
+                # that omits it certifies nothing, so keep the failed result.
+                return flaky_result
             if result.passed or not self._restarts_left or not result.failures:
                 return result
             if any(
@@ -5588,8 +5605,10 @@ class _VerifyStageRuns:
             if not rerun_verification_tests(self.project_root, result.failures):
                 return result
 
+            flaky_result = result
             for failure in result.failures:
                 node = failure.details.get("node_id") or failure.details["command"]
+                flaky_checks.add(str(node))
                 message = f"flaky verification: {node} failed initially but passed on rerun"
                 result.warnings.append(message)
                 self.echo(f"[greenfield] {message}; restarting full verification")

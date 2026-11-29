@@ -31,8 +31,11 @@ def _suite_failure():
     return VerificationFailure("test_command", "test_command", "suite failed")
 
 
-def _passing_verify():
-    return VerificationResult(True, tests_executed=True, test_command="check suite")
+def _passing_verify(node=_NODE):
+    return VerificationResult(
+        True, tests_executed=True, test_command="check suite",
+        runtime_results=[{"node_id": node, "command": "check example", "passed": True}] if node else [],
+    )
 
 
 @pytest.fixture
@@ -157,7 +160,7 @@ def test_verify_rederivation_uses_remaining_stage_restarts(project, fakes, monke
     suite_red = VerificationResult(False, failures=[_suite_failure()])
     rederived = VerificationResult(False, failures=[_runtime_failure("file:rederived")])
     final = VerificationResult(False, failures=[_runtime_failure("file:final")])
-    fakes.verify.side_effect = [first, suite_red, rederived, _passing_verify(), final]
+    fakes.verify.side_effect = [first, suite_red, rederived, _passing_verify("file:rederived"), final]
     blocked = ["tests/test_example.py"]
     fakes.repair.return_value = SimpleNamespace(
         status="REPAIR_FAILED", history_session_dir="fake-history",
@@ -222,3 +225,14 @@ def test_verify_confirmation_replays_each_command_with_same_spawn_settings(proje
         (f"check {first_ref}", project, f"{bin_dir}:/fake/ambient-bin", 4),
         (f"check {second_ref}", project, f"{bin_dir}:/fake/ambient-bin", 2),
     ]
+
+
+@pytest.mark.parametrize("rerun", [[], [{"node_id": _NODE, "command": "check example", "passed": None, "skipped": True}]],
+                         ids=["absent", "skipped"])
+def test_restart_that_omits_the_flaky_check_goes_to_repair(project, fakes, rerun):
+    red = VerificationResult(False, failures=[_runtime_failure()])
+    omitted = VerificationResult(True, tests_executed=True, test_command="check suite", runtime_results=rerun)
+    fakes.verify.side_effect = [red, omitted, _passing_verify()]
+
+    assert _run_stage(project, fakes).startswith("verification passed after automatic repair")
+    assert _repair_seeds(fakes) == [red]
