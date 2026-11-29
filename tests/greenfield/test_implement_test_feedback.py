@@ -425,6 +425,19 @@ def test_tls_library_error_code_is_not_an_environment_failure(project_factory):
     assert "feedback case" in trace.read_text()
 
 
+def test_probe_does_not_load_a_project_file_named_like_the_tls_module(project_factory):
+    # The command puts the project root on the import path. A project file with
+    # the TLS module's name must not be loaded by the probe itself.
+    pipeline, root, trace, _ = project_factory(
+        command=shlex.join((sys.executable, "-m", "pytest", "checks", "-p", "no:cacheprovider")),
+    )
+    (root / "ssl.py").write_text("raise FileNotFoundError('generated input is not built yet')\n", encoding="utf-8")
+    result = pipeline.run(root)
+    assert result.status == "success", result.error
+    assert "skipped" not in feedback(root)["rounds"][0]
+    assert "feedback case" in trace.read_text()
+
+
 def test_resume_restores_interrupted_candidate_without_returning_it_again(project_factory, monkeypatch):
     pipeline, root, trace, _ = project_factory()
     rerun = pipeline._reimplement_tasks

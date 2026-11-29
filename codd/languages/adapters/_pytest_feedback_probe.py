@@ -15,11 +15,6 @@ from pathlib import Path
 
 import pytest
 
-try:
-    from ssl import SSLError as _TLS_LIBRARY_ERROR
-except ImportError:  # An interpreter built without TLS support.
-    _TLS_LIBRARY_ERROR = ()
-
 
 _ENVIRONMENT_ERRNOS = {
     errno.EACCES, errno.EPERM, errno.ECONNREFUSED, errno.ECONNRESET,
@@ -91,6 +86,13 @@ def _exception_chain(exc, seen):
     for child in _exception_children(exc):
         yield from _exception_chain(child, seen)
     yield exc
+
+
+def _tls_library_error(exc):
+    # Such an error exists only after its module was loaded. Look the class up
+    # there: the probe must not import a module the test run did not import.
+    cls = getattr(sys.modules.get("ssl"), "SSLError", None)
+    return isinstance(cls, type) and isinstance(exc, cls)
 
 
 def _shell_launch_problem(output):
@@ -264,7 +266,7 @@ class _Probe:
             if isinstance(exc, OSError):
                 # A TLS library error stores the library's own code in errno, not
                 # an OS error number. Its general code has the same value as EPERM.
-                if not isinstance(exc, _TLS_LIBRARY_ERROR) and exc.errno in _ENVIRONMENT_ERRNOS:
+                if not _tls_library_error(exc) and exc.errno in _ENVIRONMENT_ERRNOS:
                     return f"test environment denied access: {exc}"
                 if isinstance(exc, FileNotFoundError):
                     tb = exc.__traceback__
