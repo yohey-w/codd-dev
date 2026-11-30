@@ -88,6 +88,13 @@ def _exception_chain(exc, seen):
     yield exc
 
 
+def _tls_library_error(exc):
+    # Such an error exists only after its module was loaded. Look the class up
+    # there: the probe must not import a module the test run did not import.
+    cls = getattr(sys.modules.get("ssl"), "SSLError", None)
+    return isinstance(cls, type) and isinstance(exc, cls)
+
+
 def _shell_launch_problem(output):
     # A captured diagnostic can be embedded in an assertion message or repr.
     if match := _SHELL_EXECUTION_ERROR.search(output):
@@ -257,7 +264,9 @@ class _Probe:
             if not isinstance(exc, AssertionError) and _ENVIRONMENT_DIAGNOSTIC.search(str(exc)):
                 return f"test environment denied access: {exc}"
             if isinstance(exc, OSError):
-                if exc.errno in _ENVIRONMENT_ERRNOS:
+                # A TLS library error stores the library's own code in errno, not
+                # an OS error number. Its general code has the same value as EPERM.
+                if not _tls_library_error(exc) and exc.errno in _ENVIRONMENT_ERRNOS:
                     return f"test environment denied access: {exc}"
                 if isinstance(exc, FileNotFoundError):
                     tb = exc.__traceback__
