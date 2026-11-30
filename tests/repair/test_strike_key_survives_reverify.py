@@ -146,18 +146,123 @@ def test_identical_message_is_not_retried_after_a_reverify_either(tmp_path: Path
     assert engine.analyzed.count(FIXABLE) == 7
 
 
-def test_a_different_failing_case_in_the_same_file_starts_its_own_strikes(tmp_path: Path):
+def _named(case: str, reason: str = "AssertionError") -> VerificationFailureReport:
+    return VerificationFailureReport(
+        "verification_test_runtime", [STUCK], [f"1 failed\nFAILED {STUCK}::{case} - {reason}"], {}, "t"
+    )
+
+
+def test_strike_key_never_merges_two_different_failures():
     from codd.repair.loop import _strike_key
 
-    first = _failure(STUCK, 1)
-    again = _failure(STUCK, 2)
-    other = VerificationFailureReport(
-        "verification_test_runtime", [STUCK], [f"1 failed\nFAILED {STUCK}::test_other - AssertionError"], {}, "t"
-    )
-    unnamed = VerificationFailureReport("test_command", [], ["exit 1: boom 1"], {}, "t")
-    unnamed_again = VerificationFailureReport("test_command", [], ["exit 1: boom 2"], {}, "t")
+    # Same case, different run-to-run text: one failure.
+    assert _strike_key(_failure(STUCK, 1)) == _strike_key(_failure(STUCK, 2))
+    assert _strike_key(_named("test_a[x - y]", "boom 1")) == _strike_key(_named("test_a[x - y]", "boom 2"))
+    # A different case in the same file is a different failure.
+    assert _strike_key(_named("test_case")) != _strike_key(_named("test_other"))
+    # A " - " inside the case's own parameters is part of its name.
+    assert _strike_key(_named("test_a[card - declined]")) != _strike_key(_named("test_a[card - expired]"))
+    # Output with no `FAILED <case>` line keeps the full message as its identity,
+    # so nothing is merged that the previous key kept apart.
+    for first, second in (
+        ("exit 1: boom 1", "exit 1: boom 2"),
+        ("--- FAIL: TestParse (0.01s)\nFAIL\texample/a\t0.01s", "--- FAIL: TestParse (0.01s)\nFAIL\texample/b\t0.01s"),
+    ):
+        one = VerificationFailureReport("test_command", [], [first], {}, "t")
+        two = VerificationFailureReport("test_command", [], [second], {}, "t")
+        assert _strike_key(one) != _strike_key(two)
 
-    assert _strike_key(first) == _strike_key(again)
-    assert _strike_key(first) != _strike_key(other)
-    # No named case: the full message identifies the failure, as before.
-    assert _strike_key(unnamed) != _strike_key(unnamed_again)
+
+def test_a_later_different_failure_in_the_same_file_is_still_repaired(tmp_path: Path):
+    """After the stuck failure is ruled out, a different case failing in the same
+    file must still reach the engine."""
+    calls: list[str] = []
+
+    class Engine(RepairEngine):
+        def __init__(self, project_root: Path | None = None):
+            self.case = ""
+
+        def analyze(self, failure, dag):
+            self.case = failure.error_messages[0].splitlines()[-1].split("::")[1].rsplit(" - ", 1)[0]
+            calls.append(self.case)
+            return RootCauseAnalysis("cause", ["src/app.py"], "full_file_replacement", 0.8, "t")
+
+        def propose_fix(self, rca, file_contents, **kwargs):
+            if self.case == "test_a[card - declined]":
+                raise RepairFailed("no patch: this needs a person")
+            return RepairProposal(
+                [FilePatch("src/app.py", "full_file_replacement", "VALUE = 1\n")], "fix", 0.8, "t", "t"
+            )
+
+        def apply(self, proposal, *, dry_run: bool = False):
+            return ApplyResult(True, ["src/app.py"], [], None)
+
+    register_repair_engine("strike-distinct")(Engine)
+    codd_dir = tmp_path / "codd"
+    codd_dir.mkdir()
+    (codd_dir / "codd.yaml").write_text(
+        yaml.safe_dump({"repair": {"allow_auto": {"require_explicit_optin": True}}}), encoding="utf-8"
+    )
+    stuck, bridge, later = _named("test_a[card - declined]"), _failure(FIXABLE, 0), _named("test_a[card - expired]")
+    results = iter([VerifyResult(False, [later]), VerifyResult(True)])
+    loop = RepairLoop(
+        RepairLoopConfig(max_attempts=10, approval_mode="auto", engine_name="strike-distinct"),
+        tmp_path, repairability_classifier=_EverythingRepairable(), primary_picker=_FirstListed(),
+    )
+
+    outcome = loop.run(
+        stuck, _dag(), verify_callable=lambda: next(results),
+        initial_verify_result=VerifyResult(False, [stuck, bridge]),
+    )
+
+    assert calls == ["test_a[card - declined]"] * 3 + ["test_case", "test_a[card - expired]"]
+    assert outcome.status == "REPAIR_SUCCESS"
+
+
+def test_a_ruled_out_failure_stays_in_the_remaining_list_of_a_claim_terminal(tmp_path: Path):
+    """Setting a failure aside must not erase it from the record: when the loop
+    ends by handing a test back for re-derivation, the failure that was ruled out
+    earlier and failed again is still reported as remaining."""
+
+    class Engine(RepairEngine):
+        def __init__(self, project_root: Path | None = None):
+            self.case = ""
+
+        def analyze(self, failure, dag):
+            self.case = failure.error_messages[0].splitlines()[-1].split("::")[1].rsplit(" - ", 1)[0]
+            return RootCauseAnalysis("cause", ["src/app.py"], "full_file_replacement", 0.8, "t")
+
+        def propose_fix(self, rca, file_contents, **kwargs):
+            if self.case in ("test_manual", "test_empty"):
+                raise RepairFailed("no patch")
+            if self.case == "test_claim":
+                return RepairProposal([], "mistaken assertion", 1.0, "t", "t", test_defect_claim=[
+                    {"file": "tests/test_claim.py", "assertion": "assert a == b", "reason": "contradicts the design"},
+                ])
+            return RepairProposal(
+                [FilePatch("src/app.py", "full_file_replacement", "VALUE = 1\n")], "fix", 0.8, "t", "t"
+            )
+
+        def apply(self, proposal, *, dry_run: bool = False):
+            return ApplyResult(True, ["src/app.py"], [], None)
+
+    register_repair_engine("strike-claim")(Engine)
+    codd_dir = tmp_path / "codd"
+    codd_dir.mkdir()
+    (codd_dir / "codd.yaml").write_text(
+        yaml.safe_dump({"repair": {"allow_auto": {"require_explicit_optin": True}}}), encoding="utf-8"
+    )
+    manual_again = _named("test_manual", "boom 2")
+    loop = RepairLoop(
+        RepairLoopConfig(max_attempts=10, approval_mode="auto", engine_name="strike-claim"),
+        tmp_path, repairability_classifier=_EverythingRepairable(), primary_picker=_FirstListed(),
+    )
+
+    outcome = loop.run(
+        _named("test_manual", "boom 1"), _dag(),
+        verify_callable=lambda: VerifyResult(False, [_named("test_empty"), _named("test_claim"), manual_again]),
+        initial_verify_result=VerifyResult(False, [_named("test_manual", "boom 1"), _failure(FIXABLE, 0)]),
+    )
+
+    assert (outcome.status, outcome.reason) == ("REPAIR_FAILED", "TEST_DEFECT_CLAIM")
+    assert manual_again in outcome.remaining_violations

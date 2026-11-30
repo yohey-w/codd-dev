@@ -236,11 +236,11 @@ class RepairLoop:
             unrepairable = _merge_violations(unrepairable, classification.unrepairable)
             # A failure already ruled unrepairable by strikes stays ruled out when a
             # re-verify reports it again; it does not consume further attempts.
-            repairable = []
+            repairable = _open_violations(classification.repairable, strikes, engine_failure_strikes)
             for violation in classification.repairable:
-                if strikes.get(_strike_key(violation), 0) < engine_failure_strikes:
-                    repairable.append(violation)
-                elif all(_strike_key(known) != _strike_key(violation) for known in unrepairable):
+                if violation not in repairable and all(
+                    _strike_key(known) != _strike_key(violation) for known in unrepairable
+                ):
                     unrepairable = _merge_violations(unrepairable, [violation])
             if not repairable:
                 status = _classified_work_status(applied_patch_files, pre_existing, unrepairable)
@@ -310,8 +310,8 @@ class RepairLoop:
                 if strikes[failure_key] < engine_failure_strikes:
                     continue
                 unrepairable = _merge_violations(unrepairable, [current_failure])
-                current_violations = _without_violation(repairable, current_failure)
-                if not current_violations:
+                current_violations = _without_violation(classification.repairable, current_failure)
+                if not _open_violations(current_violations, strikes, engine_failure_strikes):
                     status = _classified_work_status(applied_patch_files, pre_existing, unrepairable)
                     return self._finalize(
                         session_dir,
@@ -514,8 +514,8 @@ class RepairLoop:
                     strikes[failure_key] = strikes.get(failure_key, 0) + 1
                     if strikes[failure_key] >= engine_failure_strikes:
                         unrepairable = _merge_violations(unrepairable, [current_failure])
-                        current_violations = _without_violation(repairable, current_failure)
-                        if not current_violations:
+                        current_violations = _without_violation(classification.repairable, current_failure)
+                        if not _open_violations(current_violations, strikes, engine_failure_strikes):
                             status = _classified_work_status(applied_patch_files, pre_existing, unrepairable)
                             return self._finalize(
                                 session_dir,
@@ -1285,19 +1285,44 @@ def _violation_key(violation: VerificationFailureReport) -> tuple[str, tuple[str
 def _strike_key(violation: VerificationFailureReport) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
     """Identity of a failure across verify runs, for the strike counter only.
 
-    A runner's output names the failing cases on their own lines and surrounds
-    them with text that changes from run to run (durations, addresses, temporary
-    paths). When such lines are present they identify the failure; otherwise the
-    full message does, exactly as ``_violation_key``.
+    A runner's summary can name each failing case on its own ``FAILED <case>``
+    line and follow the name with text that changes from run to run. When such
+    lines are present, the named cases identify the failure; otherwise the full
+    message does, exactly as ``_violation_key``. The name is never shortened
+    below the case itself: two different failures must not share a key, while a
+    key that is too specific only restores the previous per-run counting.
     """
     cases: set[str] = set()
     for message in violation.error_messages:
         for line in str(message).splitlines():
             text = line.strip()
-            if text.startswith("FAILED ") or "--- FAIL" in text:
-                cases.add(text.partition(" - ")[0].partition(" (")[0])
+            if text.startswith("FAILED "):
+                cases.add(_named_case(text))
     identity = tuple(sorted(cases)) if cases else tuple(violation.error_messages)
     return (violation.check_name, tuple(violation.failed_nodes), identity)
+
+
+def _named_case(line: str) -> str:
+    """``FAILED <case> - <reason>`` -> ``FAILED <case>``; a `` - `` inside the
+    case's own bracketed parameters belongs to the name and is kept."""
+    depth = 0
+    for index, char in enumerate(line):
+        if char == "[":
+            depth += 1
+        elif char == "]":
+            depth = max(0, depth - 1)
+        elif depth == 0 and line.startswith(" - ", index):
+            return line[:index]
+    return line
+
+
+def _open_violations(
+    violations: list[VerificationFailureReport],
+    strikes: Mapping[tuple[str, tuple[str, ...], tuple[str, ...]], int],
+    limit: int,
+) -> list[VerificationFailureReport]:
+    """The violations not yet ruled unrepairable by strikes."""
+    return [item for item in violations if strikes.get(_strike_key(item), 0) < limit]
 
 
 def _positive_attempts(value: Any) -> int:
