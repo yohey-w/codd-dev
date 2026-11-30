@@ -182,6 +182,11 @@ def _python_runtime_imports(project_root: Path, profile: LayoutProfile) -> dict[
     from codd.import_coherence import _collect_test_imports, _iter_py_files, _resolve_ambient_modules
 
     local = _resolve_ambient_modules(profile) | {profile.package_name}
+    # The project's own test tree is part of the project, never a registry
+    # distribution: declaring a dependency cannot provide it.
+    test_root = Path(profile.test_root)
+    if len(test_root.parts) == 1 and (project_root / test_root).is_dir():
+        local.add(test_root.name)
     imports: dict[str, str] = {}
     for path in _iter_py_files(project_root / profile.package_root, project_root):
         try:
@@ -218,6 +223,11 @@ def _python_dependency_edit(original: str, output: str) -> str:
     old = project.get("dependencies", [])
     if not isinstance(old, list) or "dependencies" in (project.get("dynamic") or ()):
         raise ValueError("the manifest does not use a static [project].dependencies array")
+    if new == []:
+        raise ValueError(
+            "the proposal names no registry distribution for these imports; "
+            "if an import is not a published distribution, correct it in the named source file"
+        )
     if (
         not isinstance(new, list) or not new
         or any(not isinstance(req, str) or not re.fullmatch(

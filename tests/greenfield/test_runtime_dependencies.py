@@ -391,3 +391,76 @@ def test_dependency_repair_prompt_carries_the_project_requirements(tmp_path, off
     prompt = json.loads(calls.read_text().strip())
     assert requirement in prompt
     assert "sample_lib" in prompt
+
+
+def _package_importing_the_test_tree(root: Path, *, with_test_tree: bool) -> Path:
+    _project(root, external=False)
+    (root / "src/demo/tooling.py").write_text(
+        "def load():\n"
+        "    from tests.helpers.model import VALUE\n"
+        "    return VALUE\n"
+    )
+    if with_test_tree:
+        helpers = root / "tests" / "helpers"
+        helpers.mkdir(parents=True)
+        (root / "tests/__init__.py").write_text("")
+        (helpers / "__init__.py").write_text("")
+        (helpers / "model.py").write_text("VALUE = 42\n")
+    (root / "pyproject.toml").write_text(_BASELINE_MANIFEST)
+    return root
+
+
+def test_the_projects_own_test_tree_is_not_an_undeclared_dependency(tmp_path, offline_install):
+    root = _package_importing_the_test_tree(tmp_path / "project", with_test_tree=True)
+    prompts = []
+
+    def propose(prompt: str) -> str:
+        prompts.append(prompt)
+        return "[]"
+
+    result = project_types.provision_project_env(
+        root, language="python", project_name="demo", propose_dependencies=propose,
+    )
+
+    assert result.ok, result.detail
+    assert not prompts
+    assert (root / "pyproject.toml").read_text() == _BASELINE_MANIFEST
+    assert [deps for _, deps in offline_install] == [[]]
+
+
+def test_an_import_named_like_the_test_tree_stays_red_when_the_project_has_no_test_tree(
+    tmp_path, offline_install,
+):
+    root = _package_importing_the_test_tree(tmp_path / "project", with_test_tree=False)
+    prompts = []
+
+    def propose(prompt: str) -> str:
+        prompts.append(prompt)
+        return "[]"
+
+    result = project_types.provision_project_env(
+        root, language="python", project_name="demo", propose_dependencies=propose,
+    )
+
+    assert not result.ok
+    assert "tests (src/demo/tooling.py)" in result.detail
+    assert len(prompts) == 1
+    assert (root / "pyproject.toml").read_text() == _BASELINE_MANIFEST
+
+
+def test_an_empty_proposal_is_reported_as_no_distribution_not_as_a_malformed_reply(
+    tmp_path, offline_install,
+):
+    root = _project(tmp_path / "project")
+    _checkpoint(root)
+    command, calls = _fake_ai(tmp_path, [])
+
+    result = _pipeline(command).run(root, resume=True)
+
+    assert result.status == "failed"
+    assert "sample_lib (src/demo/__init__.py)" in result.error
+    assert "names no registry distribution" in result.error
+    assert "correct it in the named source file" in result.error
+    assert "expected a nonempty JSON array" not in result.error
+    assert len(calls.read_text().splitlines()) == 1
+    assert (root / "pyproject.toml").read_text() == _BASELINE_MANIFEST
