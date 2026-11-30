@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from functools import cache
 from io import BytesIO
+from math import isfinite
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
@@ -37,6 +38,7 @@ from codd.path_safety import iter_project_glob
 from codd.reference_resolution import AUDIT_RELATIVE_PATH
 from codd.repair.verify_runner import VerifyRunner, _command_output_tail
 from codd.scanner import build_document_reference_index
+from codd.timing import RunTimer
 from codd.verifiable_behavior_audit import coverage_gate_enabled
 from codd.vb_marker_authenticity import _scan_cover_markers_with_lines
 
@@ -380,6 +382,30 @@ class _Suite:
     run_label: str = ""
 
 
+def _summarize_case_timings(observations):
+    # Adapters supply (case, {file, phases}) pairs. A command may launch the
+    # same case more than once, so sum those samples before counting cases.
+    by_case = defaultdict(Counter)
+    for case, timing in observations:
+        for phase, seconds in timing["phases"].items():
+            if isinstance(seconds, (int, float)) and isfinite(seconds) and seconds >= 0:
+                by_case[timing["file"], case][phase] += seconds
+    phases = Counter()
+    files = {}
+    cases = []
+    for (file, case), durations in by_case.items():
+        phases.update(durations)
+        seconds = sum(durations.values())
+        file_summary = files.setdefault(file, {"seconds": 0.0, "cases": 0})
+        file_summary["seconds"] += seconds
+        file_summary["cases"] += 1
+        cases.append({"case": case, "phases": dict(durations), "seconds": seconds})
+    return {
+        "phases": dict(phases), "files": files,
+        "slowest": sorted(cases, key=lambda item: (-item["seconds"], item["case"]))[:20],
+    } if cases else {}
+
+
 def _writes(before, after):
     return {rel: after.get(rel) for rel in before.keys() | after.keys()
             if before.get(rel) != after.get(rel)}
@@ -495,8 +521,10 @@ class _Feedback:
         self.snapshot.restore(target)
         shell = isinstance(self.command, str)
         started = time.monotonic()
+        timer = RunTimer(started=started)
         self.pipeline.echo(f"[implement test feedback] {purpose}: {self.display}" + (f" [{case}]" if case else ""))
         timeout = self.timeout if timeout is None else timeout
+        observations = []
         try:
             with tempfile.TemporaryDirectory(prefix="codd-test-feedback-") as directory:
                 scratch = Path(directory)
@@ -521,7 +549,9 @@ class _Feedback:
                         process.wait()
                         raise
                 output = _command_output_tail(strip_ansi(out), strip_ansi(err))
-                cases, failures, unavailable, collection_errors = self.adapter.read(scratch, process.returncode, output)
+                cases, failures, unavailable, collection_errors, *observations = self.adapter.read(
+                    scratch, process.returncode, output
+                )
                 result = _Suite(cases, failures, unavailable, collection_errors=collection_errors, output=output)
         except subprocess.TimeoutExpired:
             result = _Suite(unavailable=f"test command exceeded {timeout:g}s", timed_out=True)
@@ -532,14 +562,25 @@ class _Feedback:
             result.unavailable = "test environment changed during test execution"
         if case and set(result.cases) != {case} and result.unavailable is None:
             result.unavailable = _MISSING_SELECTED_CASE
+        seconds = None
         if purpose == "isolate":
-            round_record["isolated_seconds"] += time.monotonic() - started
+            seconds = timer.elapsed(time.monotonic)
+            round_record["isolated_seconds"] += seconds
+        timing = timer.fields(seconds)
         # Resolve ownership against the artifacts used to start this run.
         self.snapshot.restore(target)
         event = {
             "purpose": purpose, "command": self.display, "cwd": str(self.cwd),
             "executed_cases": len(result.cases), "failures_and_errors": len(result.failures),
+            **timing,
         }
+        if observations:
+            try:
+                summary = _summarize_case_timings(observations[0])
+            except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
+                summary = {}  # Optional adapter data must not affect feedback decisions.
+            if summary:
+                event["case_timings"] = summary
         if case:
             event["case"] = case
         if result.unavailable:

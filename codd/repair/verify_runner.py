@@ -8,6 +8,9 @@ import json
 import os
 import re
 import shlex
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,6 +40,36 @@ from codd.project_types import node_install_command
 from codd.repair.schema import VerificationFailureReport, VerificationObservation
 from codd.repair.test_failure_attribution import attribute_command_failure
 from codd.test_detection import detect_test_command
+from codd.timing import RunTimer
+
+
+_verification_commands: ContextVar[list[dict[str, Any]] | None] = ContextVar(
+    "verification_commands", default=None,
+)
+
+
+@contextmanager
+def capture_verification_commands() -> Iterator[list[dict[str, Any]]]:
+    """Collect command timings within one stage run, without changing its verdict API."""
+    commands: list[dict[str, Any]] = []
+    token = _verification_commands.set(commands)
+    try:
+        yield commands
+    finally:
+        _verification_commands.reset(token)
+
+
+@contextmanager
+def _timed_verification_command(command: str, *, node_id: str | None = None) -> Iterator[dict[str, Any]]:
+    commands = _verification_commands.get()
+    entry = {"node_id": node_id, "command": command, "passed": False}
+    timer = RunTimer() if commands is not None else None
+    try:
+        yield entry
+    finally:
+        if timer is not None:
+            entry.update(timer.fields())
+            commands.append(entry)
 
 
 DEFAULT_CHECKS: tuple[str, ...] = (
@@ -535,10 +568,9 @@ class VerifyRunner:
                 # ``cwd`` threads through every template's ``execute`` so this is
                 # correct for vitest/playwright/curl alike. (The pytest evidence
                 # path already passes ``cwd`` in ``_run_evidence_command``.)
-                result = _template_execute(
-                    template, command, cwd=self.project_root, env=spawn_env
-                )
-                passed = bool(getattr(result, "passed", False))
+                with _timed_verification_command(command, node_id=node.id) as timing:
+                    result = _template_execute(template, command, cwd=self.project_root, env=spawn_env)
+                    passed = timing["passed"] = bool(getattr(result, "passed", False))
                 output = _runtime_output(node.id, passed, getattr(result, "output", "") or "")
                 results.append(
                     {
@@ -834,13 +866,15 @@ class VerifyRunner:
         plan = route.plan
         assert plan is not None
         started_at = datetime.now(timezone.utc).isoformat()
-        result = execute_verify_plan(
-            plan,
-            self.project_root,
-            adapter_registry=self._test_adapter_registry(),
-            exec_path_prepend=self._exec_path_prepend(),
-        )
-        mapped = self._tuple_from_execution(plan, result)
+        with _timed_verification_command(plan.command_str) as timing:
+            result = execute_verify_plan(
+                plan,
+                self.project_root,
+                adapter_registry=self._test_adapter_registry(),
+                exec_path_prepend=self._exec_path_prepend(),
+            )
+            mapped = self._tuple_from_execution(plan, result)
+            timing["passed"] = mapped[3] is None
         self._observations[-1].started_at = started_at
         return mapped
 
@@ -1143,9 +1177,11 @@ class VerifyRunner:
         command = self._legacy_detected_test_command(settings, profile)
         if not command:
             return False, None, "no test command detected", None
-        executed, summary, failure = self._run_evidence_command(
-            command, settings, check_name="test_command", label="test command"
-        )
+        with _timed_verification_command(command) as timing:
+            executed, summary, failure = self._run_evidence_command(
+                command, settings, check_name="test_command", label="test command"
+            )
+            timing["passed"] = failure is None
         return executed, command, summary, failure
 
     def _legacy_detected_test_command(
@@ -1598,15 +1634,18 @@ def rerun_verification_tests(project_root: Path, failures: list[VerificationFail
     for failure in failures:
         template_ref = failure.details.get("template_ref")
         try:
-            template = _new_template(
-                VERIFICATION_TEMPLATES[template_ref],
-                template_settings.get(template_ref, {}),
-                per_node_seconds=per_node_seconds,
-            )
-            result = _template_execute(
-                template, failure.details["command"], cwd=runner.project_root, env=spawn_env
-            )
-            all_passed = bool(getattr(result, "passed", False)) and all_passed
+            with _timed_verification_command(failure.details.get("command"),
+                                             node_id=failure.details.get("node_id")) as timing:
+                template = _new_template(
+                    VERIFICATION_TEMPLATES[template_ref],
+                    template_settings.get(template_ref, {}),
+                    per_node_seconds=per_node_seconds,
+                )
+                result = _template_execute(
+                    template, failure.details["command"], cwd=runner.project_root, env=spawn_env
+                )
+                passed = timing["passed"] = bool(getattr(result, "passed", False))
+                all_passed = passed and all_passed
         except Exception:  # noqa: BLE001 - a runtime execution error is a failed confirmation.
             all_passed = False
     return all_passed
