@@ -5,16 +5,19 @@ import os
 import subprocess
 import sys
 from datetime import datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
 
-from codd import repair, timing
+from codd import coverage_execution_coherence as coherence, repair, timing
 from codd.dag import DAG, Node
 from codd.deployment.providers import ai_command
 from codd.greenfield import implement_test_feedback as feedback, pipeline
+from codd.languages.adapters import _pytest_feedback_probe as probe
 from codd.languages.adapters.pytest_feedback import PytestFeedbackAdapter
+from codd.project_types import CampaignReportSpec, VerifyCampaignSpec, VerifyCampaignStep
 from codd.repair import verify_runner
 
 from .conftest import make_stub_project
@@ -224,7 +227,8 @@ def test_timing_y2_probe_and_feedback_summary(tmp_path, monkeypatch):
     class Adapter(PytestFeedbackAdapter):
         def read(self, scratch, returncode, output):
             [report] = scratch.glob("report-*.json")
-            captured.append(json.loads(report.read_text()))
+            assert "case_timings" not in json.loads(report.read_text())
+            captured.append(json.loads(report.with_suffix(".timings").read_text()))
             return super().read(scratch, returncode, output)
 
     env = {key: value for key, value in os.environ.items() if not key.startswith("PYTEST_")}
@@ -239,8 +243,7 @@ def test_timing_y2_probe_and_feedback_summary(tmp_path, monkeypatch):
     suite = engine.run_tests(round_record, "suite")
     assert len(suite.cases) == 3 and not suite.unavailable
 
-    [report] = captured
-    timings = report["case_timings"]
+    [timings] = captured
     phases = {"setup", "call", "teardown"}
     assert timings.keys() == suite.cases.keys()
     assert all(set(item["phases"]) == phases for item in timings.values())
@@ -274,4 +277,229 @@ def test_timing_uses_monotonic_and_tolerates_timestamp_failure(monkeypatch):
     timer = timing.RunTimer()
     assert timer.fields()["seconds"] == 2.5
     monkeypatch.setattr(timing, "datetime", SimpleNamespace(now=Mock(side_effect=OSError)))
-    assert timing.RunTimer(started=10.0).fields(2.5) == {}
+    assert timing.RunTimer(deadline_clock=lambda: 10.0).fields(2.5) == {}
+
+
+@pytest.fixture
+def scripted_feedback(tmp_path, monkeypatch):
+    case = "test_case.py::test_one"
+    script = SimpleNamespace(timings=[], communicate=Mock(return_value=("", "")))
+    adapter = SimpleNamespace(
+        environment=lambda *_: {},
+        instrument_command=lambda command, _: command,
+        read=lambda *_: ({case: "passed"}, [], None, {}, script.timings),
+    )
+    harness = SimpleNamespace(_provision_env=Mock(), _checkpoint=Mock(), echo=Mock())
+    state = {"ignored": [".codd/**"], "environment_paths": []}
+    engine = feedback._Feedback(harness, tmp_path, [], state, {}, {}, adapter, (), [], ())
+    monkeypatch.setattr(feedback.VerifyRunner, "feedback_test_command",
+                        lambda *_: (["fake-suite"], tmp_path, {}, 1.0))
+    record = {"number": 1, "runs": [], "isolated_seconds": 0.0}
+    assert engine.prepare(record) is None
+
+    class Process:
+        returncode = 0
+
+        def __init__(self, command, **kwargs):
+            assert command == ["fake-suite"]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def communicate(self, *, timeout):
+            return script.communicate(timeout=timeout)
+
+    monkeypatch.setattr(feedback, "subprocess", SimpleNamespace(
+        Popen=Process, PIPE=subprocess.PIPE, TimeoutExpired=subprocess.TimeoutExpired,
+    ))
+    return engine, record, case, script
+
+
+def test_timing_g1_wall_clock_precedes_timeout_origin(scripted_feedback, monkeypatch):
+    engine, record, case, script = scripted_feedback
+    reads = []
+    now = 0.0
+
+    def monotonic():
+        reads.append("monotonic")
+        return now
+
+    def wall_clock(_timezone):
+        nonlocal now
+        reads.append("wall")
+        now += 0.01
+        return datetime.fromisoformat("2026-12-01T00:00:00+00:00")
+
+    def communicate(*, timeout):
+        nonlocal now
+        assert reads == ["wall", "monotonic", "monotonic"]
+        assert timeout == pytest.approx(1.0)
+        now += 0.995
+        return "", ""
+
+    clock = SimpleNamespace(monotonic=monotonic)
+    monkeypatch.setattr(feedback, "time", clock)
+    monkeypatch.setattr(timing, "time", clock)
+    monkeypatch.setattr(timing, "datetime", SimpleNamespace(now=wall_clock))
+    script.communicate.side_effect = communicate
+    result = engine.run_tests(record, "isolate", case)
+    assert result.unavailable is None
+    assert record["runs"][0]["seconds"] == record["isolated_seconds"] == pytest.approx(0.995)
+
+
+@pytest.mark.parametrize("file", [Path("checks/test_case.py"), ("checks", "test_case.py")])
+def test_timing_g2_adapter_values_round_trip(scripted_feedback, file):
+    engine, record, _, script = scripted_feedback
+    case = ("test_case.py", "test_one")
+    script.timings = [
+        (case, {"file": file, "phases": {Path("call"): "0.25", "setup": "invalid", "teardown": float("inf")}}),
+        (None, {"file": file, "phases": {"call": 1}}),
+    ]
+    assert engine.run_tests(record, "suite").unavailable is None
+    assert record["runs"][0]["case_timings"] == {
+        "files": {str(file): {"cases": 1, "seconds": 0.25}},
+        "phases": {"call": 0.25},
+        "slowest": [{"case": str(case), "phases": {"call": 0.25}, "seconds": 0.25}],
+    }
+    assert json.loads(json.dumps(record, allow_nan=False)) == record
+    session = {"stages": {"implement": {"test_feedback": {"rounds": [record]}}}}
+    pipeline.save_session(engine.root, session)
+    assert pipeline.load_session(engine.root) == session
+
+
+def test_timing_g3_long_verify_command_is_truncated_only_in_record(tmp_path, monkeypatch):
+    command = "fake-check " + "検" * 8192
+    node_id = "verification:" + "x" * 250
+
+    class Template:
+        def generate_test_command(self, state, kind):
+            return command
+
+        def execute(self, actual, *, cwd):
+            assert actual == command
+            return SimpleNamespace(passed=True, output="")
+
+    monkeypatch.setitem(verify_runner.VERIFICATION_TEMPLATES, "fake-check", Template)
+    dag = DAG()
+    dag.add_node(Node(node_id, "verification_test", attributes={"template_ref": "fake-check"}))
+    runner = verify_runner.VerifyRunner(tmp_path, {})
+    with verify_runner.capture_verification_commands() as commands:
+        [result] = runner._run_verification_tests(dag, {})
+    assert result["passed"] and result["command"] == command
+    [record] = commands
+    assert record["passed"] and record["node_id"] == node_id
+    assert record["command"] == command[:200]
+
+
+@pytest.mark.parametrize("timing_state", ["missing", "corrupt", "partial_write"])
+def test_timing_g3_probe_outcomes_survive_unreadable_timing(tmp_path, monkeypatch, timing_state):
+    adapter = PytestFeedbackAdapter()
+    for name, value in adapter.environment({}, tmp_path, tmp_path, [], None).items():
+        monkeypatch.setenv(name, value)
+    observer = probe._Probe()
+    good, bad = "test_case.py::test_good", "test_case.py::test_bad"
+    observer.phases[good] = dict.fromkeys(("setup", "call", "teardown"), "passed")
+    observer.phases[bad] = {"setup": "passed", "call": "failed", "teardown": "passed"}
+    observer.failures.append({"case": bad, "file": "test_case.py", "detail": "scripted failure"})
+    observer.collection_errors["test_collect.py"] = "scripted collection error"
+    # The outcome shape and the first four adapter values are those of main.
+    expected = {
+        "cases": {good: "passed", bad: "failed"},
+        "failures": observer.failures,
+        "environment": [],
+        "collection_errors": observer.collection_errors,
+        "exitstatus": 1,
+    }
+    if timing_state != "missing":
+        observer.case_timings[good] = {"file": "test_case.py", "phases": {"call": 0.5}}
+    if timing_state == "partial_write":
+        dump = json.dump
+
+        def interrupted_dump(data, stream):
+            if Path(stream.name).suffix == ".timings":
+                report = Path(stream.name).with_suffix(".json")
+                assert json.loads(report.read_text()) == expected
+                stream.write('{"test_case.py::test_good":')
+                raise OSError("scripted timing write failure")
+            dump(data, stream)
+
+        monkeypatch.setattr(probe.json, "dump", interrupted_dump)
+    observer.pytest_sessionfinish(SimpleNamespace(), 1)
+    [report] = tmp_path.glob("report-*.json")
+    assert json.loads(report.read_text()) == expected
+    path = report.with_suffix(".timings")
+    if timing_state == "missing":
+        assert not path.exists()
+    elif timing_state == "corrupt":
+        path.write_bytes(b"\xff")
+    else:
+        assert path.read_text() == '{"test_case.py::test_good":'
+    assert adapter.read(tmp_path, 1, "") == (
+        expected["cases"], expected["failures"], None, expected["collection_errors"], [],
+    )
+
+
+@pytest.mark.parametrize("last_exit", [0, 1])
+def test_timing_g4_typecheck_and_each_campaign_step_persist(tmp_path, monkeypatch, last_exit):
+    root = make_stub_project(tmp_path, "unused-fake-ai")
+    steps = tuple(
+        VerifyCampaignStep(
+            command_argv=(f"fake-{name}",),
+            reports=(CampaignReportSpec(relpath=f".codd/{name}.json", format="fake-report"),),
+        )
+        for name in ("unit", "integration")
+    )
+    profile = SimpleNamespace(test_root="checks", verify_campaign=VerifyCampaignSpec(steps=steps))
+    runners = _fake_runners([])
+    del runners["verify_runner"]
+    autopilot = pipeline.GreenfieldPipeline(echo=Mock(), **runners)
+    monkeypatch.setattr(autopilot, "_resolve_layout_profile", lambda _: profile)
+    monkeypatch.setattr(autopilot, "_layout_inputs", lambda _: ({}, "fake-language", [], ["checks"]))
+    for gate in ("_stage_implement", "_ensure_test_runner", "_enforce_import_coherence",
+                 "_ensure_lock_freshness", "_provision_env", "_enforce_implement_oracle_gate"):
+        monkeypatch.setattr(autopilot, gate, Mock())
+
+    calls = []
+
+    def run_verify(project):
+        runner = verify_runner.VerifyRunner(project, {})
+        executed, failure = runner._run_typecheck_command({"verify": {"typecheck_command": "fake-typecheck"}})
+        assert executed and failure is None
+        return verify_runner.VerificationResult(True, typecheck_executed=executed)
+
+    def run_typecheck(self, command, **kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    def run_campaign_step(argv, **kwargs):
+        [command] = argv
+        calls.append(command)
+        name = command.removeprefix("fake-")
+        (root / ".codd" / f"{name}.json").write_text("{}")
+        return subprocess.CompletedProcess(argv, last_exit if name == "integration" else 0, "", "")
+
+    execution = coherence.RunnerExecution(
+        executed_passed_files=frozenset({"checks/test_case.py"}), total_cases=1, passed_cases=1,
+    )
+    adapter = SimpleNamespace(parse=lambda *a, **kw: execution)
+    monkeypatch.setattr(verify_runner, "run_standalone_verify", run_verify)
+    monkeypatch.setattr(verify_runner.VerifyRunner, "_run_evidence_subprocess", run_typecheck)
+    monkeypatch.setattr(coherence, "subprocess", SimpleNamespace(run=run_campaign_step))
+    monkeypatch.setattr(coherence, "resolve_runner_report_adapter", lambda _: adapter)
+    monkeypatch.setattr(coherence, "build_coherence_report",
+                        lambda *a, **kw: coherence.CoherenceReport("fake", True, detail="scripted pass"))
+    result = autopilot.run(root)
+    assert result.status == ("failed" if last_exit else "success")
+    assert calls == ["fake-typecheck", "fake-unit", "fake-integration"]
+    [initial, unit, integration] = pipeline.load_session(root)["stages"]["verify"]["verification_runs"]
+    [typecheck] = initial["commands"]
+    assert [(entry["kind"], entry["command"], entry["passed"]) for entry in (typecheck, unit, integration)] == [
+        ("typecheck_command", "fake-typecheck", True),
+        ("verify_campaign", "fake-unit", True),
+        ("verify_campaign", "fake-integration", last_exit == 0),
+    ]
+    for entry in (typecheck, unit, integration):
+        assert_timing(entry)

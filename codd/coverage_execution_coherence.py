@@ -1121,6 +1121,7 @@ def run_verify_campaign(
     ``certify_verify_campaign_observable``). A None campaign is the caller's
     NO-OP branch (the gate does not apply to that stack).
     """
+    from codd.repair.verify_runner import _timed_verification_command
 
     project_root = Path(project_root).resolve()
     if config is None:
@@ -1187,14 +1188,16 @@ def run_verify_campaign(
             display = shell_command
         echo(f"[greenfield] verify: running coverage-execution campaign step — {display}")
         try:
-            completed = subprocess.run(
-                argv if use_argv else shell_command,
-                shell=not use_argv,
-                cwd=project_root,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
+            with _timed_verification_command(display, kind="verify_campaign") as timing:
+                completed = subprocess.run(
+                    argv if use_argv else shell_command,
+                    shell=not use_argv,
+                    cwd=project_root,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
+                timing["passed"] = completed.returncode == 0
         except subprocess.TimeoutExpired as exc:
             raise CampaignError(
                 f"verify campaign step timed out after {timeout:g}s: {display}"

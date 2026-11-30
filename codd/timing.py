@@ -6,15 +6,18 @@ import time
 
 
 class RunTimer:
-    def __init__(self, *, started: float | None = None) -> None:
-        self.started = started
+    def __init__(self, *, deadline_clock: Callable[[], float] | None = None) -> None:
+        self.started = None
         self.started_at = None
         try:
-            if self.started is None:
+            if deadline_clock is None:
                 self.started = time.monotonic()
             self.started_at = datetime.now(timezone.utc).isoformat()
         except Exception:  # A missing timestamp must not affect the run.
             pass
+        if deadline_clock is not None:
+            # Sample a deadline's origin after the optional wall-clock work.
+            self.started = deadline_clock()
 
     def elapsed(self, clock: Callable[[], float]) -> float:
         assert self.started is not None

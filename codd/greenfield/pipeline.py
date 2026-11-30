@@ -3480,7 +3480,17 @@ class GreenfieldPipeline:
         # or when an e2e surface exists but the campaign scanned 0 e2e files. NO-OP
         # for a stack with no profile campaign (Python today). It NEVER weakens the
         # verify runner above — it is an additional, stricter gate on top.
-        coherence_detail = self._enforce_coverage_execution_coherence(project_root, options)
+        from codd.repair.verify_runner import capture_verification_commands
+
+        with capture_verification_commands() as commands:
+            try:
+                coherence_detail = self._enforce_coverage_execution_coherence(project_root, options)
+            finally:
+                if commands:
+                    record.setdefault("verification_runs", []).extend(
+                        {**command, "failure_count": int(not command["passed"])}
+                        for command in commands
+                    )
         record["detail"] = detail + coherence_detail
 
     def _enforce_coverage_execution_coherence(

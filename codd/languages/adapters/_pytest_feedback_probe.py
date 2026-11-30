@@ -210,8 +210,14 @@ class _Probe:
             json.dump({
                 "cases": cases, "failures": self.failures, "environment": self.environment,
                 "collection_errors": self.collection_errors, "exitstatus": exitstatus,
-                "case_timings": self.case_timings,
             }, stream)
+        try:
+            if self.case_timings:
+                timing_path = Path(stream.name).with_suffix(".timings")
+                with timing_path.open("w", encoding="utf-8") as timing_stream:
+                    json.dump(self.case_timings, timing_stream)
+        except Exception:  # Timing is optional; the outcome report is already closed.
+            pass
 
     def _project_path(self, filename):
         if str(filename).startswith("<"):

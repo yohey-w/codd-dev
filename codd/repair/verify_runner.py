@@ -60,7 +60,9 @@ def capture_verification_commands() -> Iterator[list[dict[str, Any]]]:
 
 
 @contextmanager
-def _timed_verification_command(command: str, *, node_id: str | None = None) -> Iterator[dict[str, Any]]:
+def _timed_verification_command(
+    command: str | None, *, node_id: str | None = None, kind: str | None = None,
+) -> Iterator[dict[str, Any]]:
     commands = _verification_commands.get()
     entry = {"node_id": node_id, "command": command, "passed": False}
     timer = RunTimer() if commands is not None else None
@@ -68,6 +70,13 @@ def _timed_verification_command(command: str, *, node_id: str | None = None) -> 
         yield entry
     finally:
         if timer is not None:
+            if command is not None:
+                try:
+                    entry["command"] = str(command)[:200]
+                except Exception:
+                    entry["command"] = None  # A display value must not affect verification.
+            if kind is not None:
+                entry["kind"] = kind
             entry.update(timer.fields())
             commands.append(entry)
 
@@ -819,9 +828,11 @@ class VerifyRunner:
         command = self._resolve_typecheck_command(settings)
         if not command:
             return False, None
-        executed, _summary, failure = self._run_evidence_command(
-            command, settings, check_name="typecheck_command", label="typecheck command"
-        )
+        with _timed_verification_command(command, kind="typecheck_command") as timing:
+            executed, _summary, failure = self._run_evidence_command(
+                command, settings, check_name="typecheck_command", label="typecheck command"
+            )
+            timing["passed"] = failure is None
         return executed, failure
 
     def _resolve_typecheck_command(self, settings: dict[str, Any]) -> str | None:

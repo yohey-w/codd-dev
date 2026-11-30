@@ -382,14 +382,33 @@ class _Suite:
     run_label: str = ""
 
 
+def _timing_name(value) -> str:
+    if value is None:
+        raise ValueError("missing timing name")
+    # Use a plain string even if the adapter supplies a string subclass.
+    return str.__str__(str(value))
+
+
 def _summarize_case_timings(observations):
     # Adapters supply (case, {file, phases}) pairs. A command may launch the
     # same case more than once, so sum those samples before counting cases.
     by_case = defaultdict(Counter)
-    for case, timing in observations:
-        for phase, seconds in timing["phases"].items():
-            if isinstance(seconds, (int, float)) and isfinite(seconds) and seconds >= 0:
-                by_case[timing["file"], case][phase] += seconds
+    for observation in observations:
+        try:
+            case, timing = observation
+            key = (_timing_name(timing["file"]), _timing_name(case))
+            samples = timing["phases"].items()
+        except Exception:  # Optional adapter values may be malformed.
+            continue
+        for phase, seconds in samples:
+            if isinstance(seconds, bool):
+                continue
+            try:
+                phase, seconds = _timing_name(phase), float(seconds)
+            except Exception:  # An adapter's conversion may fail.
+                continue
+            if isfinite(seconds) and seconds >= 0:
+                by_case[key][phase] += seconds
     phases = Counter()
     files = {}
     cases = []
@@ -400,6 +419,10 @@ def _summarize_case_timings(observations):
         file_summary["seconds"] += seconds
         file_summary["cases"] += 1
         cases.append({"case": case, "phases": dict(durations), "seconds": seconds})
+    if (any(not isfinite(seconds) for seconds in phases.values())
+            or any(not isfinite(item["seconds"]) for item in files.values())
+            or any(not isfinite(item["seconds"]) for item in cases)):
+        return {}  # The optional summary cannot represent overflowing totals.
     return {
         "phases": dict(phases), "files": files,
         "slowest": sorted(cases, key=lambda item: (-item["seconds"], item["case"]))[:20],
@@ -520,8 +543,8 @@ class _Feedback:
         target = self.target if target is None else target
         self.snapshot.restore(target)
         shell = isinstance(self.command, str)
-        started = time.monotonic()
-        timer = RunTimer(started=started)
+        timer = RunTimer(deadline_clock=time.monotonic)
+        started = timer.started
         self.pipeline.echo(f"[implement test feedback] {purpose}: {self.display}" + (f" [{case}]" if case else ""))
         timeout = self.timeout if timeout is None else timeout
         observations = []
@@ -577,7 +600,7 @@ class _Feedback:
         if observations:
             try:
                 summary = _summarize_case_timings(observations[0])
-            except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
+            except Exception:
                 summary = {}  # Optional adapter data must not affect feedback decisions.
             if summary:
                 event["case_timings"] = summary
