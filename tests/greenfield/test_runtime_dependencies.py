@@ -393,16 +393,19 @@ def test_dependency_repair_prompt_carries_the_project_requirements(tmp_path, off
     assert "sample_lib" in prompt
 
 
-def _package_importing_the_test_tree(root: Path, *, with_test_tree: bool) -> Path:
+def _package_importing_the_test_tree(root: Path, *, test_tree: str) -> Path:
     _project(root, external=False)
     (root / "src/demo/tooling.py").write_text(
         "def load():\n"
         "    from tests.helpers.model import VALUE\n"
         "    return VALUE\n"
     )
-    if with_test_tree:
+    if test_tree != "absent":
+        (root / "tests").mkdir()
+        (root / "tests/test_demo.py").write_text("def test_demo():\n    assert True\n")
+    if test_tree == "has-the-module":
         helpers = root / "tests" / "helpers"
-        helpers.mkdir(parents=True)
+        helpers.mkdir()
         (root / "tests/__init__.py").write_text("")
         (helpers / "__init__.py").write_text("")
         (helpers / "model.py").write_text("VALUE = 42\n")
@@ -411,7 +414,7 @@ def _package_importing_the_test_tree(root: Path, *, with_test_tree: bool) -> Pat
 
 
 def test_the_projects_own_test_tree_is_not_an_undeclared_dependency(tmp_path, offline_install):
-    root = _package_importing_the_test_tree(tmp_path / "project", with_test_tree=True)
+    root = _package_importing_the_test_tree(tmp_path / "project", test_tree="has-the-module")
     prompts = []
 
     def propose(prompt: str) -> str:
@@ -428,10 +431,9 @@ def test_the_projects_own_test_tree_is_not_an_undeclared_dependency(tmp_path, of
     assert [deps for _, deps in offline_install] == [[]]
 
 
-def test_an_import_named_like_the_test_tree_stays_red_when_the_project_has_no_test_tree(
-    tmp_path, offline_install,
-):
-    root = _package_importing_the_test_tree(tmp_path / "project", with_test_tree=False)
+@pytest.mark.parametrize("test_tree", ["absent", "lacks-the-module"])
+def test_an_import_the_projects_test_tree_does_not_contain_stays_red(tmp_path, offline_install, test_tree):
+    root = _package_importing_the_test_tree(tmp_path / "project", test_tree=test_tree)
     prompts = []
 
     def propose(prompt: str) -> str:

@@ -182,11 +182,8 @@ def _python_runtime_imports(project_root: Path, profile: LayoutProfile) -> dict[
     from codd.import_coherence import _collect_test_imports, _iter_py_files, _resolve_ambient_modules
 
     local = _resolve_ambient_modules(profile) | {profile.package_name}
-    # The project's own test tree is part of the project, never a registry
-    # distribution: declaring a dependency cannot provide it.
     test_root = Path(profile.test_root)
-    if len(test_root.parts) == 1 and (project_root / test_root).is_dir():
-        local.add(test_root.name)
+    test_tree = test_root.name if len(test_root.parts) == 1 and (project_root / test_root).is_dir() else None
     imports: dict[str, str] = {}
     for path in _iter_py_files(project_root / profile.package_root, project_root):
         try:
@@ -206,9 +203,31 @@ def _python_runtime_imports(project_root: Path, profile: LayoutProfile) -> dict[
             ):
                 node.body.clear()
         static, dynamic = _collect_test_imports(tree)
-        for module in sorted((static | dynamic) - local):
+        referenced = (static | dynamic) - local
+        if test_tree in referenced and _imports_stay_in_project_tree(tree, project_root, test_tree):
+            # Modules of the project's own test tree are part of the project,
+            # never a registry distribution: no declaration can provide them.
+            referenced.discard(test_tree)
+        for module in sorted(referenced):
             imports.setdefault(module, path.relative_to(project_root).as_posix())
     return imports
+
+
+def _imports_stay_in_project_tree(tree: ast.AST, project_root: Path, head: str) -> bool:
+    """Whether every static import under ``head`` names a module present in the project."""
+    modules: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            modules.append(node.module)
+    modules = [module for module in modules if module.split(".")[0] == head]
+
+    def present(module: str) -> bool:
+        location = project_root.joinpath(*module.split("."))
+        return location.is_dir() or location.with_suffix(".py").is_file()
+
+    return bool(modules) and all(present(module) for module in modules)
 
 
 def _python_dependency_edit(original: str, output: str) -> str:
