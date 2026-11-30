@@ -1260,6 +1260,48 @@ def test_test_generation_prompt_omits_e2e_rule_for_browser_modality():
     assert "Test-helper import coherence" in prompt
 
 
+def _test_authoring_prompt(feedback: str | None = None) -> str:
+    return _build_implementation_prompt(
+        config={"project": {"language": "python"}},
+        design_context=DesignContext(
+            node_id="test:acceptance",
+            path=Path("docs/test/acceptance_criteria.md"),
+            content="# Acceptance criteria\n",
+        ),
+        spec=ImplementSpec("docs/test/acceptance_criteria.md", ["src/tests"]),
+        dependency_documents=[],
+        conventions=[],
+        coding_principles=None,
+        feedback=feedback,
+    )
+
+
+def test_test_generation_prompt_forbids_a_test_that_waits_for_a_persons_record():
+    """A test that passes only once a person has filled in a record can never go
+    green in an unattended run. The rule must reach the first generation and the
+    regeneration that carries returned test failures."""
+    for prompt in (_test_authoring_prompt(), _test_authoring_prompt("1 failed: tests/test_x.py::test_review")):
+        assert "Executed evidence only (a test must not wait for a person)" in prompt
+        assert "Do NOT write a test that reads a record a person fills in" in prompt
+        assert "do not create such a record as an output file" in prompt
+        assert "never fill in a person's verdict yourself" in prompt
+        assert "`codd: blocked vb=<id> reason=<short_reason>` marker rather than a test that waits" in prompt
+
+
+def test_non_test_generation_prompt_omits_the_persons_record_rule():
+    prompt = _build_implementation_prompt(
+        config={"project": {"language": "python"}},
+        design_context=DesignContext(
+            node_id="design:summary", path=Path("docs/design/summary.md"), content="# Summary design\n",
+        ),
+        spec=ImplementSpec("docs/design/summary.md", ["src/app"]),
+        dependency_documents=[],
+        conventions=[],
+        coding_principles=None,
+    )
+    assert "Executed evidence only" not in prompt
+
+
 def test_non_test_generation_prompt_omits_e2e_no_runtime_import_rule():
     """The e2e-contract guidance is gated to test-targeting runs only."""
     prompt = _build_implementation_prompt(

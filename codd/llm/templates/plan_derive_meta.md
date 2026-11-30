@@ -31,6 +31,15 @@ material implementation task is implied but not explicit, state that inference
 in the description. Do not add recommendations from an assumed technology
 stack.
 
+Derive only what this run can produce by writing and executing its own
+outputs. A verdict that only a person can give — a review, an observation made
+by looking at, listening to, or using the product, an approval — is not such an
+output. Do not derive a task or an expected output that records a person's
+verdict, and do not make such a record a condition for the tests to pass. When
+a design document asks for that kind of human check, derive tasks for the part
+an executed check can observe and leave the human check where the document
+states it.
+
 When a design document authors documentation or diagrams only — it defines no
 code artifact to write — its derived task must declare that document's own path
 as its sole entry in `expected_outputs`. Do not invent code-shaped outputs or

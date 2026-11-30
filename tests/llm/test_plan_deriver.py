@@ -660,3 +660,20 @@ def test_plan_derive_meta_declares_doc_only_output_rule():
 
     assert "authors documentation or diagrams only" in template
     assert "sole entry in `expected_outputs`" in template
+
+
+def test_plan_derive_meta_keeps_a_persons_verdict_out_of_tasks_and_gates():
+    """A design may ask for a check only a person can make. The deriver must not
+    turn it into an output this run has to produce or into a condition for the
+    tests to pass: no run can supply a person's verdict, so the suite could never
+    go green. Field case: a design sentence asking for a manual review became a
+    task output "review record" plus "require a passing review"."""
+    from codd.llm.plan_deriver import DEFAULT_TEMPLATE_PATH
+
+    template = " ".join(DEFAULT_TEMPLATE_PATH.read_text(encoding="utf-8").split())
+
+    assert "A verdict that only a person can give" in template
+    assert "Do not derive a task or an expected output that records a person's verdict" in template
+    assert "do not make such a record a condition for the tests to pass" in template
+    assert "leave the human check where the document states it" in template
+

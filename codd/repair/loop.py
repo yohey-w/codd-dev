@@ -205,6 +205,9 @@ class RepairLoop:
         # ``engine_failure_strikes`` CONSECUTIVE strikes on the SAME key rule it
         # unrepairable. "Is this observed failure repairable?" is open-world — it
         # gets STEERED (retried within budget), never JUDGED terminal on one strike.
+        # The counter is keyed by the failure's STABLE identity (_strike_key), not
+        # by its full message: the same failing test prints different text on every
+        # run, and a re-verify would otherwise restart its strikes from zero.
         strikes: dict[tuple[str, tuple[str, ...], tuple[str, ...]], int] = {}
         engine_failure_strikes = _engine_failure_strikes(codd_yaml)
 
@@ -231,7 +234,15 @@ class RepairLoop:
             classification = self._classify_violations(current_violations, resolved_baseline_ref)
             pre_existing = _merge_violations(pre_existing, classification.pre_existing)
             unrepairable = _merge_violations(unrepairable, classification.unrepairable)
-            if not classification.repairable:
+            # A failure already ruled unrepairable by strikes stays ruled out when a
+            # re-verify reports it again; it does not consume further attempts.
+            repairable = []
+            for violation in classification.repairable:
+                if strikes.get(_strike_key(violation), 0) < engine_failure_strikes:
+                    repairable.append(violation)
+                elif all(_strike_key(known) != _strike_key(violation) for known in unrepairable):
+                    unrepairable = _merge_violations(unrepairable, [violation])
+            if not repairable:
                 status = _classified_work_status(applied_patch_files, pre_existing, unrepairable)
                 return self._finalize(
                     session_dir,
@@ -246,8 +257,8 @@ class RepairLoop:
                     reason=self._terminal_reason(pre_existing + unrepairable, dag),
                 )
 
-            current_failure = self._pick_primary_violation(classification.repairable, dag)
-            failure_key = _violation_key(current_failure)
+            current_failure = self._pick_primary_violation(repairable, dag)
+            failure_key = _strike_key(current_failure)
             self._evidence_paths.update(self._declared_evidence_paths(current_failure, dag, codd_yaml))
             candidate = capture_candidate(self.project_root, self._evidence_paths, self._evidence_config)
             evidence = self._active_evidence = {
@@ -299,7 +310,7 @@ class RepairLoop:
                 if strikes[failure_key] < engine_failure_strikes:
                     continue
                 unrepairable = _merge_violations(unrepairable, [current_failure])
-                current_violations = _without_violation(classification.repairable, current_failure)
+                current_violations = _without_violation(repairable, current_failure)
                 if not current_violations:
                     status = _classified_work_status(applied_patch_files, pre_existing, unrepairable)
                     return self._finalize(
@@ -503,7 +514,7 @@ class RepairLoop:
                     strikes[failure_key] = strikes.get(failure_key, 0) + 1
                     if strikes[failure_key] >= engine_failure_strikes:
                         unrepairable = _merge_violations(unrepairable, [current_failure])
-                        current_violations = _without_violation(classification.repairable, current_failure)
+                        current_violations = _without_violation(repairable, current_failure)
                         if not current_violations:
                             status = _classified_work_status(applied_patch_files, pre_existing, unrepairable)
                             return self._finalize(
@@ -1269,6 +1280,24 @@ def _violation_key(violation: VerificationFailureReport) -> tuple[str, tuple[str
         tuple(violation.failed_nodes),
         tuple(violation.error_messages),
     )
+
+
+def _strike_key(violation: VerificationFailureReport) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+    """Identity of a failure across verify runs, for the strike counter only.
+
+    A runner's output names the failing cases on their own lines and surrounds
+    them with text that changes from run to run (durations, addresses, temporary
+    paths). When such lines are present they identify the failure; otherwise the
+    full message does, exactly as ``_violation_key``.
+    """
+    cases: set[str] = set()
+    for message in violation.error_messages:
+        for line in str(message).splitlines():
+            text = line.strip()
+            if text.startswith("FAILED ") or "--- FAIL" in text:
+                cases.add(text.partition(" - ")[0].partition(" (")[0])
+    identity = tuple(sorted(cases)) if cases else tuple(violation.error_messages)
+    return (violation.check_name, tuple(violation.failed_nodes), identity)
 
 
 def _positive_attempts(value: Any) -> int:
