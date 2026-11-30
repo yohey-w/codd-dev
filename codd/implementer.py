@@ -3923,6 +3923,11 @@ def _build_implementation_prompt(
                 "- WHEN the design does declare one, derive the allowed-dependency / structure data VERBATIM from the dependencies the design itself declares — do NOT hand-author a layer map or an allowed-imports table inside the test. An invented copy of the dependency contract is a second source of truth that can itself be wrong; a declared governance test READS the declared structure, it does not restate it.",
                 "- Absent such a declaration, do not generate a structural gate at all: assert the system's designed BEHAVIOR, not the shape of its source tree. The project's own toolchain owns its architecture, and a self-authored structural probe only adds a drift axis.",
                 "",
+                "Executed evidence only (a test must not wait for a person):",
+                "- A test's verdict must come only from what the test itself executes and observes in this run. Do NOT write a test that reads a record a person fills in — a review result, an observation log, a sign-off or an approval — and passes or fails on its contents, and do not create such a record as an output file. This run cannot produce a person's verdict, so a suite that waits for one can never pass honestly.",
+                "- When the design asks for a check that only a person can make, automate the part an executed test can observe and assert that part. Leave the human check where the design states it: do not restate it as a test, and never fill in a person's verdict yourself.",
+                "- If a DECLARED verifiable behavior can only be confirmed by a person, give it the explicit `codd: blocked vb=<id> reason=<short_reason>` marker rather than a test that waits for a person's record.",
+                "",
             ]
         )
 
