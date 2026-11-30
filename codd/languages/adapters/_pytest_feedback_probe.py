@@ -111,6 +111,7 @@ class _Probe:
         self.report_directory = Path(os.environ["CODD_TEST_FEEDBACK_REPORT"])
         self.bypassed = False
         self.phases = defaultdict(dict)
+        self.case_timings = {}
         self.failures = []
         self.environment = []
         self.collection_errors = {}
@@ -183,6 +184,12 @@ class _Probe:
             })
         outcome = report.outcome if not getattr(report, "wasxfail", None) else "skipped"
         self.phases[case][report.when] = outcome
+        # The runner already times each phase with its monotonic clock.
+        seconds = getattr(report, "duration", None)
+        if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
+            timing = self.case_timings.setdefault(case, {"file": file or item.nodeid.partition("::")[0], "phases": {}})
+            phases = timing["phases"]
+            phases[report.when] = phases.get(report.when, 0.0) + seconds
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_sessionfinish(self, session, exitstatus):
@@ -204,6 +211,13 @@ class _Probe:
                 "cases": cases, "failures": self.failures, "environment": self.environment,
                 "collection_errors": self.collection_errors, "exitstatus": exitstatus,
             }, stream)
+        try:
+            if self.case_timings:
+                timing_path = Path(stream.name).with_suffix(".timings")
+                with timing_path.open("w", encoding="utf-8") as timing_stream:
+                    json.dump(self.case_timings, timing_stream)
+        except Exception:  # Timing is optional; the outcome report is already closed.
+            pass
 
     def _project_path(self, filename):
         if str(filename).startswith("<"):

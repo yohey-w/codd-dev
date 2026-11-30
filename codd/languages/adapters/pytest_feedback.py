@@ -67,10 +67,10 @@ class PytestFeedbackAdapter:
 
     def read(
         self, scratch: Path, returncode: int, output: str,
-    ) -> tuple[dict[str, str], list[dict], str | None, dict[str, str]]:
+    ) -> tuple[dict[str, str], list[dict], str | None, dict[str, str], list[tuple[str, dict]]]:
         try:
             reports = [
-                json.loads(path.read_text(encoding="utf-8"))
+                (path, json.loads(path.read_text(encoding="utf-8")))
                 for path in sorted(scratch.glob("report-*.json"))
             ]
             if not reports:
@@ -80,20 +80,27 @@ class PytestFeedbackAdapter:
                 126: "permission denied starting the test command",
                 127: "test executable unavailable",
             }.get(returncode, "test command did not produce a case-level report")
-            return {}, [], f"{reason}\n{output}".rstrip(), {}
+            return {}, [], f"{reason}\n{output}".rstrip(), {}, []
 
         cases = {}
         failures = []
         unavailable = None
         collection_errors = {}
+        case_timings = []
         collection_interrupted = False
         precedence = {"passed": 0, "skipped": 1, "failed": 2}
-        for report in reports:
+        for path, report in reports:
             for case, status in report["cases"].items():
                 if case not in cases or precedence[status] > precedence[cases[case]]:
                     cases[case] = status
             failures.extend(report["failures"])
             collection_errors.update(report["collection_errors"])
+            try:
+                timings = json.loads(path.with_suffix(".timings").read_text(encoding="utf-8"))
+                if isinstance(timings, dict):
+                    case_timings.extend(timings.items())
+            except (OSError, ValueError, RecursionError):
+                pass  # Missing, unreadable or incomplete timing leaves the verdict intact.
             if report["environment"]:
                 unavailable = unavailable or report["environment"][0]
             if report["exitstatus"] == 2 and report["collection_errors"] and not report["cases"]:
@@ -105,12 +112,12 @@ class PytestFeedbackAdapter:
         failures = [failure for failure in failures if failure["file"] not in collection_errors]
         completed = returncode in (0, 1, 5) or returncode == 2 and collection_interrupted
         if unavailable:
-            return cases, failures, unavailable, collection_errors
+            return cases, failures, unavailable, collection_errors, case_timings
         if f'Error importing plugin "{_PROBE.stem}"' in output:
             unavailable = f"test command could not load the feedback probe\n{output}"
         elif not completed or (returncode == 1 and not (failures or collection_errors)):
             unavailable = f"test command could not complete (exit {returncode})\n{output}"
-        return cases, failures, unavailable, collection_errors
+        return cases, failures, unavailable, collection_errors, case_timings
 
     def test_metrics(
         self, path: str, content: bytes, *, callable_assertions: Collection[str],
