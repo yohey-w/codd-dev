@@ -160,8 +160,6 @@ def test_y9_returns_baseline_failure_on_the_next_selection(run_feedback, already
     observer = rounds[-1]["attempts"][-1]
     assert (observer["owner"], observer["decision"], observer["isolated_before"]) == ("observer", "accepted", 0)
     if already_handled:
-        assert rounds[1]["reused_suites"][0]["purpose"] == "round 2 suite"
-        assert rounds[1]["runs"][0]["purpose"] == "isolate"
         assert rounds[1]["runs"][0]["failures_and_errors"] == 0
 
 

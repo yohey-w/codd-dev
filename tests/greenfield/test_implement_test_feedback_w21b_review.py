@@ -221,39 +221,23 @@ def test_reprovisioning_invalidates_pending_observations(tmp_path, monkeypatch):
         n_provisions += 1
         write(root, RUNTIME, "new" if n_provisions > 1 else "old")
 
-    def outcomes(root, selected):
-        new_environment = (root / RUNTIME).read_text() == "new"
-        repaired = revised(root, REPAIR)
-        cases = {
-            A: "passed" if repaired else "failed",
-            B: "failed" if repaired and not selected and not new_environment else "passed",
-            C: "passed" if revised(root, THIRD) or new_environment else "failed",
-        }
-        return ({selected: cases[selected]} if selected else cases), {B: {"origin": THIRD}}
+    def edit(root, owner, scope):
+        if owner == "third":
+            write(root, RUNTIME, "changed by candidate")
+        else:
+            [name] = scope.names
+            write(root, name, (root / name).read_text() + "\n# revised\n")
 
-    case = fake(tmp_path, monkeypatch, [ref("repair", REPAIR), ref("observer", TEST), ref("third", THIRD)],
-                outcomes, provision=provision)
-    verdict = engine._Feedback.gate_problem
-
-    def change_environment(self, record, target):
-        self.snapshot.restore(target)
-        if revised(case.root, THIRD):
-            write(case.root, RUNTIME, "changed during candidate checks")
-        return verdict(self, record, target)
-
-    monkeypatch.setattr(engine._Feedback, "gate_problem", change_environment)
+    case = fake(tmp_path, monkeypatch, [ref("repair", HELPER), ref("observer", TEST), ref("third", THIRD)],
+                baseline_script(reprovision=True), edit=edit, provision=provision)
     state = case.drive(4)
     assert [(a, b) for a, b, _ in attempts(state)] == [("repair", "accepted"), ("third", "rejected")]
     assert "discarding and reprovisioning" in attempts(state)[1][2]
     assert [owner for owner, _ in case.prompts] == ["repair", "third"] and n_provisions == 2
     [record] = state["rounds"]
     assert record["unstable_observations"][0]["case"] == B
-    assert record["unstable_observations"][0]["failed_in"].endswith("(candidate suite)")
-    [initial] = [run for run in record["runs"] if run["purpose"] == "round 1 suite"]
-    assert initial["cases"][B] == "passed"
-    [reprovisioned] = [run for run in record["runs"] if run["purpose"] == "suite after reprovisioning"]
-    assert reprovisioned["failures_and_errors"] == 0
-    assert record["attempts"][0]["suite_after"] == 2
+    assert record["runs"][-1]["purpose"] == "suite after reprovisioning"
+    assert record["runs"][-1]["failures_and_errors"] == 0
     assert state["pending_unstable"] == {} and record["stop"]
 
 

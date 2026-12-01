@@ -19,7 +19,7 @@ from fnmatch import fnmatchcase
 from functools import cache
 from io import BytesIO
 from pathlib import Path
-from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile, ZipInfo
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from codd.ai_usage import resolve_usage_log
 from codd.ansi import strip_ansi
@@ -34,7 +34,7 @@ from codd.languages.builtin_adapters import ensure_builtin_adapters_registered
 from codd.languages.contract import resolve_language_profile
 from codd.languages.registry import UnknownLanguageError, default_adapter_registry
 from codd.operational_e2e_audit import _COVER_MARKER_RE
-from codd.path_safety import iter_project_glob
+from codd.path_safety import iter_project_glob, project_relative_path
 from codd.reference_resolution import AUDIT_RELATIVE_PATH
 from codd.repair.history import record_full_failure
 from codd.repair.verify_runner import VerifyRunner, _command_output_tail
@@ -359,15 +359,8 @@ def recover_interrupted_feedback(root, record, echo, checkpoint) -> None:
         if had_baseline and snapshot.environment_changed(round_record.get("environment_before")):
             _discard_feedback_environment(snapshot, state)
         round_record["screened"].clear()
-        for index, attempt in enumerate(round_record["attempts"], 1):
-            if attempt["decision"] not in ("started", "pending"):
-                continue
-            if attempt["decision"] == "pending":
-                # An older checkpoint can contain unreviewed candidates.
-                attempt.update(decision="rejected", verdict="gate rejected",
-                               reason="unreviewed candidate discarded on resume")
-                (snapshot.archive.parent / f"pending-{round_record['number']}-{index}.zip").unlink(missing_ok=True)
-                checkpoint(root)
+        for attempt in round_record["attempts"]:
+            if attempt["decision"] != "started":
                 continue
             if not had_baseline:
                 snapshot.restore(snapshot.read(snapshot.archive))
@@ -486,8 +479,6 @@ class _Feedback:
         self.target: dict[str, _Entry] = {}
         self.environment_dirty = False
         self.outputs: dict[str, DeclaredOutputs] = {}
-        self.suite_cache = self.snapshot.archive.with_name("last-suite.zip")
-        self.last_suite = self.load_last_suite()
         self.logs = {AUDIT_RELATIVE_PATH}
         try:
             usage_log = resolve_usage_log(config, root)
@@ -495,29 +486,6 @@ class _Feedback:
             usage_log = None
         if usage_log is not None and usage_log.is_relative_to(root) and not usage_log.is_dir():
             self.logs.add(usage_log.relative_to(root))
-
-    def load_last_suite(self):
-        last_round = next((r["number"] for r in reversed(self.state["rounds"]) if r.get("done")), None)
-        if last_round is not None:
-            try:
-                saved = json.loads(self.snapshot.read(self.suite_cache)["suite.json"].data)
-                if saved["round"] == last_round:
-                    return bytes.fromhex(saved["tree"]), _Suite(**saved["suite"])
-            except (OSError, ValueError, KeyError, TypeError, BadZipFile):
-                pass
-        return None
-
-    def remember_last_suite(self, record):
-        if self.last_suite is None:
-            return
-        key, suite = self.last_suite
-        payload = {"round": record["number"], "tree": key.hex(), "suite": vars(suite)}
-        try:
-            self.snapshot.persist({"suite.json": _Entry(stat.S_IFREG | 0o600, json.dumps(payload).encode())},
-                                  self.suite_cache)
-        except OSError:
-            # State caches are optional. A missing entry forces a fresh suite.
-            pass
 
     def round_outputs(self) -> dict[str, DeclaredOutputs]:
         outputs = {task.task_id: DeclaredOutputs(self.root, task.expected_outputs) for task in self.tasks}
@@ -705,24 +673,6 @@ class _Feedback:
             by_case[failure["case"]].append(_failure_fingerprint(failure))
         return dict(by_case)
 
-    def full_suite(self, round_record, purpose, target, *, reuse=False):
-        digest = hashlib.sha256()
-        for name, entry in sorted(target.items()):
-            digest.update(json.dumps((name, entry.mode, len(entry.data))).encode())
-            digest.update(entry.data)
-        environment = round_record["environment_before"]
-        digest.update(json.dumps((self.command, str(self.cwd), self.env, environment), sort_keys=True).encode())
-        key = digest.digest()
-        if (reuse and self.last_suite is not None and key == self.last_suite[0]
-                and not self.snapshot.environment_changed(environment)):
-            result = self.last_suite[1]
-            round_record.setdefault("reused_suites", []).append({"purpose": purpose, "from": result.run_label})
-            self.snapshot.restore(target)
-            return result
-        result = self.run_tests(round_record, purpose, target=target)
-        self.last_suite = None if result.unavailable or result.unreported_launch else (key, result)
-        return result
-
     def replay_failure_details(self, round_record, failures) -> list[dict]:
         needs_replay = getattr(self.adapter, "needs_failure_replay", None)
         if needs_replay is None:
@@ -805,8 +755,7 @@ class _Feedback:
     def body_groups(self, suite, routes):
         reported = defaultdict(set)
         for route in routes:
-            if route["owner"] in self.tasks_by_id:
-                reported[route["case"], route["fingerprint"]].add(route["owner"])
+            reported[route["case"], route["fingerprint"]].add(route["owner"])
         by_case = defaultdict(list)
         for failure in suite.failures:
             origins = _failure_origins(failure)
@@ -822,6 +771,23 @@ class _Feedback:
             if len(owners) == 1:
                 grouped[next(iter(owners))].extend(failure for failure, owners in reports if owners)
         return grouped
+
+    def valid_routes(self, suite, routes):
+        if not routes:
+            return []
+        failures = {(f["case"], _failure_fingerprint(f)): f for f in suite.failures}
+        valid = []
+        for route in routes:
+            failure = failures.get((route["case"], route["fingerprint"]))
+            if failure is None:
+                continue
+            paths = route.get("paths", (*_failure_origins(failure), *failure.get("paths", ())))
+            owners = self.body_owners(failure, paths)
+            if route["owner"] in owners:
+                # Preserve conflicting owners so the case still has to pass
+                # the uniqueness check across all of its failure reports.
+                valid.extend({**route, "owner": owner} for owner in sorted(owners))
+        return valid
 
     def owner_groups(self, suite):
         grouped = defaultdict(list)
@@ -1003,7 +969,7 @@ class _Feedback:
         if status == "passed":
             return "fixed"
         after = {_failure_fingerprint(f) for f in suite.failures if f["case"] == case}
-        if status == "failed" and before and after and before.isdisjoint(after):
+        if status == "failed" and before and after and before != after:
             return "progressed"
         return None
 
@@ -1020,7 +986,7 @@ class _Feedback:
         if reason := self.gate_problem(record, target):
             return reason, None, None
 
-        candidate = self.full_suite(record, "candidate suite", target)
+        candidate = self.run_tests(record, "candidate suite", target=target)
         attempt["after"] = self.count(candidate, owner, case_ids, unstable)
         attempt["suite_after"] = len(candidate.failures)
         if candidate.unavailable:
@@ -1086,21 +1052,24 @@ class _Feedback:
                     break
             if result.cases[case] == "passed":
                 continue
-            for passed in range(_BASELINE_REGRESSION_RUNS):
-                baseline, problem = self.isolate(record, case, "baseline isolate", before, deadline)
-                if problem:
-                    return problem, None
-                if baseline.cases[case] != "passed":
-                    attempt.setdefault("baseline_failures", []).append({
-                        "case": case, "passed": passed, "failed": 1,
-                    })
-                    self.observe_unstable(record, case, suite, baseline)
-                    break
-            else:
-                return f"{_REGRESSION_REASON}: {case}", result
+            try:
+                for passed in range(_BASELINE_REGRESSION_RUNS):
+                    baseline, problem = self.isolate(record, case, "baseline isolate", before, deadline)
+                    if problem:
+                        return problem, None
+                    if baseline.cases[case] != "passed":
+                        attempt.setdefault("baseline_failures", []).append({
+                            "case": case, "passed": passed, "failed": 1,
+                        })
+                        self.observe_unstable(record, case, suite, baseline)
+                        break
+                else:
+                    return f"{_REGRESSION_REASON}: {case}", result
+            finally:
+                self.snapshot.restore(target)
         return None, None
 
-    def reject(self, attempt, reason, candidate, *, suite, regression, isolated_failures):
+    def reject(self, attempt, reason, candidate, *, suite, scope, regression, isolated_failures):
         attempt.update(decision="rejected", reason=reason, verdict="gate rejected")
         if candidate is not None:
             cases = {f["case"] for f in attempt["returned_failures"]} | attempt.get("unstable_cases", {}).keys()
@@ -1123,7 +1092,6 @@ class _Feedback:
             elif reason.startswith("failure fingerprint did not advance"):
                 attempt["verdict"] = "stalled"
         _, _, case = reason.partition(": ")
-        scope = self.scope(attempt["owner"], attempt["recipient"] == "body")
         if regression is not None and not scope.allows(Path(case.partition("::")[0])):
             attempt["rejection_output"] = self.failure_excerpt(
                 regression.output or "\n\n".join(f["detail"] for f in regression.failures),
@@ -1173,23 +1141,51 @@ class _Feedback:
         self.target = kept
 
     @staticmethod
-    def route(failure, owner):
-        return {"case": failure["case"], "fingerprint": _failure_fingerprint(failure), "owner": owner}
+    def route(failure, owner, paths):
+        return {"case": failure["case"], "fingerprint": _failure_fingerprint(failure),
+                "owner": owner, "paths": sorted(set(paths))}
 
-    def scope(self, owner, body):
+    def test_tree_paths(self, entries):
+        protected = dict.fromkeys(self.test_roots, True)
+        for root in self.test_roots:
+            try:
+                resolved = project_relative_path(self.root, root)
+            except RuntimeError:  # A symlink loop on older Python versions.
+                continue
+            if resolved is not None:
+                protected[Path(resolved)] = True
+        # A linked directory can contain more links. Walk only links already
+        # inventoried in the project snapshot, once each.
+        links = {Path(rel) for rel, entry in entries.items() if stat.S_ISLNK(entry.mode)}
+        while reachable := {link for link in links if DeclaredOutputs._contains(link, protected)}:
+            links -= reachable
+            for link in reachable:
+                try:
+                    resolved = project_relative_path(self.root, link)
+                except RuntimeError:  # A symlink loop on older Python versions.
+                    continue
+                if resolved is not None:
+                    path = Path(resolved)
+                    protected[path] = protected.get(path, False) or (self.root / path).is_dir()
+        return protected
+
+    def scope(self, owner, protected):
         scope = self.outputs[owner]
-        if not body:
+        if not protected:
             return scope
         narrowed = DeclaredOutputs(self.root, ())
         narrowed.paths = scope.paths.copy()
-        narrowed.excluded = {**scope.excluded, **dict.fromkeys(self.test_roots, True)}
+        narrowed.excluded = scope.excluded.copy()
+        for path, directory in protected.items():
+            narrowed.excluded[path] = directory or narrowed.excluded.get(path, False)
         return narrowed
 
     def attempt(self, round_record, task, failures, suite, unstable, *, body=False):
         owner = task.task_id
-        scope = self.scope(owner, body)
         before = self.target
         self.snapshot.restore(before)
+        protected = self.test_tree_paths(before) if body else {}
+        scope = self.scope(owner, protected)
         environment_before = round_record["environment_before"]
         case_ids = {f["case"] for f in failures}
         attempt = {
@@ -1239,6 +1235,8 @@ class _Feedback:
                     claim = self.read_claim(claim_file, case_ids)
                 if reason is None and claim is None:
                     reason = self.change_problem(scope, before, proposed, unstable)
+                    if reason is None and body and self.test_tree_paths(proposed) != protected:
+                        reason = "test-tree symbolic link targets changed"
                     if reason is None:
                         target = self.candidate_target(scope, proposed)
                         reason, candidate, regression = self.assess(
@@ -1261,7 +1259,7 @@ class _Feedback:
         if claim is not None and not dirty:
             self.record_claim(round_record, attempt, suite, claim)
         elif reason is not None:
-            self.reject(attempt, reason, candidate if not dirty else None, suite=suite,
+            self.reject(attempt, reason, candidate if not dirty else None, suite=suite, scope=scope,
                         regression=regression, isolated_failures=isolated_failures)
         else:
             self.record_stall(attempt, suite, candidate, isolated_failures)
@@ -1338,7 +1336,17 @@ class _Feedback:
         for failure in suite.failures:
             if _failure_key(failure) in returned:
                 for owner in sorted(self.body_owners(failure, (claim["path"],))):
-                    routes.append(self.route(failure, owner))
+                    routes.append(self.route(failure, owner, (claim["path"],)))
+
+    @staticmethod
+    def claim_routes(record):
+        # Older checkpoints kept the claim path on the declined attempt only.
+        paths = defaultdict(set)
+        for attempt in record["attempts"]:
+            if attempt["decision"] == "declined" and (claim := attempt.get("claim")):
+                paths[claim["case"]].add(claim["path"])
+        return [route if "paths" in route else {**route, "paths": paths[route["case"]]}
+                for route in record.get("claims", ())]
 
     def only_log_appends(self, before, proposed):
         writes = _writes(before, proposed)
@@ -1438,31 +1446,29 @@ class _Feedback:
         baseline_signatures = {signature(f) for f in baseline}
         stalled = [f for f in candidate.failures if signature(f) in baseline_signatures]
         stalled.extend(f for f in isolated_failures if signature(f) in returned)
-        owners_by_case = defaultdict(set)
+        paths_by_case = defaultdict(set)
         for failure in stalled:
-            paths = (*_failure_origins(failure), *failure.get("paths", ()))
-            owners_by_case[failure["case"]].update(self.body_owners(failure, paths))
+            paths_by_case[failure["case"]].update((*_failure_origins(failure), *failure.get("paths", ())))
         stalled_keys = {_failure_key(failure) for failure in stalled}
-        routes = {(failure["case"], _failure_fingerprint(failure), owner)
-                  for failure in baseline if _failure_key(failure) in stalled_keys
-                  for owner in owners_by_case[failure["case"]]}
+        routes = []
+        for failure in baseline:
+            if _failure_key(failure) in stalled_keys:
+                paths = paths_by_case[failure["case"]]
+                for owner in sorted(self.body_owners(failure, paths)):
+                    route = self.route(failure, owner, paths)
+                    if route not in routes:
+                        routes.append(route)
         if routes:
-            attempt["stalled_routes"] = [
-                {"case": case, "fingerprint": fingerprint, "owner": owner}
-                for case, fingerprint, owner in sorted(routes)
-            ]
+            attempt["stalled_routes"] = routes
         return bool(stalled)
 
     def reprovision(self, record):
         _restore_round_for_provisioning(self.snapshot, record)
         _discard_feedback_environment(self.snapshot, self.state)
         self.environment_dirty = False
-        self.last_suite = None
         record["screened"].clear()
         problem = self.prepare(record)
-        return _Suite(unavailable=problem) if problem else self.full_suite(
-            record, "suite after reprovisioning", self.target,
-        )
+        return _Suite(unavailable=problem) if problem else self.run_tests(record, "suite after reprovisioning")
 
     def run(self, rounds: int) -> None:
         for index in range(rounds):
@@ -1483,9 +1489,8 @@ class _Feedback:
                 for route in attempt.get("stalled_routes", ())
             ] if index else []
             problem = self.prepare(record)
-            suite = _Suite(unavailable=problem) if problem else self.full_suite(
-                record, f"round {index + 1} suite", self.target,
-                reuse=not record["runs"] and not record["attempts"],
+            suite = _Suite(unavailable=problem) if problem else self.run_tests(
+                record, f"round {index + 1} suite",
             )
             handled = {(a["owner"], a.get("recipient", "test")) for a in record["attempts"]
                        if not a.get("interrupted")}
@@ -1498,8 +1503,8 @@ class _Feedback:
             unreproduced = set()
             isolation_problem = None
             while not suite.unavailable:
-                claims = record.get("claims", ())
-                body_groups = self.body_groups(suite, [*prior_routes, *claims])
+                claims = self.valid_routes(suite, self.claim_routes(record))
+                body_groups = self.body_groups(suite, [*self.valid_routes(suite, prior_routes), *claims])
                 redirected = {_failure_key(f) for failures in body_groups.values() for f in failures}
                 claimed_cases = {(claim["owner"], claim["case"], claim["fingerprint"]) for claim in claims}
                 claimed_body, other_body = {}, {}
@@ -1554,7 +1559,7 @@ class _Feedback:
                         suite = self.reprovision(record)
                     elif not body and self.has_helper(failures):
                         record["screened"].clear()
-                        suite = self.full_suite(record, "suite after helper decision", self.target)
+                        suite = self.run_tests(record, "suite after helper decision")
                 else:
                     unreproduced.add((owner, recipient))
                 if time_exhausted:
@@ -1562,7 +1567,7 @@ class _Feedback:
             routes = [route for attempt in record["attempts"] for route in attempt.get("stalled_routes", ())]
             stop = bool(suite.unavailable) or not (
                 self.unstable_groups() or any(owner not in interrupted for owner, _ in self.owner_groups(suite))
-                or any(owner not in interrupted for owner in self.body_groups(suite, routes))
+                or any(owner not in interrupted for owner in self.body_groups(suite, self.valid_routes(suite, routes)))
             )
             record["over_isolation_budget"] = len(limited)
             if limited:
@@ -1572,10 +1577,8 @@ class _Feedback:
                 self.snapshot.restore(self.target)
                 if self.environment_dirty:
                     _discard_feedback_environment(self.snapshot, self.state)
-                    self.last_suite = None
                     self.emit("test environment changed; discarded before the next run")
             record.update(done=True, stop=stop)
-            self.remember_last_suite(record)
             problem = suite.unavailable or isolation_problem
             if problem:
                 record["skipped"] = _command_output_tail(problem, None)
