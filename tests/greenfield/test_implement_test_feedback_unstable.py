@@ -141,7 +141,8 @@ def test_y9_returns_baseline_failure_on_the_next_selection(run_feedback, already
         statuses = {
             SUBJECT: "passed" if repaired else "failed",
             OTHER: other,
-            OBSERVER: "failed" if repaired and not observer_fixed and count == 0 else "passed",
+            # Both the screening suite and the individual suite see this failure.
+            OBSERVER: "failed" if repaired and not observer_fixed and count < 2 else "passed",
         }
         return ({selected: statuses[selected]} if selected else statuses), "suite output"
 
@@ -160,6 +161,8 @@ def test_y9_returns_baseline_failure_on_the_next_selection(run_feedback, already
     observer = rounds[-1]["attempts"][-1]
     assert (observer["owner"], observer["decision"], observer["isolated_before"]) == ("observer", "accepted", 0)
     if already_handled:
+        assert rounds[1]["reused_suites"][0]["purpose"] == "round 2 suite"
+        assert rounds[1]["runs"][0]["purpose"] == "isolate"
         assert rounds[1]["runs"][0]["failures_and_errors"] == 0
 
 

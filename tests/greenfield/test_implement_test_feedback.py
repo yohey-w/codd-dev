@@ -280,16 +280,16 @@ def test_flaky(request):
     assert [x for x in calls if x.startswith("feedback ")] == ["feedback helper", "feedback case"]
     assert calls.index("both audits") < calls.index("provision") < calls.index("suite")
     assert calls.index("feedback helper") < calls.index("feedback case") < calls.index("oracle verdict")
-    assert calls.count("suite") == 3  # round baseline, combined candidate, final verification
+    assert calls.count("suite") == 5  # baseline, screening, two individual suites, final verification
     assert calls[-3:] == ["provision", "verify", "suite"]
 
     [round_record] = feedback(root)["rounds"]
     assert round_record["passed_in_isolation"] == 1
     assert [run["purpose"] for run in round_record["runs"] if "case" not in run] == [
-        "round 1 suite", "candidate suite",
+        "round 1 suite", "screening suite", "candidate suite", "candidate suite",
     ]
     assert [item["decision"] for item in round_record["attempts"]] == ["accepted", "accepted"]
-    assert [(item["before"], item["after"]) for item in round_record["attempts"]] == [(1, 0), (1, 0)]
+    assert [(item["before"], item["after"]) for item in round_record["attempts"]] == [(1, 0), (2, 1)]
     case_prompt = trace.with_name("prompt-case").read_text()
     instructions, diagnostics = case_prompt.split("\n\nUnstable tests\n", 1)
     assert "The following failures reproduced in isolation." in instructions

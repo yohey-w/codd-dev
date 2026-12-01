@@ -30,7 +30,7 @@ def check_feedback(tmp_path, monkeypatch, original, candidate, *, decision, reas
     assert attempts(case.drive(1)) == [("author", decision, reason)]
     expected = [(False, ""), (False, B)]
     if decision == "accepted":
-        expected.extend([(True, ""), (True, B)])
+        expected.extend([(True, ""), (True, ""), (True, B)])
         if unstable:
             expected.extend([(True, B), (True, B)])
     assert runs == expected
