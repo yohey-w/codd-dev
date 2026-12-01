@@ -12,6 +12,7 @@ import pytest
 
 from codd.dag import DAG, Node
 from codd.deployment.providers.verification.pytest_http import PytestHttpTemplate
+from codd.greenfield import implement_test_feedback
 from codd.greenfield.implement_test_feedback import (
     STATE_DIRECTORY,
     _ADVICE,
@@ -480,3 +481,97 @@ def test_e10_keeps_precollection_error_after_reported_cases(tmp_path, measuremen
     assert bool(suite.unavailable) is not masked_exit and not suite.collection_errors
     evidence_key = "unreported_evidence" if masked_exit else "unavailable_evidence"
     assert problem in _saved_run_diagnostic(tmp_path, record["runs"][0], evidence_key)
+
+
+@pytest.mark.parametrize("timeout", [6, 10], ids=["exhausted", "remaining"])
+def test_e11_replays_only_after_the_rounds_judgment_isolates(tmp_path, monkeypatch, timeout):
+    first = _project_test(tmp_path, "def test_subject(): pass\n")
+    second = "tests/test_second.py"
+    (tmp_path / second).write_text("def test_subject(): pass\n", encoding="utf-8")
+    calls = []
+    runner, _, _ = _feedback_runner(tmp_path, _pytest_command("tests"), first, calls, timeout=timeout)
+    runner.tasks.append(SimpleNamespace(task_id="second", design_node="test:second", expected_outputs=(second,)))
+    runner.state["rounds"].clear()
+
+    cases = [f"{path}::test_subject" for path in (first, second)]
+    files = dict(zip(cases, (first, second)))
+    durations = dict(zip(cases, (4, 2)))
+    now = 0.0
+    commands = []
+
+    def execute(case, budget, _started, *, detailed=False):
+        nonlocal now
+        commands.append((case, budget, detailed))
+        duration = durations.get(case, 0)
+        now += min(duration, budget)
+        if duration > budget:
+            return _Suite(timed_out=True, unavailable="test command timed out"), ""
+        selected = [case] if case else cases
+        outcomes = dict.fromkeys(selected, "failed")
+        failures = [
+            {"case": name, "file": files[name], "origin": files[name], "phase": "call",
+             "detail": "full assertion diff" if detailed else "Use -v to get more diff"}
+            for name in selected
+        ]
+        return _Suite(cases=outcomes, failures=failures), ""
+
+    monkeypatch.setattr(implement_test_feedback, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(runner, "_execute_tests", execute)
+    runner.run(1)
+
+    record, = runner.state["rounds"]
+    assert [(event.get("case"), event["executed_cases"], event["failures_and_errors"]) for event in record["runs"]] == [
+        (None, 2, 2), (cases[0], 1, 1), (cases[1], 1, 1),
+    ]
+    expected_commands = [(None, timeout, False), (cases[0], timeout, False), (cases[1], timeout - 4, False)]
+    if timeout > 6:
+        expected_commands.append((cases[1], timeout - 6, True))
+    assert commands == expected_commands
+    assert [(attempt["owner"], attempt["isolated_before"]) for attempt in record["attempts"]] == [
+        ("case", 1), ("second", 1),
+    ]
+    first_prompt, second_prompt = calls
+    assert "Use -v to get more diff" in first_prompt and "Detailed rerun:" not in first_prompt
+    assert "Use -v to get more diff" in second_prompt
+    assert ("full assertion diff" in second_prompt) == (timeout > 6)
+
+
+def test_e12_keeps_judgment_reason_when_detailed_replay_fails_at_same_line(tmp_path, measurements):
+    (tmp_path / "reasons.txt").write_text("original-parser-bug\nfallback-server-bug\n", encoding="utf-8")
+    path = _project_test(tmp_path, '''\
+from pathlib import Path
+
+def test_subject():
+    original, fallback = Path('reasons.txt').read_text().splitlines()
+    try:
+        assert list(range(40)) == []
+    except AssertionError as error:
+        reason = original if 'Use -v to get more diff' in str(error) else fallback
+    rows = [{'reason': reason}] * 40
+    assert rows == [], rows
+''')
+    calls = []
+    runner, _, _ = _feedback_runner(tmp_path, _pytest_command("--tb=short", path), path, calls)
+    runner.state["rounds"].clear()
+    runner.run(1)
+
+    prompt, = calls
+    assert "Changing the assertion display can produce a different failure reason." in prompt
+    original, detailed = prompt.split("\n\nDetailed rerun:", 1)
+    assert "original-parser-bug" in original and "Use -v to get more diff" in original
+    assert "fallback-server-bug" not in original and "fallback-server-bug" in detailed
+
+
+def test_e13_replays_indented_omission_in_native_traceback(tmp_path, measurements):
+    path = _project_test(tmp_path, BODY)
+    (tmp_path / path).with_name("measurements.json").write_text(json.dumps(measurements), encoding="utf-8")
+    calls = []
+    runner, record, task = _feedback_runner(tmp_path, _pytest_command("--tb=native", path), path, calls)
+    observed = runner.run_tests(record, "isolate", f"{path}::test_subject")
+    failure, = observed.failures
+    omission = next(line for line in failure["detail"].splitlines() if "Use -v to get more diff" in line)
+    assert omission.startswith(" ") and SECOND_REASON not in failure["detail"]
+
+    runner.attempt(record, task, observed.failures, observed, {})
+    prompt, = calls
+    assert FIRST_REASON in prompt and SECOND_REASON in prompt

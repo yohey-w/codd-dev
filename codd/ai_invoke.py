@@ -110,6 +110,9 @@ AI_TIMEOUT_ENV = "CODD_AI_TIMEOUT_SECONDS"
 # Plain text-in/text-out AI invoker signature shared across the codebase.
 AiInvoke = Callable[[str], str]
 
+FileCaptureFallback = Callable[[str], str | None]
+
+
 _stdout_observer: ContextVar[Callable[[str], None] | None] = ContextVar(
     "ai_stdout_observer", default=None,
 )
@@ -353,29 +356,34 @@ def _record_retry_stderr(stderr: str) -> None:
 
 
 class _CapturedFileOutput(str):
-    """File blocks captured from disk, with per-file origin surviving cleanup.
+    """Output captured from disk, with per-file origin surviving cleanup.
 
-    A plain stdout response carries no such evidence, even from a command
-    classified as a file-writing agent. Keep normal string behavior for callers.
+    Path-list responses carry their file contents separately from stdout.
+    Keep normal string behavior for callers.
     """
 
     def __new__(
         cls, output: str, captured_paths: set[Path] | frozenset[Path],
         changed_paths: frozenset[Path] | None = None,
+        reported_payloads: tuple[tuple[str, str], ...] = (),
     ) -> _CapturedFileOutput:
         instance = super().__new__(cls, output)
         instance.captured_paths = frozenset(captured_paths)
         instance.changed_paths = instance.captured_paths if changed_paths is None else changed_paths
+        instance.reported_payloads = reported_payloads
         return instance
 
-    def __getnewargs__(self) -> tuple[str, frozenset[Path], frozenset[Path]]:
-        return str(self), self.captured_paths, self.changed_paths
+    def __getnewargs__(
+        self,
+    ) -> tuple[str, frozenset[Path], frozenset[Path], tuple[tuple[str, str], ...]]:
+        return str(self), self.captured_paths, self.changed_paths, self.reported_payloads
 
 
 def invoke_file_writing_agent(
     command: list[str], prompt: str, project_root: Path,
     *, env: Mapping[str, str] | None = None, timeout: float | None = None,
     file_capture_exclusions: tuple[str, ...] = (),
+    file_capture_fallback: FileCaptureFallback | None = None,
 ) -> str:
     """Invoke an AI agent that writes files directly, capture changes as === FILE: === blocks.
 
@@ -465,14 +473,13 @@ def invoke_file_writing_agent(
         # parser consumes, so use it directly instead of failing on the absence
         # of on-disk writes. Restore the staged baseline first so the working
         # tree is left untouched.
-        if _stdout_carries_file_contract(result.stdout):
-            subprocess.run(["git", "reset", "--quiet"], cwd=cwd, capture_output=True)
-            return result.stdout
-        # No on-disk changes and no stdout file contract: leave the staged
-        # baseline (git add -A above) UNstaged so an implement-level retry starts
-        # from the same clean working tree it inherited, then surface the
-        # no-usable-output failure.
         subprocess.run(["git", "reset", "--quiet"], cwd=cwd, capture_output=True)
+        if _stdout_carries_file_contract(result.stdout):
+            return result.stdout
+        if file_capture_fallback is not None:
+            output = file_capture_fallback(result.stdout)
+            if output is not None:
+                return output
         note_failure("no_file_changes")
         raise ValueError("AI command did not produce any file changes")
 
@@ -549,6 +556,7 @@ def _invoke_subprocess(
     env: Mapping[str, str] | None = None, timeout: float | None = None,
     working_directory: Path | None = None,
     file_capture_exclusions: tuple[str, ...] = (),
+    file_capture_fallback: FileCaptureFallback | None = None,
 ) -> str:
     """Single-attempt subprocess invocation (the historical generator path).
 
@@ -577,10 +585,11 @@ def _invoke_subprocess(
         # project_root) signature keep working (the common path passes env=None
         # and timeout=None, and invoke_file_writing_agent self-resolves the same
         # shared timeout default via resolve_ai_call_timeout()).
-        if env is not None or timeout is not None or file_capture_exclusions:
+        if env is not None or timeout is not None or file_capture_exclusions or file_capture_fallback is not None:
             return invoke_file_writing_agent(
                 command, prompt, project_root, env=env, timeout=call_timeout,
                 **({"file_capture_exclusions": file_capture_exclusions} if file_capture_exclusions else {}),
+                **({"file_capture_fallback": file_capture_fallback} if file_capture_fallback is not None else {}),
             )
         return invoke_file_writing_agent(command, prompt, project_root)
 
@@ -858,6 +867,7 @@ def invoke_ai(
     stage: str | None = None,
     recover: bool = True,
     file_capture_exclusions: tuple[str, ...] = (),
+    file_capture_fallback: FileCaptureFallback | None = None,
 ) -> str:
     """Invoke the AI CLI through the one unified path.
 
@@ -889,6 +899,9 @@ def invoke_ai(
             after an App Server invocation fails.
         file_capture_exclusions: Project-relative harness files excluded from
             staging and capture by the file-writing command path.
+        file_capture_fallback: Optional stdout handler when Git finds no
+            changes and stdout has no FILE headers. Return None to keep the
+            usual no-file-changes error.
 
     Wall-clock timeout: every direct-subprocess AI call carries a finite
     per-call timeout (resolved via :func:`resolve_ai_call_timeout`; default
@@ -948,6 +961,7 @@ def invoke_ai(
                             command_str, current_prompt, project_root=subprocess_root, env=env,
                             **({"working_directory": effective_root} if harden_read_only else {}),
                             **({"file_capture_exclusions": file_capture_exclusions} if file_capture_exclusions else {}),
+                            **({"file_capture_fallback": file_capture_fallback} if file_capture_fallback is not None else {}),
                         )
                         note_output(output)
                         return output

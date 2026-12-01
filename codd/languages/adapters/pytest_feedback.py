@@ -19,10 +19,10 @@ from shlex import quote
 
 _PROBE = Path(__file__).with_name("_pytest_feedback_probe.py")
 _ASSERTION_OMISSION = re.compile(
-    r"^(?:E[ \t]+)?(?:Use -v to get more diff|"
+    r"(?:E[ \t]+)?(?:Use -v to get more diff|"
     r"(?:Omitting \d+ identical items|Skipping \d+ identical (?:leading|trailing) characters in diff),"
-    r" use -vv? to show|\.\.\.Full output truncated(?: \(\d+ lines? hidden\))?, use '-vv' to show)[ \t]*$",
-    re.IGNORECASE | re.MULTILINE,
+    r" use -vv? to show|\.\.\.Full output truncated(?: \(\d+ lines? hidden\))?, use '-vv' to show)",
+    re.IGNORECASE,
 )
 _MAX_ASSERTION_COPIES = 256
 _MAX_NAME_EXPANSION_DEPTH = 64
@@ -74,7 +74,7 @@ class PytestFeedbackAdapter:
         }
 
     def needs_failure_replay(self, detail: str) -> bool:
-        return _ASSERTION_OMISSION.search(detail) is not None
+        return any(_ASSERTION_OMISSION.fullmatch(line.strip()) for line in detail.splitlines())
 
     def has_unreported_launch(self, scratch: Path) -> bool:
         return next(scratch.glob("unreported-*"), None) is not None
