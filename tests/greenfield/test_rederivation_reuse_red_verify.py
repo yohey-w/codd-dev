@@ -62,9 +62,14 @@ def _write(root: Path, rel: str, body: str) -> None:
     path.write_text(body, encoding="utf-8")
 
 
-def _drive(monkeypatch, tmp_path: Path, *, rederived: RederivationOutcome,
-           verify_results: list, run_repair):
-    """Run the driver with one scripted re-derivation and a counted verify."""
+def _drive(monkeypatch, tmp_path: Path, *, verdict: str, verify_results: list,
+           on_verify=None, call_verify: bool = True):
+    """Run the driver with one scripted re-derivation and a counted verify.
+
+    The scripted re-derivation calls the ``verify`` it is handed (like the real
+    one) and returns ``verdict`` with that result attached, unless
+    ``call_verify`` is False (an oracle / implement-gate RED that never verifies).
+    """
     import codd.greenfield.pipeline as pipe
     import codd.greenfield.test_rederivation as tr
     import codd.repair.verify_runner as vr
@@ -79,12 +84,17 @@ def _drive(monkeypatch, tmp_path: Path, *, rederived: RederivationOutcome,
             return RederivationOutcome(STATUS_NOT_APPLICABLE,
                                        skipped_paths=["tests/test1.js"],
                                        reason="re-derivation budget already spent")
-        return rederived
+        result = verify() if call_verify else None
+        return RederivationOutcome(verdict, trigger="T2", rederived_tasks=["task1"],
+                                   rederived_paths=["tests/test1.js"],
+                                   reason="scripted", verify_result=result)
 
     results = iter(verify_results)
 
     def _verify(root):
         calls["verify"] += 1
+        if on_verify is not None:
+            on_verify(calls["verify"])
         return next(results)
 
     monkeypatch.setattr(pipe, "_default_task_lister", lambda root: [task])
@@ -94,93 +104,151 @@ def _drive(monkeypatch, tmp_path: Path, *, rederived: RederivationOutcome,
     return pipe, calls
 
 
-def test_red_from_fresh_verify_is_reused_not_verified_again(monkeypatch, tmp_path: Path):
-    red = _Verify(False)
-    rederived = RederivationOutcome(STATUS_RED, trigger="T2", rederived_tasks=["task1"],
-                                    rederived_paths=["tests/test1.js"],
-                                    reason="re-derived test still fails fresh verify",
-                                    verify_result=red)
-    seeds: list = []
+def _run(pipe, tmp_path, run_repair, config=None):
+    return pipe._drive_test_rederivation(
+        tmp_path, _Outcome(blocked_test_paths=["tests/test1.js"]), config or {}, None,
+        lambda m: None, run_repair=run_repair,
+    )
 
+
+def _failing_repair(seeds):
     def _run_repair(seed):
         seeds.append(seed)
         return _RepairOut("REPAIR_FAILED")
+    return _run_repair
 
-    pipe, calls = _drive(monkeypatch, tmp_path, rederived=rederived,
-                         verify_results=[], run_repair=_run_repair)
+
+def test_red_verify_that_left_the_tree_unchanged_is_reused(monkeypatch, tmp_path: Path):
+    red = _Verify(False)
+    seeds: list = []
+    pipe, calls = _drive(monkeypatch, tmp_path, verdict=STATUS_RED, verify_results=[red])
 
     with pytest.raises(StageError):
-        pipe._drive_test_rederivation(
-            tmp_path, _Outcome(blocked_test_paths=["tests/test1.js"]), {}, None,
-            lambda m: None, run_repair=_run_repair,
-        )
-    assert calls["verify"] == 0
-    assert seeds == [red]  # the follow-up repair is seeded with the reused RED result
+        _run(pipe, tmp_path, _failing_repair(seeds))
+    assert calls["verify"] == 1  # main: 2 (the unchanged tree was verified again)
+    assert seeds == [red]
+
+
+def test_red_verify_that_changed_the_tree_is_verified_again(monkeypatch, tmp_path: Path):
+    """A verify that installs dependencies or lets a test write a file changes the
+    tree; the driver must verify the changed tree itself (it may be green now)."""
+    first, second = _Verify(False), _Verify(False)
+    seeds: list = []
+
+    def _writes_on_first(call):
+        if call == 1:
+            _write(tmp_path, "deps/installed.txt", "installed during verify\n")
+
+    pipe, calls = _drive(monkeypatch, tmp_path, verdict=STATUS_RED,
+                         verify_results=[first, second], on_verify=_writes_on_first)
+
+    with pytest.raises(StageError):
+        _run(pipe, tmp_path, _failing_repair(seeds))
+    assert calls["verify"] == 2
+    assert seeds == [second]
+
+
+def test_red_verify_changing_the_tree_and_then_green_is_certified(monkeypatch, tmp_path: Path):
+    def _writes_on_first(call):
+        if call == 1:
+            _write(tmp_path, "deps/installed.txt", "installed during verify\n")
+
+    def _run_repair(seed):  # pragma: no cover - must not be reached
+        raise AssertionError("repair must not run when the changed tree verifies green")
+
+    pipe, calls = _drive(monkeypatch, tmp_path, verdict=STATUS_RED,
+                         verify_results=[_Verify(False), _Verify(True)],
+                         on_verify=_writes_on_first)
+
+    detail = _run(pipe, tmp_path, _run_repair)
+    assert detail and "re-derivation" in detail
+    assert calls["verify"] == 2
+
+
+def test_runtime_cache_written_by_verify_does_not_block_reuse(monkeypatch, tmp_path: Path):
+    """Caches the language profile declares as runtime paths (written by every run)
+    are not part of the tree state."""
+    _write(tmp_path, "tests/test_x.py", "def test_x(): pass\n")
+    red = _Verify(False)
+    seeds: list = []
+
+    def _writes_cache(call):
+        _write(tmp_path, f"tests/__pycache__/test_x.cpython-3{call}.pyc", "cache\n")
+
+    pipe, calls = _drive(monkeypatch, tmp_path, verdict=STATUS_RED,
+                         verify_results=[red], on_verify=_writes_cache)
+
+    with pytest.raises(StageError):
+        _run(pipe, tmp_path, _failing_repair(seeds),
+             config={"project": {"language": "python"}})
+    assert calls["verify"] == 1
+    assert seeds == [red]
 
 
 def test_red_without_verify_result_still_verifies_the_rederived_tree(monkeypatch, tmp_path: Path):
     """An oracle / implement-gate RED never ran verify, so the driver verifies the
     re-derived tree (it may already be green)."""
-    rederived = RederivationOutcome(STATUS_RED, trigger="T2", rederived_tasks=["task1"],
-                                    rederived_paths=["tests/test1.js"],
-                                    reason="regenerated test failed implement-side gate")
-    seeds: list = []
-
-    def _run_repair(seed):
-        seeds.append(seed)
-        return _RepairOut("REPAIR_FAILED")
-
     fresh = _Verify(False)
-    pipe, calls = _drive(monkeypatch, tmp_path, rederived=rederived,
-                         verify_results=[fresh], run_repair=_run_repair)
+    seeds: list = []
+    pipe, calls = _drive(monkeypatch, tmp_path, verdict=STATUS_RED,
+                         verify_results=[fresh], call_verify=False)
 
     with pytest.raises(StageError):
-        pipe._drive_test_rederivation(
-            tmp_path, _Outcome(blocked_test_paths=["tests/test1.js"]), {}, None,
-            lambda m: None, run_repair=_run_repair,
-        )
+        _run(pipe, tmp_path, _failing_repair(seeds))
     assert calls["verify"] == 1
     assert seeds == [fresh]
 
 
 def test_gate_red_tree_that_is_already_green_is_still_certified(monkeypatch, tmp_path: Path):
-    rederived = RederivationOutcome(STATUS_RED, trigger="T2", rederived_tasks=["task1"],
-                                    rederived_paths=["tests/test1.js"],
-                                    reason="regenerated test failed implement-side gate")
-
     def _run_repair(seed):  # pragma: no cover - must not be reached
         raise AssertionError("repair must not run when the verify is green")
 
-    pipe, calls = _drive(monkeypatch, tmp_path, rederived=rederived,
-                         verify_results=[_Verify(True)], run_repair=_run_repair)
+    pipe, calls = _drive(monkeypatch, tmp_path, verdict=STATUS_RED,
+                         verify_results=[_Verify(True)], call_verify=False)
 
-    detail = pipe._drive_test_rederivation(
-        tmp_path, _Outcome(blocked_test_paths=["tests/test1.js"]), {}, None,
-        lambda m: None, run_repair=_run_repair,
-    )
+    detail = _run(pipe, tmp_path, _run_repair)
     assert detail and "re-derivation" in detail
     assert calls["verify"] == 1
 
 
 def test_green_rederivation_keeps_the_second_certifying_verify(monkeypatch, tmp_path: Path):
     """GREEN is still re-verified once more before certification (unchanged)."""
-    rederived = RederivationOutcome(STATUS_GREEN, trigger="T2", rederived_tasks=["task1"],
-                                    rederived_paths=["tests/test1.js"],
-                                    reason="fresh verify green after re-derivation",
-                                    verify_result=_Verify(True))
-
     def _run_repair(seed):  # pragma: no cover - must not be reached
         raise AssertionError("repair must not run on a green re-derivation")
 
-    pipe, calls = _drive(monkeypatch, tmp_path, rederived=rederived,
-                         verify_results=[_Verify(True)], run_repair=_run_repair)
+    pipe, calls = _drive(monkeypatch, tmp_path, verdict=STATUS_GREEN,
+                         verify_results=[_Verify(True), _Verify(True)])
 
-    detail = pipe._drive_test_rederivation(
-        tmp_path, _Outcome(blocked_test_paths=["tests/test1.js"]), {}, None,
-        lambda m: None, run_repair=_run_repair,
-    )
+    detail = _run(pipe, tmp_path, _run_repair)
     assert detail and "re-derivation" in detail
-    assert calls["verify"] == 1
+    assert calls["verify"] == 2
+
+
+def test_project_tree_state_sees_changes_and_skips_state_and_caches(tmp_path: Path):
+    from codd.greenfield.test_rederivation import project_tree_state
+
+    _write(tmp_path, "src/app.py", "x = 1\n")
+    _write(tmp_path, "tests/test_app.py", "def test(): pass\n")
+    ignored = ("**/__pycache__/**", "__pycache__/**")
+    base = project_tree_state(tmp_path, ignored)
+    assert project_tree_state(tmp_path, ignored) == base
+
+    _write(tmp_path, ".codd/verify/report.xml", "<x/>\n")
+    _write(tmp_path, ".git/HEAD", "ref\n")
+    _write(tmp_path, "tests/__pycache__/test_app.pyc", "cache\n")
+    assert project_tree_state(tmp_path, ignored) == base
+
+    _write(tmp_path, "node_modules/pkg/index.js", "module.exports = 1\n")
+    assert project_tree_state(tmp_path, ignored) != base
+
+
+def test_project_tree_state_sees_a_rewritten_file(tmp_path: Path):
+    from codd.greenfield.test_rederivation import project_tree_state
+
+    _write(tmp_path, "src/app.py", "x = 1\n")
+    base = project_tree_state(tmp_path)
+    _write(tmp_path, "src/app.py", "x = 22\n")
+    assert project_tree_state(tmp_path) != base
 
 
 def test_route_red_from_fresh_verify_carries_that_result(tmp_path: Path):

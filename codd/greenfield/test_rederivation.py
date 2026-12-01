@@ -44,6 +44,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 import hashlib
+import os
+import stat
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping
 
@@ -83,7 +85,7 @@ class RederivationOutcome:
     reason: str = ""
     #: The fresh-verify result that decided a RED verdict, when the RED came from
     #: that verify (not from an oracle / implement-gate rejection, which never ran
-    #: verify). The caller reuses it instead of verifying the unchanged tree again.
+    #: verify). The caller may reuse it when that verify left the tree unchanged.
     verify_result: Any = None
 
     @property
@@ -592,6 +594,51 @@ def run_test_rederivation(
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
+
+#: Entries never part of the project state a verify can change for the caller:
+#: version-control metadata and CoDD's own state directory (verify records live
+#: there).
+_TREE_STATE_SKIPPED_NAMES = frozenset({".git", ".hg", ".svn"})
+_TREE_STATE_IGNORED = (".codd/**",)
+
+
+def project_tree_state(root: Path, ignored: tuple[str, ...] = ()) -> str:
+    """A cheap fingerprint of the project tree: every file's path, mode, size and
+    modification time and every directory's path, except version-control metadata, CoDD's state directory
+    and the given runtime-cache patterns (the language profile's
+    ``feedback_runtime_paths``). Two equal fingerprints mean nothing in the tree was
+    added, removed or rewritten in between."""
+    root = Path(root)
+    patterns = (*_TREE_STATE_IGNORED, *ignored)
+    digest = hashlib.sha256()
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        try:
+            entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
+        except FileNotFoundError:
+            continue
+        for entry in entries:
+            rel = Path(entry.path).relative_to(root).as_posix()
+            if entry.name in _TREE_STATE_SKIPPED_NAMES or any(
+                fnmatchcase(rel, pattern)
+                or (pattern.endswith("/**") and fnmatchcase(rel, pattern[:-3]))
+                for pattern in patterns
+            ):
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                # A directory's own size/mtime moves when an ignored child (a
+                # runtime cache) appears; its real content is covered entry by entry.
+                digest.update(f"{rel}\0dir\n".encode())
+                pending.append(Path(entry.path))
+                continue
+            digest.update(f"{rel}\0{info.st_mode}\0{info.st_size}\0{info.st_mtime_ns}\n".encode())
+    return digest.hexdigest()
+
 
 def _non_environment_findings(ora: Any) -> list[Any]:
     """The oracle findings that are SUT-fixable (not environment_build_error)."""
