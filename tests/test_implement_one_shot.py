@@ -546,7 +546,7 @@ def test_directory_dependency_artifacts_use_existing_budget(project, overflow):
     ("value = 1\n", "one-shot", "one_shot", "complete_context",
      "81a8c6d098a3c6a145330a999fe8e2189f2b87d89f6f90c171501fd90e802a2b"),
     (None, "normal", "standard", "incomplete_dependency_artifact",
-     "95f431fb52471b8118a64a6e3ac42042b6db0b1911ea110ecb0c70b708deafb5"),
+     "58bf661cdb269b53148b6175a4cdb072df50f2d2ebb7cd51764ca29cca0571ad"),
 ], ids=["full", "missing"])
 def test_file_only_dependency_artifact_prompt_matches_baseline(project, producer_body, role, route, reason, digest):
     producer = "src/producer.py"
@@ -563,7 +563,8 @@ def test_file_only_dependency_artifact_prompt_matches_baseline(project, producer
     [(called, prompt)] = project.calls
     assert called == role
     assert project.routing == [(route, reason, False)]
-    # Full prompts captured with the same fixture on d943740 before the directory change.
+    # The full-context prompt still matches d943740. The missing-artifact case
+    # selects the standard route with disk delivery and a FILE-block fallback.
     assert hashlib.sha256(prompt.encode()).hexdigest() == digest
 
 
@@ -722,7 +723,15 @@ def test_exhausted_no_usable_output_falls_back_once(project, capsys, regular_suc
         assert "unstructured chars" not in str(error.value)
         assert not (project.root / OUTPUT).exists()
     assert [role for role, _ in project.calls] == ["one-shot", "one-shot", *(["normal"] * len(normal))]
-    assert project.calls[0][1] == project.calls[2][1]
+    first_prompt = project.calls[0][1]
+    fallback_prompt = project.calls[2][1]
+    assert first_prompt.split("Design document content:\n", 1)[1] == (
+        fallback_prompt.split("Design document content:\n", 1)[1]
+    )
+    assert "Caller feedback." in fallback_prompt
+    assert "A previous implementation attempt produced no usable files" not in fallback_prompt
+    assert "Write the output files to disk." in fallback_prompt
+    assert "Required output format (repeat this block for each file and output nothing else)" not in fallback_prompt
     assert "A previous implementation attempt produced no usable files" in project.calls[1][1]
     assert project.routing == [("one_shot", "complete_context", False), ("standard", "no_usable_output", True)]
     fallback_lines = [
