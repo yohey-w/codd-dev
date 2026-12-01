@@ -124,7 +124,7 @@ def test_reprovision_precedes_isolation_for_next_owner(project_factory):
     case = f"isolate {second}::test_second"
     assert lines.count(case) == 1
     assert lines.index("feedback case") < lines.index(case) < lines.index("feedback second")
-    assert [run["purpose"] for run in record["runs"][-3:]] == ["suite after reprovisioning", "isolate", "screening suite"]
+    assert [run["purpose"] for run in record["runs"][-3:]] == ["suite after reprovisioning", "isolate", "candidate suite"]
     assert (unstable["owner"], unstable["decision"]) == ("second", "rejected")
     assert unstable["reason"] == f"unstable test still fails: {second}::test_second"
     assert record["passed_in_isolation"] == 1

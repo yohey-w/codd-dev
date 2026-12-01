@@ -48,7 +48,7 @@ def test_subject():
     assert attempts(state) == [("author", "accepted", "unstable tests passed the suite and isolated checks")]
     assert "state was pending" in case.prompts[0][1]
     assert any("marker authenticity OK" in message for message in case.messages)
-    assert runs == [(False, ""), (False, B), (True, ""), (True, ""), (True, B), (True, B), (True, B)]
+    assert runs == [(False, ""), (False, B), (True, ""), (True, B), (True, B), (True, B)]
     assert (case.root / TEST).read_text() == candidate
 
 
@@ -106,7 +106,7 @@ def test_y16_file_assertions_in_regular_feedback(
     assert runs[:2] == [(False, ""), (False, case_id)]
     if accepted:
         assert attempts(state) == [("author", "accepted", "failures decreased")]
-        assert runs[2:] == [(True, ""), (True, ""), (True, case_id)]
+        assert runs[2:] == [(True, ""), (True, case_id)]
         assert (case.root / TEST).read_text() == candidate
     else:
         assert attempts(state) == [

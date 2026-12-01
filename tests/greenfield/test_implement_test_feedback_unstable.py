@@ -141,8 +141,7 @@ def test_y9_returns_baseline_failure_on_the_next_selection(run_feedback, already
         statuses = {
             SUBJECT: "passed" if repaired else "failed",
             OTHER: other,
-            # Both the screening suite and the individual suite see this failure.
-            OBSERVER: "failed" if repaired and not observer_fixed and count < 2 else "passed",
+            OBSERVER: "failed" if repaired and not observer_fixed and count == 0 else "passed",
         }
         return ({selected: statuses[selected]} if selected else statuses), "suite output"
 

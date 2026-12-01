@@ -44,7 +44,6 @@ def test_remaining_case_is_isolated_after_own_test_fix(project_factory):
             assert test_subject.FIX_ENABLED and len(request.session.items) == 1
         """)
     pipeline, root, trace, _ = project_factory(
-        rounds=2,
         initial={"case": {TEST_FILE: "FIX_ENABLED = False\n" + TESTS}, "dependent": {other: dependent}},
         owned={"case": (TEST_FILE,), "dependent": (other,)},
         fixes={
@@ -52,21 +51,16 @@ def test_remaining_case_is_isolated_after_own_test_fix(project_factory):
             "dependent": {"files": {other: "# Still depends on collection.\n" + dependent}},
         },
     )
-    result = pipeline.run(root)
-    assert result.status == "success", result.error
-    first, second = feedback(root)["rounds"]
-    attempt, ordinary = first["attempts"]
-    [unstable] = second["attempts"]
+    record = _run(pipeline, root)
+    attempt, unstable = record["attempts"]
     assert (attempt["owner"], attempt["decision"]) == ("case", "accepted")
     assert attempt["suite_after"] == 1
-    assert ordinary["owner"] == "dependent" and "unstable_cases" not in ordinary
-    assert second["passed_in_isolation"] == 1
+    assert record["passed_in_isolation"] == 1
     timeline = trace.read_text().splitlines()
     isolate = f"isolate {other}::test_dependent"
+    assert timeline.count(isolate) == 1
     assert timeline.index("feedback case") < timeline.index(isolate)
     assert timeline.index(isolate) < timeline.index("feedback dependent")
-    assert second["reused_suites"][0]["purpose"] == "round 2 suite"
-    assert list(unstable["unstable_cases"]) == [f"{other}::test_dependent"]
     assert (unstable["owner"], unstable["decision"]) == ("dependent", "rejected")
     assert unstable["reason"] == f"unstable test still fails: {other}::test_dependent"
 

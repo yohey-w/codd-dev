@@ -451,7 +451,6 @@ def test_remaining_failure_is_isolated_after_helper(project_factory):
             assert actual == 1
         """)
     pipeline, root, trace, _ = project_factory(
-        rounds=2,
         initial={
             "case": {TEST_FILE: tests},
             "helper": {HELPER: "FIXED = False\ndef value():\n    return [7][1]\n"},
@@ -464,17 +463,15 @@ def test_remaining_failure_is_isolated_after_helper(project_factory):
     )
     result = pipeline.run(root)
     assert result.status == "success", result.error
-    first, second = feedback(root)["rounds"]
-    helper, ordinary = first["attempts"]
-    [unstable] = second["attempts"]
+    record = _round(root)
+    helper, unstable = record["attempts"]
     assert (helper["owner"], helper["decision"]) == ("helper", "accepted")
-    assert ordinary["owner"] == "case" and "unstable_cases" not in ordinary
     events = _trace(trace)
     isolate = f"isolate {TEST_FILE}::test_case_depends_on_collection"
+    assert events.count(isolate) == 1
     assert events.index("feedback helper") < events.index(isolate) < events.index("feedback case")
-    assert second["reused_suites"][0]["purpose"] == "round 2 suite"
-    assert second["passed_in_isolation"] == 1
-    assert list(unstable["unstable_cases"]) == [f"{TEST_FILE}::test_case_depends_on_collection"]
+    assert [run["purpose"] for run in record["runs"][-3:]] == ["suite after helper decision", "isolate", "candidate suite"]
+    assert record["passed_in_isolation"] == 1
     assert (unstable["owner"], unstable["decision"]) == ("case", "rejected")
     assert unstable["reason"] == f"unstable test still fails: {TEST_FILE}::test_case_depends_on_collection"
 

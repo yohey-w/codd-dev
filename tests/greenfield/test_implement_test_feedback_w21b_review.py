@@ -175,20 +175,23 @@ def test_unstable_candidate_preserves_its_assertion(tmp_path, monkeypatch, add_w
         assert "without broadening the values they accept" in case.prompts[0][1]
 
 
-def baseline_script(*, origin=None):
+def baseline_script(*, origin=None, reprovision=False):
     full_after_repair = 0
 
     def outcomes(root, selected):
         nonlocal full_after_repair
         fixed = revised(root, HELPER)
+        already_reprovisioned = reprovision and (root / RUNTIME).read_text() == "new"
         if selected == B:
-            failed = not revised(root, TEST)
+            failed = not (already_reprovisioned or revised(root, TEST))
         elif not selected and fixed:
             full_after_repair += 1
-            failed = full_after_repair <= 2  # Screening and the first individual review.
+            failed = full_after_repair == 1
         else:
             failed = False
         cases = {A: "passed" if fixed else "failed", B: "failed" if failed else "passed"}
+        if reprovision:
+            cases[C] = "passed" if already_reprovisioned else "failed"
         details = {A: {"origin": HELPER}, B: {"detail": "baseline evidence", **(origin or {})}}
         return ({selected: cases[selected]} if selected else cases), details
 
@@ -226,7 +229,7 @@ def test_reprovisioning_invalidates_pending_observations(tmp_path, monkeypatch):
             B: "failed" if repaired and not selected and not new_environment else "passed",
             C: "passed" if revised(root, THIRD) or new_environment else "failed",
         }
-        return ({selected: cases[selected]} if selected else cases), {}
+        return ({selected: cases[selected]} if selected else cases), {B: {"origin": THIRD}}
 
     case = fake(tmp_path, monkeypatch, [ref("repair", REPAIR), ref("observer", TEST), ref("third", THIRD)],
                 outcomes, provision=provision)
@@ -241,7 +244,7 @@ def test_reprovisioning_invalidates_pending_observations(tmp_path, monkeypatch):
     monkeypatch.setattr(engine._Feedback, "gate_problem", change_environment)
     state = case.drive(4)
     assert [(a, b) for a, b, _ in attempts(state)] == [("repair", "accepted"), ("third", "rejected")]
-    assert "test environment changed during candidate checks" in attempts(state)[1][2]
+    assert "discarding and reprovisioning" in attempts(state)[1][2]
     assert [owner for owner, _ in case.prompts] == ["repair", "third"] and n_provisions == 2
     [record] = state["rounds"]
     assert record["unstable_observations"][0]["case"] == B

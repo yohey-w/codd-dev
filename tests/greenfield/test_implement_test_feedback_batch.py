@@ -1,4 +1,4 @@
-"""Screening, individual acceptance, and handoff to source owners."""
+"""Sequential candidate judgments and handoff to source owners."""
 
 import json
 import os
@@ -18,6 +18,7 @@ from .test_implement_test_feedback_w21b_review import (
 
 
 REGRESSION = TEST + "::test_passing"
+CLAIM = ".codd/implement-test-feedback/claims/1-1.json"
 
 
 def three_owners(tmp_path, monkeypatch, *, fixed=None, regression=None, regression_case=REGRESSION,
@@ -42,19 +43,24 @@ def three_owners(tmp_path, monkeypatch, *, fixed=None, regression=None, regressi
     ], outcomes)
 
 
-def test_y1_screening_skips_individual_suites_for_owners_without_progress(tmp_path, monkeypatch):
+def test_each_owner_is_judged_before_the_next_owner_edits(tmp_path, monkeypatch):
     fixture = three_owners(tmp_path, monkeypatch, fixed=lambda a, b, c: (False, b, False))
     [record] = fixture.drive(1)["rounds"]
     assert [owner for owner, _ in fixture.prompts] == ["a", "b", "c"]
     assert [(run["purpose"], run["failures_and_errors"])
             for run in record["runs"] if "case" not in run] == [
-        ("round 1 suite", 3), ("screening suite", 2), ("candidate suite", 2),
+        ("round 1 suite", 3), ("candidate suite", 3), ("candidate suite", 2), ("candidate suite", 2),
+    ]
+    timeline = [message.removeprefix("[implement test feedback] ") for message in fixture.messages]
+    assert [message.split(":", 1)[0].split(" to ")[-1] for message in timeline
+            if message.startswith("returning ") or message.startswith("candidate suite: fake-runner")] == [
+        "a", "candidate suite", "b", "candidate suite", "c", "candidate suite",
     ]
     assert [attempt["decision"] for attempt in record["attempts"]] == ["rejected", "accepted", "rejected"]
     assert [revised(fixture.root, name) for name in (REPAIR, TEST, THIRD)] == [False, True, False]
 
 
-def test_screening_does_not_count_a_new_failure_phase_as_a_fix(tmp_path, monkeypatch):
+def test_candidate_suite_does_not_count_a_new_failure_phase_as_a_fix(tmp_path, monkeypatch):
     def outcomes(root, selected):
         return {B: "failed"}, {B: {"phase": "teardown" if revised(root, TEST) else "call"}}
 
@@ -62,7 +68,7 @@ def test_screening_does_not_count_a_new_failure_phase_as_a_fix(tmp_path, monkeyp
     [record] = fixture.drive(1)["rounds"]
     assert record["attempts"][0]["decision"] == "rejected"
     assert [run["purpose"] for run in record["runs"] if "case" not in run] == [
-        "round 1 suite", "screening suite",
+        "round 1 suite", "candidate suite",
     ]
 
 
@@ -75,12 +81,9 @@ def test_y2_individual_suite_exposes_what_another_owner_masks(tmp_path, monkeypa
         fixture = three_owners(tmp_path, monkeypatch, regression=lambda a, b: a and not b)
         reason = f"previously passing test now fails in isolation: {REGRESSION}"
     [record] = fixture.drive(1)["rounds"]
-    [screening] = [run for run in record["runs"] if run["purpose"] == "screening suite"]
-    assert set(screening["cases"].values()) == {"passed"}
     assert [revised(fixture.root, name) for name in (REPAIR, TEST, THIRD)] == [False, True, True]
     first, second, third = record["attempts"]
     assert first["decision"] == "rejected" and first["reason"] == reason
-    assert not first.get("candidate_failure_from_screening")
     assert [second["decision"], third["decision"]] == ["accepted", "accepted"]
     assert first["suite_after"] == 3
 
@@ -112,28 +115,28 @@ def test_individual_suites_compare_against_only_the_earlier_accepted_changes(tmp
     assert sum(run["purpose"] == "candidate suite" for run in record["runs"]) == 3
 
 
-def test_d1_candidate_instability_is_returned_in_the_next_round(tmp_path, monkeypatch):
+def test_earlier_candidate_can_expose_instability_for_the_same_round(tmp_path, monkeypatch):
     def outcomes(root, selected):
         a, b = (revised(root, name) for name in (REPAIR, TEST))
         cases = {A: "passed" if a else "failed", B: "failed" if a and not b and not selected else "passed"}
         return ({selected: cases[selected]} if selected else cases), {}
 
     fixture = fake(tmp_path, monkeypatch, [ref("a", REPAIR), ref("b", TEST)], outcomes)
-    first, second = fixture.drive(2)["rounds"]
-    assert [(a["owner"], a["decision"]) for a in first["attempts"]] == [("a", "accepted")]
-    assert first["deferred_unstable"] == [B]
-    [attempt] = second["attempts"]
+    [record] = fixture.drive(1)["rounds"]
+    first, attempt = record["attempts"]
+    assert (first["owner"], first["decision"]) == ("a", "accepted")
     assert (attempt["owner"], attempt["decision"]) == ("b", "accepted")
     assert list(attempt["unstable_cases"]) == [B]
-    assert sum(run["purpose"] == "candidate unstable isolate" for run in second["runs"]) == 3
+    assert sum(run["purpose"] == "candidate unstable isolate" for run in record["runs"]) == 3
 
 
-def test_d7_resumes_the_pending_batch_when_validation_is_interrupted(tmp_path, monkeypatch):
+@pytest.mark.parametrize("interrupted", ["a", "b"])
+def test_resume_discards_the_interrupted_candidate_and_keeps_earlier_acceptances(tmp_path, monkeypatch, interrupted):
     fixture = three_owners(tmp_path, monkeypatch)
     run_tests = engine._Feedback.run_tests
 
     def interrupt(self, record, purpose, case=None, timeout=None, *, target=None):
-        if purpose == "screening suite":
+        if purpose == "candidate suite" and record["attempts"][-1]["owner"] == interrupted:
             self.snapshot.restore(target)
             raise KeyboardInterrupt
         return run_tests(self, record, purpose, case, timeout, target=target)
@@ -142,35 +145,22 @@ def test_d7_resumes_the_pending_batch_when_validation_is_interrupted(tmp_path, m
         patch.setattr(engine._Feedback, "run_tests", interrupt)
         with pytest.raises(KeyboardInterrupt):
             fixture.drive(1)
-    assert [a["decision"] for a in fixture.record["test_feedback"]["rounds"][0]["attempts"]] == ["pending"] * 3
-    assert [owner for owner, _ in fixture.prompts] == ["a", "b", "c"]
+    [unfinished] = fixture.record["test_feedback"]["rounds"]
+    assert [(a["owner"], a["decision"]) for a in unfinished["attempts"]] == (
+        [("a", "started")] if interrupted == "a" else [("a", "accepted"), ("b", "started")]
+    )
     [record] = fixture.drive(1, resume=True)["rounds"]
-    assert [a["decision"] for a in record["attempts"]] == ["accepted"] * 3
+    assert [a["decision"] for a in record["attempts"]] == [
+        "rejected" if owner == interrupted else "accepted" for owner in ("a", "b", "c")
+    ]
+    assert [revised(fixture.root, name) for name in (REPAIR, TEST, THIRD)] == [
+        interrupted != "a", interrupted != "b", True,
+    ]
     assert [owner for owner, _ in fixture.prompts] == ["a", "b", "c"]
+    assert not list((fixture.root / engine.STATE_DIRECTORY).glob("pending-*.zip"))
 
 
-def test_d7_resumes_individual_validation_without_undoing_the_first_acceptance(tmp_path, monkeypatch):
-    fixture = three_owners(tmp_path, monkeypatch)
-    run_tests = engine._Feedback.run_tests
-
-    def interrupt(self, record, purpose, case=None, timeout=None, *, target=None):
-        if purpose == "candidate suite" and record["attempts"][0]["decision"] == "accepted":
-            self.snapshot.restore(target)
-            raise KeyboardInterrupt
-        return run_tests(self, record, purpose, case, timeout, target=target)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(engine._Feedback, "run_tests", interrupt)
-        with pytest.raises(KeyboardInterrupt):
-            fixture.drive(1)
-    [record] = fixture.drive(1, resume=True)["rounds"]
-    assert [a["decision"] for a in record["attempts"]] == ["accepted"] * 3
-    assert [revised(fixture.root, name) for name in (REPAIR, TEST, THIRD)] == [True] * 3
-    assert [owner for owner, _ in fixture.prompts] == ["a", "b", "c"]
-    assert sum(run["purpose"] == "screening suite" for run in record["runs"]) == 1
-
-
-def test_reprovisioning_requires_pending_failures_to_reproduce_again(tmp_path, monkeypatch):
+def test_reprovisioning_preserves_earlier_accepted_output(tmp_path, monkeypatch):
     provisions = 0
 
     def provision(root):
@@ -196,9 +186,9 @@ def test_reprovisioning_requires_pending_failures_to_reproduce_again(tmp_path, m
                    edit=edit, provision=provision)
     state = fixture.drive(1)
     first, second = state["rounds"][0]["attempts"]
-    assert first["reason"].startswith("returned failure no longer reproduces after reprovisioning")
+    assert first["decision"] == "accepted"
     assert "discarding and reprovisioning" in second["reason"]
-    assert provisions == 2 and not revised(fixture.root, REPAIR)
+    assert provisions == 2 and revised(fixture.root, REPAIR)
 
 
 @pytest.mark.parametrize("source_is_origin", [False, True])
@@ -224,7 +214,37 @@ def test_d3_returns_stalled_and_source_origin_failures(tmp_path, monkeypatch, so
     assert revised(fixture.root, SOURCE) and not revised(fixture.root, TEST)
 
 
-def setup_claim_project(project_factory, *, write_test=False, stdout=False):
+def test_j4_case_with_two_source_owners_is_not_handed_off(tmp_path, monkeypatch):
+    second_source = "src/cleanup.py"
+    author = replace(ref("author", TEST), dependencies=("application", "cleanup"))
+    fixture = fake(tmp_path, monkeypatch, [
+        author, ref("application", SOURCE), ref("cleanup", second_source),
+    ], None, files={
+        TEST: (
+            "import pytest\n"
+            "from src import cleanup, subject\n\n"
+            "@pytest.fixture\n"
+            "def resource():\n"
+            "    yield\n"
+            "    cleanup.release()\n\n"
+            "def test_subject(resource):\n"
+            "    subject.run()\n"
+        ),
+        SOURCE: "def run():\n    raise ValueError('call failed')\n",
+        second_source: "def release():\n    raise RuntimeError('cleanup failed')\n",
+    })
+    monkeypatch.setattr(engine, "subprocess", subprocess)
+    monkeypatch.setattr(engine.VerifyRunner, "feedback_test_command", lambda *_: (
+        [sys.executable, "-m", "pytest", "-q", "checks"],
+        fixture.root, {**os.environ, "PYTHONPATH": str(fixture.root), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}, 30,
+    ))
+    [record] = fixture.drive(1)["rounds"]
+    [suite] = record["runs"]
+    assert suite["cases"][B] == "failed" and len(suite["fingerprints"][B]) == 2
+    assert record["attempts"] == [] and fixture.prompts == []
+
+
+def setup_claim_project(project_factory, *, write_test=False, stale_stdout=False):
     tests = """\
 from stub_app import subject
 
@@ -241,19 +261,20 @@ def test_subject():
         body_outputs += ("checks/test_body_owned.py",)
     claim = json.dumps({"case": f"{TEST_FILE}::test_subject",
                         "path": APP, "reason": "value returns no result before the comparison"})
-    direct = {} if stdout else {f"{engine.STATE_DIRECTORY}/claims/1-1.json": claim}
     pipeline, root, trace, _ = project_factory(
         rounds=1 if write_test else 2,
         initial={"case": {TEST_FILE: tests}, "application": {APP: source}},
         owned={"case": (TEST_FILE,), "application": body_outputs},
-        fixes={"case": {"direct": direct}, "application": {"files": body_fix}},
+        fixes={"case": {"direct": {CLAIM: claim}}, "application": {"files": body_fix}},
     )
-    if stdout:
+    if stale_stdout:
+        stale = json.dumps({"case": f"{TEST_FILE}::test_subject",
+                            "path": "src/obsolete.py", "reason": "stale report"})
         script = trace.with_name("ai.py")
         script.write_text(script.read_text() + (
             '\nif part == "feedback" and owner == "case" and "AssertionError: blocked before the comparison" in prompt:\n'
             '    print("paths: []")\n'
-            f'    print({("CODD_TEST_FEEDBACK_CLAIM " + claim)!r})\n'
+            f'    print({("CODD_TEST_FEEDBACK_CLAIM " + stale)!r})\n'
         ))
     lister = pipeline.task_lister
     pipeline.task_lister = lambda project: [
@@ -264,7 +285,7 @@ def test_subject():
 
 
 def test_y3_claim_returns_to_dependency_and_retains_progress(project_factory, monkeypatch):
-    pipeline, root, _ = setup_claim_project(project_factory, stdout=True)
+    pipeline, root, _ = setup_claim_project(project_factory)
     rerun = pipeline._reimplement_tasks
     observed = []
 
@@ -283,7 +304,8 @@ def test_y3_claim_returns_to_dependency_and_retains_progress(project_factory, mo
     assert "return 8" in (root / APP).read_text()
     assert all(content == (root / TEST_FILE).read_bytes() for _, _, content in observed)
     assert [owner for owner, _, _ in observed] == ["case", "application", "case"]
-    assert 'CODD_TEST_FEEDBACK_CLAIM {"case":' in observed[0][1]
+    assert CLAIM in observed[0][1] and '{"case":' in observed[0][1]
+    assert "CODD_TEST_FEEDBACK_CLAIM" not in observed[0][1]
     assert "AssertionError: reached the comparison" in observed[-1][1]
     assert second["reused_suites"][0]["purpose"] == "round 2 suite"
 
@@ -299,8 +321,8 @@ def test_y4_body_turn_rejects_writes_even_to_its_own_test(project_factory):
     assert not (root / "checks/test_body_owned.py").exists()
 
 
-def test_d3_file_writer_can_mix_claim_and_path_list_with_usage_logging(project_factory, monkeypatch):
-    pipeline, root, _ = setup_claim_project(project_factory, stdout=True)
+def test_j3_file_writer_uses_json_despite_stale_stdout_and_usage_logging(project_factory, monkeypatch):
+    pipeline, root, _ = setup_claim_project(project_factory, stale_stdout=True)
     monkeypatch.setenv("CODD_AI_USAGE_LOG", "usage/ai.jsonl")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -316,6 +338,7 @@ def test_d3_file_writer_can_mix_claim_and_path_list_with_usage_logging(project_f
     pipeline.run(root)
     first, _ = feedback(root)["rounds"]
     assert [a["decision"] for a in first["attempts"]] == ["declined", "accepted"]
+    assert first["attempts"][0]["claim"]["path"] == APP
     assert (root / "usage/ai.jsonl").is_file()
 
 
@@ -468,3 +491,11 @@ def test_y6_reuses_previous_rounds_final_suite(tmp_path, monkeypatch, resume):
     assert second["attempts"][0]["decision"] == "rejected"
     assert all(run["purpose"] != "round 2 suite" for run in second["runs"])
     assert second["reused_suites"][0]["from"].endswith("(candidate suite)")
+
+
+def test_y6_reruns_when_the_final_suite_used_a_rejected_tree(tmp_path, monkeypatch):
+    fixture = fake(tmp_path, monkeypatch, [ref("test", TEST)], lambda *_: ({B: "failed"}, {}))
+    first, second = fixture.drive(2)["rounds"]
+    assert first["attempts"][0]["decision"] == "rejected"
+    assert second["runs"][0]["purpose"] == "round 2 suite"
+    assert "reused_suites" not in second

@@ -126,7 +126,7 @@ def test_resumed_round_returns_only_to_owners_not_already_attempted(project_fact
 
     [interrupted_round] = feedback(root)["rounds"]
     assert [(attempt["owner"], attempt["decision"]) for attempt in interrupted_round["attempts"]] == [
-        ("a", "pending"), ("b", "started"),
+        ("a", "accepted"), ("b", "started"),
     ]
     [record] = _run(pipeline, root, resume=True)
     assert [(attempt["owner"], attempt["decision"]) for attempt in record["attempts"]] == [

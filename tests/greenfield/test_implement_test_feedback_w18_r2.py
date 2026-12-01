@@ -66,8 +66,8 @@ def test_candidate_isolation_counts_failure_even_if_teardown_replaces_helper(pro
                 helper.unlink()
                 helper.symlink_to(replacement.name)
 
-        def test_a(request, rotate_helper):
-            assert helpers.value(isolated=len(request.session.items) == 1) == 7
+        def test_a(rotate_helper):
+            assert helpers.value() == 7
 
         def test_b(request):
             if len(request.session.items) > 1:
@@ -78,8 +78,8 @@ def test_candidate_isolation_counts_failure_even_if_teardown_replaces_helper(pro
     helper = textwrap.dedent("""\
         EXTRA_FIXED = False
 
-        def value(isolated):
-            return 7 if EXTRA_FIXED and not isolated else [7][1]
+        def value():
+            return [7][1]
 
         def extra():
             return 8 if EXTRA_FIXED else [8][1]
@@ -104,7 +104,7 @@ def test_candidate_isolation_counts_failure_even_if_teardown_replaces_helper(pro
     [record] = feedback(root)["rounds"]
     [attempt] = record["attempts"]
     [isolation] = [run for run in record["runs"] if run["purpose"] == "candidate isolate"]
-    assert (attempt["suite_before"], attempt["suite_after"], attempt["isolated_before"]) == (2, 0, 1)
+    assert (attempt["suite_before"], attempt["suite_after"], attempt["isolated_before"]) == (2, 1, 1)
     assert isolation["case"] == f"{TEST_FILE}::test_a"
     assert isolation["failures_and_errors"] == 1
     assert attempt["isolated_after"] == 1

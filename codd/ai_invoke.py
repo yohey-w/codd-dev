@@ -51,7 +51,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -111,26 +110,6 @@ AI_TIMEOUT_ENV = "CODD_AI_TIMEOUT_SECONDS"
 AiInvoke = Callable[[str], str]
 
 FileCaptureFallback = Callable[[str], str | None]
-
-
-_stdout_observer: ContextVar[Callable[[str], None] | None] = ContextVar(
-    "ai_stdout_observer", default=None,
-)
-
-
-@contextmanager
-def observe_ai_stdout(observer: Callable[[str], None]):
-    """Observe a successful subprocess response before file capture replaces it."""
-    token = _stdout_observer.set(observer)
-    try:
-        yield
-    finally:
-        _stdout_observer.reset(token)
-
-
-def _observe_stdout(output: str) -> None:
-    if observer := _stdout_observer.get():
-        observer(output)
 
 # The implement/generate file-output contract a text-in/text-out CLI emits on
 # stdout: one ``=== FILE: <path> ===`` header per generated file. Kept local
@@ -443,7 +422,6 @@ def invoke_file_writing_agent(
         detail = (result.stderr.strip() or result.stdout.strip()
                   or f"exit code {result.returncode}")
         raise ValueError(f"AI command failed: {detail}")
-    _observe_stdout(result.stdout)
 
     # Keep UTF-8 names literal in both listings and make diff paths relative to cwd.
     # Set the options in the subprocess environments to preserve the Git argv.
@@ -630,7 +608,6 @@ def _invoke_subprocess(
         note_failure("empty_output")
         raise ValueError("AI command returned empty output")
 
-    _observe_stdout(result.stdout)
     return result.stdout
 
 

@@ -279,14 +279,14 @@ def test_flaky(request):
     calls = trace.read_text().splitlines()
     assert [x for x in calls if x.startswith("feedback ")] == ["feedback helper", "feedback case"]
     assert calls.index("both audits") < calls.index("provision") < calls.index("suite")
-    assert calls.index("feedback helper") < calls.index("feedback case") < calls.index("oracle verdict")
-    assert calls.count("suite") == 5  # baseline, screening, two individual suites, final verification
+    between = calls[calls.index("feedback helper"):calls.index("feedback case")]
+    assert between[:4] == ["feedback helper", "oracle verdict", "both audits verdict", "suite"]
     assert calls[-3:] == ["provision", "verify", "suite"]
 
     [round_record] = feedback(root)["rounds"]
     assert round_record["passed_in_isolation"] == 1
     assert [run["purpose"] for run in round_record["runs"] if "case" not in run] == [
-        "round 1 suite", "screening suite", "candidate suite", "candidate suite",
+        "round 1 suite", "candidate suite", "suite after helper decision", "candidate suite",
     ]
     assert [item["decision"] for item in round_record["attempts"]] == ["accepted", "accepted"]
     assert [(item["before"], item["after"]) for item in round_record["attempts"]] == [(1, 0), (2, 1)]
