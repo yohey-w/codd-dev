@@ -8,10 +8,11 @@ import sys
 from textwrap import dedent
 
 import pytest
+from click.testing import CliRunner
 
 from codd import implementer
 from codd.ai_invoke import _CapturedFileOutput
-from codd.cli import CoddCLIError
+from codd.cli import CoddCLIError, main
 from codd.greenfield.implement_test_feedback import _ADVICE, DeclaredOutputs
 from codd.greenfield.pipeline import GreenfieldPipeline, ImplementTaskRef
 from codd.requirement_appendix import DOCUMENT_MARKER, PROVISIONAL_DECISIONS_PATH
@@ -101,12 +102,17 @@ def test_y2_prompt_bytes_match_main(project, one_shot):
     )
 
 
-def _disk_agent(project, mode):
+def _disk_agent(project, mode, *, receiver="git"):
     project.configure()
-    subprocess.run(["git", "init", "--quiet", "--template="], cwd=project.root, check=True)
+    if receiver != "no-git":
+        subprocess.run(["git", "init", "--quiet", "--template="], cwd=project.root, check=True)
+    if receiver == "ignored":
+        project.put(".gitignore", f"/{OUTPUT}\n")
     # The executable name selects the real disk-capture path. The fake and its
     # prompt log are outside the project so they never count as task outputs.
-    agent = project.root.parent / "codex-implement-stub"
+    agent = project.root.parent / (
+        "workspace-writer" if receiver == "wrapper" else "codex-implement-stub"
+    )
     prompt_log = project.root.parent / "prompts.jsonl"
     agent.write_text(
         f"#!{sys.executable}\n" + dedent(f"""\
@@ -119,11 +125,15 @@ def _disk_agent(project, mode):
             target = Path({OUTPUT!r})
             log = Path({str(prompt_log)!r})
             reply = target.as_posix() + '\\n'
-            if mode == 'write':
+            if mode in ('write', 'write-invalid', 'write-confusable'):
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes({DISK_BODY!r})
+                body = {{
+                    'write-invalid': 'value = (\\n',
+                    'write-confusable': 'vаlue = 17\\n',
+                }}.get(mode, {DISK_BODY.decode()!r})
+                target.write_text(body, encoding='utf-8')
                 if {FILE_FORMAT!r} in prompt:
-                    reply = f'=== FILE: {{target}} ===\\n' + {DISK_BODY.decode()!r}
+                    reply = f'=== FILE: {{target}} ===\\n' + body
             elif mode.startswith('read-only') and ({FILE_FALLBACK!r} in prompt or {FILE_FORMAT!r} in prompt):
                 reply = {SUCCESS!r}
                 if mode == 'read-only-syntax' and not log.exists():
@@ -154,6 +164,53 @@ def test_y3_paths_only_delivers_disk_contents(project):
     assert result.generated_files[0].read_bytes() == TRACEABILITY + DISK_BODY
     [(_, reply)] = _disk_agent_calls(project)
     assert reply == f"{OUTPUT}\n"
+
+
+@pytest.mark.parametrize("receiver", ["no-git", "ignored", "wrapper"])
+def test_standard_delivers_files_git_capture_misses(project, receiver):
+    command = _disk_agent(project, "write", receiver=receiver)
+
+    result = CliRunner().invoke(main, [
+        "implement", "run", "--task", DESIGN, "--path", str(project.root),
+        "--use-derived-steps", "false", "--no-coverage-gate", "--ai-cmd", command,
+    ])
+
+    assert result.exit_code == 0, result.output
+    assert (project.root / OUTPUT).read_bytes() == TRACEABILITY + DISK_BODY
+    [(prompt, reply)] = _disk_agent_calls(project)
+    assert reply == (
+        f"{OUTPUT}\n" if DISK_FORMAT in prompt else f"=== FILE: {OUTPUT} ===\n{DISK_BODY.decode()}"
+    )
+
+
+@pytest.mark.parametrize("mode, reason", [
+    ("write-invalid", "syntax gate rejected"),
+    ("write-confusable", "confusable"),
+])
+def test_path_delivery_runs_content_gates(project, mode, reason):
+    project.config["implement"].update(syntax_gate=True, confusable_check=True, syntax_gate_max_attempts=1)
+    command = _disk_agent(project, mode, receiver="ignored")
+
+    with pytest.raises(CoddCLIError, match=reason):
+        _run(project, command)
+
+
+def test_path_delivery_uses_only_existing_paths_inside_output_scope(project, monkeypatch):
+    project.configure()
+    foreign = project.put("src-other/foreign.py", "legacy = 4\n")
+    alias = project.root / "src/alias.py"
+
+    def write_and_report(command, prompt, **kwargs):
+        project.put(OUTPUT, DISK_BODY.decode())
+        alias.symlink_to(foreign)
+        return f"{OUTPUT}\n{foreign.relative_to(project.root)}\n{foreign}\nsrc/missing.py\nsrc/alias.py\n"
+
+    monkeypatch.setattr(implementer.generator_module, "_invoke_ai_command", write_and_report)
+
+    result = _run(project, f"{project.command} override", outputs=("src",))
+
+    assert result.generated_files == [project.root / OUTPUT]
+    assert foreign.read_text() == "legacy = 4\n"
 
 
 def test_y4_paths_only_without_writes_is_rejected(project):

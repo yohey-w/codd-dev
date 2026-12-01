@@ -17,7 +17,7 @@ import warnings
 from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Iterator
 
 import codd.generator as generator_module
-from codd.ai_invoke import FILE_BLOCK_RE, file_block_paths
+from codd.ai_invoke import FILE_BLOCK_RE, _CapturedFileOutput, file_block_paths
 from codd.ai_usage import note_implement_routing, usage_session
 from codd.discovery import (
     DEFAULT_IGNORED_DIRS,
@@ -1311,6 +1311,15 @@ class Implementer:
             write_options["strict_outputs"] = self._feedback_outputs or DeclaredOutputs(
                 self.project_root, spec.expected_outputs, expand_globs=False,
             )
+
+        capture_reported_files = None
+        if select_command is not None and not one_shot:
+            def capture_reported_files(output: str) -> _CapturedFileOutput | None:
+                return _capture_reported_output_files(
+                    self.project_root, spec.output_paths, output, write_options.get("strict_outputs"),
+                )
+
+            invocation_options["file_capture_fallback"] = capture_reported_files
         try:
             with preserve_requirement_appendix(self.project_root):
                 raw_output = generator_module._invoke_ai_command(
@@ -1338,6 +1347,9 @@ class Implementer:
         if skip_generation and not raw_output.strip():
             return []
         try:
+            if capture_reported_files is not None and not isinstance(raw_output, _CapturedFileOutput):
+                # Commands using the text subprocess can also write files directly.
+                raw_output = capture_reported_files(raw_output) or raw_output
             generated_files = _write_generated_files(
                 project_root=self.project_root,
                 design_context=design_context,
@@ -4223,6 +4235,46 @@ def _spec_targets_tests(spec: ImplementSpec, config: dict[str, Any]) -> bool:
     )
 
 
+def _capture_reported_output_files(
+    project_root: Path, output_paths: list[str], output: str, strict_outputs: DeclaredOutputs | None,
+) -> _CapturedFileOutput | None:
+    """Read an agent's path list within the declared output scope."""
+    text = output.strip()
+    if not text or FILE_BLOCK_RE.search(text) or _FENCED_BLOCK_RE.match(text):
+        return None
+
+    prefixes = [PurePosixPath(path) for path in output_paths]
+    resolved_prefixes = [
+        resolved for path in output_paths
+        if (resolved := resolve_project_path(project_root, path)) is not None
+    ]
+    reported_paths = dict.fromkeys(PurePosixPath(line.strip()) for line in text.splitlines() if line.strip())
+    payloads: list[tuple[str, str]] = []
+    captured_paths: set[Path] = set()
+    for path in reported_paths:
+        if path.is_absolute() or ".." in path.parts or not any(_path_starts_with(path, p) for p in prefixes):
+            continue
+        try:
+            resolved = resolve_project_path(project_root, path)
+            if resolved is None or not any(resolved.is_relative_to(prefix) for prefix in resolved_prefixes):
+                continue
+            if strict_outputs is not None and not strict_outputs.allows(Path(path)):
+                continue
+            if not resolved.is_file():
+                continue
+            content = resolved.read_text(encoding="utf-8", errors="replace")
+        except (OSError, RuntimeError):
+            continue
+        payloads.append((path.as_posix(), content))
+        captured_paths.add(resolved)
+
+    if not payloads:
+        return None
+    return _CapturedFileOutput(
+        output, captured_paths, frozenset(project_root / path for path, _ in payloads), tuple(payloads),
+    )
+
+
 def _write_generated_files(
     *,
     project_root: Path,
@@ -4239,11 +4291,11 @@ def _write_generated_files(
     one_shot_prompt: str | None = None,
     strict_outputs: DeclaredOutputs | None = None,
 ) -> list[Path]:
+    captured = raw_output if isinstance(raw_output, _CapturedFileOutput) else None
+    reported_payloads = captured.reported_payloads if captured is not None else ()
+    headers = [Path(path) for path, _ in reported_payloads] if reported_payloads else file_block_paths(raw_output)
     if strict_outputs is not None:
-        from codd.ai_invoke import _CapturedFileOutput
-
-        changed = raw_output.changed_paths if isinstance(raw_output, _CapturedFileOutput) else ()
-        headers = file_block_paths(raw_output)
+        changed = captured.changed_paths if captured is not None else ()
         for path in [*headers, *changed]:
             if not strict_outputs.allows(path):
                 raise ValueError(f"write outside declared outputs: {path}")
@@ -4252,8 +4304,8 @@ def _write_generated_files(
 
             note = _command_output_tail(raw_output, None)
             raise ValueError(f"no file change proposed: {note}")
-    protect_requirement_appendix(project_root, file_block_paths(raw_output))
-    file_payloads = _parse_file_payloads(
+    protect_requirement_appendix(project_root, headers)
+    file_payloads = list(reported_payloads) or _parse_file_payloads(
         raw_output,
         spec.output_paths,
         language,
@@ -4264,9 +4316,7 @@ def _write_generated_files(
         for path, _ in file_payloads:
             if not strict_outputs.allows(Path(path)):
                 raise ValueError(f"write outside declared outputs: {path}")
-    from codd.ai_invoke import _CapturedFileOutput
-
-    captured_paths = raw_output.captured_paths if isinstance(raw_output, _CapturedFileOutput) else frozenset()
+    captured_paths = captured.captured_paths if captured is not None else frozenset()
     protect_requirement_appendix(project_root, [*captured_paths, *(Path(path) for path, _ in file_payloads)])
     # Preserve the incomplete-context preflight and its precedence over syntax.
     if existing_output_coverage is not None and existing_output_coverage.incomplete_paths:
@@ -4319,8 +4369,7 @@ def _write_generated_files(
             if current.rstrip() not in rendered_bodies:
                 raise _UnseenExistingOutputError(repr(relative_path))
     if syntax_gate or confusable_check:
-        # Validate EVERY payload before writing ANY file: a gate failure leaves
-        # the working tree untouched (no partial half-broken task output).
+        # Validate every payload before applying any of the generated output.
         failures: list[tuple[str, str]] = []
         rejected_payloads: dict[str, str] = {}
         confusable_failures: list[tuple[str, str]] = []
