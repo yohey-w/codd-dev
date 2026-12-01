@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -18,7 +19,7 @@ from fnmatch import fnmatchcase
 from functools import cache
 from io import BytesIO
 from pathlib import Path
-from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile, ZipInfo
 
 from codd.ai_usage import resolve_usage_log
 from codd.ansi import strip_ansi
@@ -38,6 +39,7 @@ from codd.reference_resolution import AUDIT_RELATIVE_PATH
 from codd.repair.history import record_full_failure
 from codd.repair.verify_runner import (
     VerifyRunner,
+    _EVIDENCE_VARIABLE,
     _captured_test_output,
     _command_output_tail,
     _failure_evidence_excerpt,
@@ -53,6 +55,7 @@ _UNSTABLE_VERIFICATION_RUNS = 3
 _VERSION_CONTROL_METADATA = frozenset({".git", ".hg", ".svn", ".bzr", "_darcs"})
 _MISSING_SELECTED_CASE = "the runner did not observe the selected case"
 _REGRESSION_REASON = "previously passing test now fails in isolation"
+_COUNT_REASON = "owner's failures and errors did not decrease"
 _UNSTABLE_REASON = "unstable test still fails"
 _UNSTABLE_ASSERTIONS_REASON = "unstable test assertions changed"
 STATE_DIRECTORY = ".codd/implement-test-feedback"
@@ -334,6 +337,10 @@ def _round_target(snapshot, round_record) -> dict[str, _Entry]:
     return snapshot.read(_round_archive(snapshot, round_record, round_record.get("kept_attempt", 0)))
 
 
+def _pending_archive(snapshot, round_record, index) -> Path:
+    return snapshot.archive.with_name(f"pending-{round_record['number']}-{index}.zip")
+
+
 def _restore_round_for_provisioning(snapshot, round_record) -> bool:
     if not round_record.get("baseline_saved"):
         return False
@@ -360,8 +367,11 @@ def recover_interrupted_feedback(root, record, echo, checkpoint) -> None:
         if had_baseline and snapshot.environment_changed(round_record.get("environment_before")):
             _discard_feedback_environment(snapshot, state)
         round_record["screened"].clear()
-        for attempt in round_record["attempts"]:
+        for index, attempt in enumerate(round_record["attempts"], 1):
             if attempt["decision"] != "started":
+                continue
+            if had_baseline and _pending_archive(snapshot, round_record, index).is_file():
+                attempt.update(decision="pending", reason="awaiting the candidate suite")
                 continue
             if not had_baseline:
                 snapshot.restore(snapshot.read(snapshot.archive))
@@ -399,6 +409,32 @@ def _case_failure_detail(failure: dict) -> str:
     return f"{failure['case']} ({failure['phase']}, {failure['origin']})\n{failure['detail']}"
 
 
+def _failure_fingerprint(failure):
+    if "fingerprint" in failure:
+        return failure["fingerprint"]
+    origin = failure["origin"]
+    function = ""
+    if origin:
+        frames = re.findall(rf'{re.escape(origin)}(?::\d+(?::\d+)?:?|"\s*,\s*line\s+\d+)'
+                            r'\s+in\s+(\S+)', failure["detail"])
+        if frames:
+            function = frames[-1]
+    lines = failure["detail"].splitlines()
+    messages = [line.removeprefix("E ").strip() for line in map(str.strip, lines)
+                if line.startswith("E ")]
+    if not messages:
+        messages = [line.strip() for line in lines if line.strip()]
+    head = messages[0] if messages else ""
+    typed = re.search(r'(?:^|:\s+)([\w.]+(?:Error|Exception|Failure))(?=\s*:|$)', head)
+    if typed:
+        head = head[typed.start(1):]
+    return f"{origin}|{function}|{_EVIDENCE_VARIABLE.sub('#', head[:500])}"
+
+
+def _failure_key(failure):
+    return failure["case"], failure["origin"], failure["phase"]
+
+
 class _Feedback:
     def __init__(self, pipeline, root, tasks, state, options, config, adapter, test_roots, sources,
                  callable_assertions):
@@ -417,10 +453,16 @@ class _Feedback:
         self.test_roots = test_roots
         self.sources = sources
         self.callable_assertions = callable_assertions
+        self.tasks_by_id = {task.task_id: task for task in tasks}
         self.snapshot = _Snapshot(root, tuple(state["ignored"]), state["environment_paths"])
         self.target: dict[str, _Entry] = {}
         self.environment_dirty = False
         self.outputs: dict[str, DeclaredOutputs] = {}
+        self.declared = {task.task_id: DeclaredOutputs(root, task.expected_outputs) for task in tasks}
+        self.suite_cache = self.snapshot.archive.with_name("last-suite.zip")
+        self.suites = self.load_last_suite()
+        self.candidate_unstable = []
+        self.isolated_failures = {}
         self.logs = {AUDIT_RELATIVE_PATH}
         try:
             usage_log = resolve_usage_log(config, root)
@@ -428,6 +470,30 @@ class _Feedback:
             usage_log = None
         if usage_log is not None and usage_log.is_relative_to(root) and not usage_log.is_dir():
             self.logs.add(usage_log.relative_to(root))
+
+    def load_last_suite(self):
+        last_round = next((r["number"] for r in reversed(self.state["rounds"]) if r.get("done")), None)
+        if last_round is not None:
+            try:
+                saved = json.loads(self.snapshot.read(self.suite_cache)["suite.json"].data)
+                if saved["round"] == last_round:
+                    return {bytes.fromhex(saved["tree"]): _Suite(**saved["suite"])}
+            except (OSError, ValueError, KeyError, TypeError, BadZipFile):
+                pass
+        return {}
+
+    def remember_last_suite(self, record, suite):
+        self.suites = {key: result for key, result in self.suites.items() if result is suite}
+        if not self.suites:
+            return
+        key = next(iter(self.suites))
+        payload = {"round": record["number"], "tree": key.hex(), "suite": vars(suite)}
+        try:
+            self.snapshot.persist({"suite.json": _Entry(stat.S_IFREG | 0o600, json.dumps(payload).encode())},
+                                  self.suite_cache)
+        except OSError:
+            # State caches are optional. A missing entry forces a fresh suite.
+            pass
 
     def round_outputs(self) -> dict[str, DeclaredOutputs]:
         outputs = {task.task_id: DeclaredOutputs(self.root, task.expected_outputs) for task in self.tasks}
@@ -559,6 +625,9 @@ class _Feedback:
         }
         if case:
             event["case"] = case
+        else:
+            event["cases"] = result.cases
+            event["fingerprints"] = self.fingerprints(result)
         if result.unavailable:
             event["unavailable"] = _command_output_tail(result.unavailable, None)
         if result.collection_errors:
@@ -573,6 +642,31 @@ class _Feedback:
         if result.collection_errors:
             summary += f" · collection failed in {', '.join(result.collection_errors)}"
         self.emit(summary)
+        return result
+
+    @staticmethod
+    def fingerprints(suite):
+        by_case = defaultdict(list)
+        for failure in suite.failures:
+            by_case[failure["case"]].append(_failure_fingerprint(failure))
+        return dict(by_case)
+
+    def full_suite(self, round_record, purpose, target):
+        digest = hashlib.sha256()
+        for name, entry in sorted(target.items()):
+            digest.update(json.dumps((name, entry.mode, len(entry.data))).encode())
+            digest.update(entry.data)
+        environment = round_record["environment_before"]
+        digest.update(json.dumps((self.command, str(self.cwd), self.env, environment), sort_keys=True).encode())
+        key = digest.digest()
+        if key in self.suites and not self.snapshot.environment_changed(environment):
+            result = self.suites[key]
+            round_record.setdefault("reused_suites", []).append({"purpose": purpose, "from": result.run_label})
+            self.snapshot.restore(target)
+            return result
+        result = self.run_tests(round_record, purpose, target=target)
+        if not result.unavailable:
+            self.suites[key] = result
         return result
 
     def in_test_tree(self, path: str) -> bool:
@@ -598,6 +692,45 @@ class _Feedback:
                 return None
             owners.add(matches[0])
         return next(iter(owners)) if len(owners) == 1 else None
+
+    def body_owner(self, failure, claim=None, *, test_owner=None):
+        test_owner = test_owner or self.owner({"origin": failure["file"]})
+        if test_owner is None or not self.tasks_by_id[test_owner].dependencies:
+            return None
+        dependencies = self.tasks_by_id[test_owner].dependencies
+        paths = [claim] if claim is not None else list(dict.fromkeys(
+            path for path in (*_failure_origins(failure), *failure.get("paths", ()))
+            if path and not self.in_test_tree(path)
+        ))
+        owners = set()
+        for path in paths:
+            absolute = Path(path)
+            if absolute.is_absolute():
+                if not absolute.is_relative_to(self.root):
+                    continue
+                absolute = absolute.relative_to(self.root)
+            if not absolute.parts or ".." in absolute.parts or self.in_test_tree(absolute.as_posix()):
+                continue
+            matches = [task_id for task_id, outputs in self.declared.items() if outputs.allows(absolute)]
+            if len(matches) == 1 and matches[0] in dependencies:
+                owners.add(matches[0])
+        return next(iter(owners)) if len(owners) == 1 else None
+
+    def body_groups(self, suite, routes):
+        grouped = defaultdict(list)
+        for failure in suite.failures:
+            origins = _failure_origins(failure)
+            owner = None
+            if len(origins) == 1 and origins[0] and not self.in_test_tree(origins[0]):
+                owner = self.body_owner(failure, origins[0])
+            for route in routes:
+                if (route["owner"] in self.tasks_by_id and route["case"] == failure["case"]
+                        and route["fingerprint"] == _failure_fingerprint(failure)):
+                    owner = route["owner"]
+                    break
+            if owner is not None:
+                grouped[owner].append(failure)
+        return grouped
 
     def owner_groups(self, suite):
         grouped = defaultdict(list)
@@ -632,7 +765,7 @@ class _Feedback:
                 grouped[owner][case] = observation
         return grouped
 
-    def screen(self, round_record, owner, suite, failures, limited) -> tuple[list[dict], str | None]:
+    def screen(self, round_record, owner, suite, failures, limited, *, body=False) -> tuple[list[dict], str | None]:
         screened = round_record["screened"]
         isolated_by_owner = round_record.setdefault("isolated_by_owner", {})
         by_case = defaultdict(set)
@@ -660,7 +793,7 @@ class _Feedback:
                 [list(pair) for pair in sorted(signature)],
                 [{**f, "detail": self.failure_excerpt(_case_failure_detail(f))} for f in reproduced],
             ]
-            reproduced_for_owner.extend(item for item in reproduced if self.owner(item) == owner)
+            reproduced_for_owner.extend(item for item in reproduced if body or self.owner(item) == owner)
             if isolated.cases.get(case) == "passed":
                 if not isolated.unavailable:
                     self.observe_unstable(round_record, case, isolated, suite)
@@ -705,18 +838,31 @@ class _Feedback:
                 return f"skip/xfail increased in {rel}"
         return None
 
-    def count(self, suite, owner, cases, unstable) -> int:
-        return sum(
-            f["case"] not in unstable and (
-                f["case"] in cases or self.owner(f) == owner
-                or self.outputs[owner].matches(Path(f["file"])) and bool(f["file"])
-            )
-            for f in suite.failures
-        )
+    def count(self, suite, failures, unstable, changed, baseline, *, isolated=False) -> int:
+        returned = {_failure_key(f) for f in failures}
+        cases = {f["case"] for f in failures}
+        changed = set(changed)
+        count = 0
+        for failure in suite.failures:
+            case = failure["case"]
+            if case in unstable:
+                continue
+            key = _failure_key(failure)
+            if key in returned:
+                count += 1
+                continue
+            touched = failure["file"] in changed or changed.issuperset(_failure_origins(failure))
+            if isolated:
+                # A returned error can move between phases in isolation.
+                # Charge a changed file for a new error, rather than that move.
+                count += touched and (case, _failure_fingerprint(failure)) not in baseline
+            else:
+                count += (case in cases or touched) and key not in baseline
+        return count
 
-    def change_problem(self, owner, before, after, unstable) -> str | None:
+    def change_problem(self, outputs, before, after, unstable) -> str | None:
         outside = [rel for rel, new in _writes(before, after).items() if not self.allowed_change(
-            Path(rel), self.outputs[owner], before.get(rel), new
+            Path(rel), outputs, before.get(rel), new
         )]
         if outside:
             return f"write outside declared outputs: {', '.join(sorted(outside))}"
@@ -733,15 +879,12 @@ class _Feedback:
         unstable_files = {observation["file"] for observation in unstable.values()}
         return self.integrity_problem(before, after, unstable_files)
 
-    def assess(self, round_record, attempt, suite, failures, owner, before, target) -> tuple[str | None, _Suite]:
+    def gate_problem(self, round_record, target):
         from codd.greenfield.pipeline import _enforce_stage_coverage_gate
 
-        case_ids = list(dict.fromkeys(f["case"] for f in failures))
-        returned_failures = {(f["case"], f["origin"], f["phase"]) for f in failures}
-        unstable = attempt.get("unstable_cases", {})
+        self.snapshot.restore(target)
+        reason = None
         try:
-            # prepare() provisioned the round's environment before snapshotting
-            # it. Judge the candidate in that same environment.
             self.pipeline._enforce_implement_oracle_gate(
                 self.root, self.tasks, self.options, verdict_only=True,
                 reuse_test_environment=True,
@@ -751,94 +894,344 @@ class _Feedback:
                 authenticity_profile=self.pipeline._resolve_layout_profile(self.root),
             )
         except StageError as exc:
-            return f"implement gate or coverage audit failed: {exc}", suite
+            reason = f"implement gate or coverage audit failed: {exc}"
         if self.snapshot.environment_changed(round_record["environment_before"]):
             self.environment_dirty = True
-            return "test environment changed during candidate checks", suite
+            return "test environment changed during candidate checks"
+        return reason
 
-        candidate = self.run_tests(round_record, "candidate suite", target=target)
-        attempt["after"] = self.count(candidate, owner, case_ids, unstable)
-        attempt["suite_after"] = len(candidate.failures)
+    @staticmethod
+    def suite_problem(suite, candidate):
         if candidate.unavailable:
-            return "candidate suite could not complete", suite
+            return "candidate suite could not complete"
         if candidate.collection_errors.keys() - suite.collection_errors.keys():
-            return "candidate introduced collection errors", suite
+            return "candidate introduced collection errors"
+        if list(candidate.cases.values()).count("skipped") > list(suite.cases.values()).count("skipped"):
+            return "runtime skip/xfail increased"
+        return None
+
+    def isolate(self, round_record, case, purpose, target, deadline):
+        exceeded = "candidate isolation exceeded the test time budget"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, exceeded
+        result = self.run_tests(round_record, purpose, case, remaining, target=target)
+        if result.timed_out:
+            return None, exceeded
+        if result.unavailable or result.cases[case] == "skipped":
+            return None, f"candidate could not verify {case}"
+        return result, None
+
+    def check_returned(self, record, attempt, suite, candidate, target, changes, deadline):
+        failures = attempt["returned_failures"]
+        unstable = attempt.get("unstable_cases", {})
+        case_ids = list(dict.fromkeys(f["case"] for f in failures))
+        baseline = {_failure_key(f) for f in suite.failures}
+        attempt["before"] = self.count(suite, failures, unstable, (), baseline)
+        attempt["after"] = self.count(candidate, failures, unstable, changes, baseline)
+        attempt["suite_after"] = len(candidate.failures)
+        attempt["isolated_after"] = None
+        isolated_failures = self.isolated_failures[id(attempt)] = []
         for case in unstable:
             if candidate.cases.get(case) != "passed":
-                return f"{_UNSTABLE_REASON}: {case}", suite
-        if list(candidate.cases.values()).count("skipped") > list(suite.cases.values()).count("skipped"):
-            return "runtime skip/xfail increased", suite
-        if failures and attempt["after"] >= attempt["before"]:
-            return "owner's failures and errors did not decrease", suite
-
-        regressions = [case for case, status in suite.cases.items()
-                       if status == "passed" and candidate.cases.get(case) != "passed"]
-        deadline = time.monotonic() + self.timeout
-
-        def isolate(case, purpose, artifacts):
-            budget_exceeded = "candidate isolation exceeded the test time budget"
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None, budget_exceeded
-            result = self.run_tests(round_record, purpose, case, remaining, target=artifacts)
-            if result.timed_out:
-                return None, budget_exceeded
-            if result.unavailable or result.cases[case] == "skipped":
-                return None, f"candidate could not verify {case}"
-            return result, None
+                return f"{_UNSTABLE_REASON}: {case}"
+        body = attempt["recipient"] == "body"
+        if body and any(suite.cases.get(case) != "failed" for case in case_ids):
+            return "returned failure no longer reproduces in the baseline suite"
+        count_problem = None
+        if not body and failures and attempt["after"] >= attempt["before"]:
+            count_problem = _COUNT_REASON
 
         isolated_after = 0
+        progress = []
+        # Confirm a source owner's progress with the original test files,
+        # even when the combined suite contains other owners' test edits.
+        isolation_target = self.combine(self.target, [changes]) if body else target
+        returned = {_failure_key(f) for f in failures}
+        known_errors = {(f["case"], _failure_fingerprint(f)) for f in suite.failures}
         for case in case_ids:
-            result, problem = isolate(case, "candidate isolate", target)
+            result, problem = self.isolate(record, case, "candidate isolate", isolation_target, deadline)
             if problem:
-                return problem, suite
-            isolated_after += sum(
-                (f["case"], f["origin"], f["phase"]) in returned_failures for f in result.failures
-            )
-
+                return count_problem or problem
+            isolated_failures.extend(result.failures)
+            if body:
+                for observed, original in ((candidate, suite.failures), (result, failures)):
+                    before = {_failure_fingerprint(f) for f in original
+                              if f["case"] == case and _failure_key(f) in returned}
+                    if observed.cases.get(case) == "passed":
+                        progress.append("fixed")
+                    elif (before and observed.cases.get(case) == "failed" and
+                          (after := set(self.fingerprints(observed).get(case, ()))) and before.isdisjoint(after)):
+                        progress.append("progressed")
+                    else:
+                        return f"failure fingerprint did not advance: {case}"
+            else:
+                isolated_after += self.count(result, failures, unstable, changes, known_errors,
+                                             isolated=True)
+                if candidate.cases.get(case) == "failed" and result.cases[case] == "passed":
+                    self.candidate_unstable.append((case, result, candidate))
         for case in unstable:
             for _ in range(_UNSTABLE_VERIFICATION_RUNS):
-                result, problem = isolate(case, "candidate unstable isolate", target)
+                result, problem = self.isolate(record, case, "candidate unstable isolate", target, deadline)
                 if problem:
-                    return problem, suite
+                    return problem
+                isolated_failures.extend(result.failures)
                 if result.cases[case] != "passed":
-                    return f"{_UNSTABLE_REASON}: {case}", suite
+                    return f"{_UNSTABLE_REASON}: {case}"
 
-        for case in regressions:
+        attempt["isolated_after"] = isolated_after
+        if body:
+            attempt["progress"] = "progressed" if "progressed" in progress else "fixed"
+        return count_problem
+
+    def defer_unstable(self, record, case, passed, failed):
+        self.observe_unstable(record, case, passed, failed)
+        deferred = record.setdefault("deferred_unstable", [])
+        if case not in deferred:
+            deferred.append(case)
+
+    def regression(self, record, attempts, suite, candidate, before, target, deadline, *, baseline_errors=None):
+        for case, status in suite.cases.items():
+            if status != "passed" or candidate.cases.get(case) == "passed":
+                continue
             for _ in range(_CANDIDATE_REGRESSION_RUNS):
-                result, problem = isolate(case, "candidate isolate", target)
+                result, problem = self.isolate(record, case, "candidate isolate", target, deadline)
                 if problem:
-                    return problem, suite
+                    return problem, None, None
                 if result.cases[case] == "passed":
+                    if candidate.cases.get(case) == "failed":
+                        self.candidate_unstable.append((case, result, candidate))
                     break
             if result.cases[case] == "passed":
                 continue
-
-            try:
-                for passed in range(_BASELINE_REGRESSION_RUNS):
-                    baseline, problem = isolate(case, "baseline isolate", before)
-                    if problem:
-                        return problem, suite
-                    if baseline.cases[case] != "passed":
+            for passed in range(_BASELINE_REGRESSION_RUNS):
+                baseline, problem = self.isolate(record, case, "baseline isolate", before, deadline)
+                if problem:
+                    return problem, None, None
+                if baseline.cases[case] != "passed":
+                    for attempt in attempts:
                         attempt.setdefault("baseline_failures", []).append({
                             "case": case, "passed": passed, "failed": 1,
                         })
-                        self.observe_unstable(round_record, case, suite, baseline)
-                        break
-                else:
-                    path = Path(case.partition("::")[0])
-                    if not self.outputs[owner].allows(path):
-                        attempt["rejection_output"] = self.failure_excerpt(
-                            result.output or "\n\n".join(f["detail"] for f in result.failures),
+                    if baseline_errors is not None:
+                        baseline_errors.update(
+                            (_failure_key(failure), _failure_fingerprint(failure)) for failure in baseline.failures
                         )
-                    return f"{_REGRESSION_REASON}: {case}", suite
-            finally:
-                self.snapshot.restore(target)
+                    self.observe_unstable(record, case, suite, baseline)
+                    break
+            else:
+                return f"{_REGRESSION_REASON}: {case}", case, result
+        return None, None, None
 
-        attempt["isolated_after"] = isolated_after
-        if failures and isolated_after >= len(failures):
-            return "isolated failures and errors did not decrease", suite
-        return None, candidate
+    @staticmethod
+    def combine(before, changes):
+        combined = before.copy()
+        for delta in changes:
+            for path, entry in delta.items():
+                if entry is None:
+                    combined.pop(path, None)
+                else:
+                    combined[path] = entry
+        return combined
+
+    def culprit(self, before, active, changes, passes):
+        # A repair can interact with another repair. Try omissions first,
+        # then replay in generation order when the result is ambiguous.
+        def check(identifiers):
+            return passes(self.combine(before, (changes[index] for index in identifiers)))
+
+        if len(active) == 1:
+            return active[0]
+        omissions = []
+        for index in active:
+            result = check(other for other in active if other != index)
+            if result is None:
+                return None
+            if result:
+                omissions.append(index)
+        if len(omissions) == 1:
+            return omissions[0]
+        for end, index in enumerate(active, 1):
+            result = check(active[:end])
+            if result is None:
+                return None
+            if not result:
+                return index
+        return None
+
+    def reject(self, attempt, reason, candidate=None, *, culprit=False, regression=None):
+        attempt.update(decision="rejected", reason=reason, verdict="culprit" if culprit else "gate rejected")
+        if candidate is not None:
+            cases = {f["case"] for f in attempt["returned_failures"]} | attempt.get("unstable_cases", {}).keys()
+            failures = [*candidate.failures, *self.isolated_failures.get(id(attempt), ())]
+            detail = "\n\n".join(dict.fromkeys(_case_failure_detail(f) for f in failures if f["case"] in cases))
+            if detail:
+                attempt["candidate_failure"] = self.failure_excerpt(detail)
+                saved = record_full_failure(self.root, self.snapshot.archive.parent, detail)
+                if saved:
+                    attempt["candidate_failure_path"] = saved[0].as_posix()
+            if self.record_stall(attempt, candidate) and "did not decrease" in reason:
+                attempt["verdict"] = "stalled"
+            elif "fingerprint did not advance" in reason:
+                attempt["verdict"] = "stalled"
+        _, _, case = reason.partition(": ")
+        scope = self.scope(attempt["owner"], attempt["recipient"] == "body")
+        if regression is not None and not scope.allows(Path(case.partition("::")[0])):
+            attempt["rejection_output"] = self.failure_excerpt(
+                regression.output or "\n\n".join(f["detail"] for f in regression.failures),
+            )
+
+    def review_one_at_a_time(self, record, attempts, active, changes, before, suite):
+        accepted = []
+        for index in active:
+            attempt = attempts[index]
+            self.isolated_failures.pop(id(attempt), None)
+            target = self.combine(before, [changes[index]])
+            reason = self.gate_problem(record, target)
+            candidate = regression = None
+            if not reason:
+                candidate = self.full_suite(record, "candidate suite (one owner)", target)
+                reason = self.suite_problem(suite, candidate)
+            if not reason:
+                deadline = time.monotonic() + self.timeout
+                reason = self.check_returned(record, attempt, suite, candidate, target, changes[index], deadline)
+            if not reason:
+                reason, _, regression = self.regression(record, [attempt], suite, candidate, before, target, deadline)
+            reason = reason or self.isolated_problem(attempt)
+            if reason:
+                self.reject(attempt, reason, candidate, regression=regression)
+            else:
+                accepted.append(index)
+                before, suite = target, candidate
+            if self.environment_dirty:
+                break
+        return accepted, suite
+
+    @staticmethod
+    def isolated_problem(attempt):
+        if (attempt["recipient"] == "test" and attempt["isolated_before"]
+                and attempt["isolated_after"] is not None
+                and attempt["isolated_after"] >= attempt["isolated_before"]):
+            return "isolated failures and errors did not decrease"
+        return None
+
+    def review_batch(self, record, attempts, active, changes, suite):
+        before = self.target
+        if len({attempts[index]["owner"] for index in active}) != len(active):
+            return self.review_one_at_a_time(record, attempts, active, changes, before, suite)
+        purpose = "candidate suite"
+        while active:
+            self.isolated_failures.clear()
+            target = self.combine(before, (changes[index] for index in active))
+            reason = self.gate_problem(record, target)
+            candidate = regression = None
+            if self.environment_dirty:
+                break
+            if reason:
+                def passes(artifacts):
+                    problem = self.gate_problem(record, artifacts)
+                    return None if self.environment_dirty else problem is None
+
+                culprit = self.culprit(before, active, changes, passes)
+            else:
+                candidate = self.full_suite(record, purpose, target)
+                reason = self.suite_problem(suite, candidate)
+                if reason:
+                    if len(active) == 1:
+                        self.reject(attempts[active[0]], reason, candidate)
+                        return [], suite
+                    return self.review_one_at_a_time(record, attempts, active, changes, before, suite)
+                problems = {}
+                deadline = time.monotonic() + self.timeout
+                for index in active:
+                    attempt = attempts[index]
+                    owner_deadline = deadline if len(active) == 1 else time.monotonic() + self.timeout
+                    problem = self.check_returned(record, attempt, suite, candidate,
+                                                  target, changes[index], owner_deadline)
+                    if self.environment_dirty:
+                        return [], suite
+                    if problem:
+                        problems[index] = problem
+                if len(active) == 1 and problems:
+                    self.reject(attempts[active[0]], problems[active[0]], candidate)
+                    return [], suite
+                if len(active) > 1:
+                    deadline = time.monotonic() + self.timeout
+                observed_errors = set()
+                reason, case, regression = self.regression(
+                    record, [attempts[index] for index in active], suite, candidate, before, target, deadline,
+                    baseline_errors=observed_errors,
+                )
+                if not reason:
+                    baseline_errors = {
+                        _failure_key(failure) for failure in candidate.failures
+                        if (_failure_key(failure), _failure_fingerprint(failure)) in observed_errors
+                    }
+                    if baseline_errors:
+                        baseline_errors.update(map(_failure_key, suite.failures))
+                        for index, problem in list(problems.items()):
+                            if problem != _COUNT_REASON:
+                                continue
+                            attempt = attempts[index]
+                            if attempt["isolated_after"] is None:
+                                continue
+                            attempt["after"] = self.count(
+                                candidate, attempt["returned_failures"], attempt.get("unstable_cases", {}),
+                                changes[index], baseline_errors,
+                            )
+                            if attempt["after"] < attempt["before"]:
+                                del problems[index]
+                    for index in active:
+                        if problem := self.isolated_problem(attempts[index]):
+                            problems.setdefault(index, problem)
+                    if not problems:
+                        return active, candidate
+                    if len(active) > 1 and self.ambiguous_owner_problem(
+                        problems, attempts, changes, suite, candidate, baseline_errors,
+                    ):
+                        return self.review_one_at_a_time(record, attempts, active, changes, before, suite)
+                    for index, problem in problems.items():
+                        self.reject(attempts[index], problem, candidate)
+                    active = [index for index in active if index not in problems]
+                    purpose = "suite after removing candidates"
+                    continue
+
+                def passes(artifacts):
+                    result, problem = self.isolate(record, case, "attribute regression", artifacts, deadline)
+                    return None if problem else result.cases[case] == "passed"
+
+                culprit = self.culprit(before, active, changes, passes) if case else None
+
+            if self.environment_dirty:
+                break
+            if culprit is None and len(active) > 1:
+                return self.review_one_at_a_time(record, attempts, active, changes, before, suite)
+            index = active[0] if culprit is None else culprit
+            self.reject(attempts[index], reason, candidate, culprit=len(active) > 1 or purpose != "candidate suite",
+                        regression=regression)
+            active.remove(index)
+            purpose = "suite after removing candidates"
+        return [], suite
+
+    def ambiguous_owner_problem(self, problems, attempts, changes, suite, candidate, baseline_errors):
+        baseline = baseline_errors | {_failure_key(f) for f in suite.failures}
+        for index, problem in problems.items():
+            if problem.startswith(("candidate could not verify", "candidate isolation exceeded")):
+                return True
+            if problem == _COUNT_REASON:
+                attempt = attempts[index]
+                failures = attempt["returned_failures"]
+                unstable = attempt.get("unstable_cases", {})
+                returned = {_failure_key(f) for f in failures}
+                existing = sum(_failure_key(f) in returned and f["case"] not in unstable
+                               for f in candidate.failures)
+                if existing < attempt["before"] <= self.count(
+                    candidate, failures, unstable, changes[index], baseline,
+                ):
+                    # A new error in this owner's file can originate in
+                    # another candidate. Replay with the earlier baseline.
+                    return True
+        return False
 
     def allowed_change(self, path, outputs, old, new) -> bool:
         if outputs.allows(path):
@@ -855,9 +1248,8 @@ class _Feedback:
             and (old is None or (old.mode == new.mode and new.data.startswith(old.data)))
         )
 
-    def candidate_target(self, owner, after):
+    def candidate_target(self, outputs, after):
         kept = self.target.copy()
-        outputs = self.outputs[owner]
         for rel, new in sorted(_writes(self.target, after).items()):
             if not outputs.matches(Path(rel)):
                 continue
@@ -881,28 +1273,58 @@ class _Feedback:
         round_record["kept_attempt"] = index
         self.target = kept
 
-    def attempt(self, round_record, task, failures, suite, unstable):
-        owner = task.task_id
+    @staticmethod
+    def route(failure, owner):
+        return {"case": failure["case"], "fingerprint": _failure_fingerprint(failure), "owner": owner}
+
+    def scope(self, owner, body):
         scope = self.outputs[owner]
+        if not body:
+            return scope
+        narrowed = DeclaredOutputs(self.root, ())
+        narrowed.paths = scope.paths.copy()
+        narrowed.excluded = {**scope.excluded, **dict.fromkeys(self.test_roots, True)}
+        return narrowed
+
+    def attempt(self, round_record, task, failures, suite, unstable, *, body=False):
+        owner = task.task_id
+        scope = self.scope(owner, body)
         before = self.target
         self.snapshot.restore(before)
         environment_before = round_record["environment_before"]
-        case_ids = {f["case"] for f in failures}
+        baseline = {_failure_key(f) for f in suite.failures}
         attempt = {
-            "owner": owner, "decision": "started", "before": self.count(suite, owner, case_ids, unstable),
+            "owner": owner, "recipient": "body" if body else "test",
+            "decision": "started", "before": self.count(suite, failures, unstable, (), baseline),
             "after": None, "suite_before": len(suite.failures), "suite_after": None,
             "isolated_before": len(failures), "isolated_after": None,
             "environment_before": environment_before,
+            "returned_failures": [
+                {**{key: value for key, value in failure.items() if key != "detail"},
+                 "fingerprint": _failure_fingerprint(failure)} for failure in failures
+            ],
         }
         if unstable:
             attempt["unstable_cases"] = unstable
         round_record["attempts"].append(attempt)
-        previous_target = _round_archive(self.snapshot, round_record, round_record.get("kept_attempt", 0))
+        index = len(round_record["attempts"])
+        claim_file = self.snapshot.archive.parent / "claims" / f"{round_record['number']}-{index}.json"
+        if not body:
+            claim_file.parent.mkdir(parents=True, exist_ok=True)
+            claim_file.unlink(missing_ok=True)
         returning = f"returning {len(failures)} reproducible failure(s)/error(s)"
         if unstable:
             returning += f" and {len(unstable)} unstable test(s)"
         self.emit(f"{returning} to {owner}")
         feedback = _ADVICE
+        if body:
+            feedback += "\n\nRepair the application code. Leave every file in the test tree unchanged."
+        else:
+            feedback += (
+                "\n\nIf the cause cannot be fixed within your declared outputs, leave them unchanged "
+                f"and write a JSON object with string fields path and reason to {claim_file.relative_to(self.root)}. "
+                "Use the path of the source file that needs the fix."
+            )
         if failures:
             detail = "\n\n".join(map(_case_failure_detail, failures))
             feedback += (
@@ -942,63 +1364,172 @@ class _Feedback:
             feedback += f"\n\n{_command_output_tail(previous['reason'], None)}"
             if output:
                 feedback += f"\n{output}"
-        reason, candidate = None, suite
+            if candidate_failure := previous.get("candidate_failure"):
+                feedback += f"\n\nAfter your previous change, the returned cases failed as follows:\n{candidate_failure}"
+        reason = None
+        no_output = False
         try:
             self.pipeline._reimplement_tasks(
                 self.root, [task], feedback, self.config, feedback_output_paths=scope,
             )
         except Exception as exc:
             reason = f"could not evaluate the candidate: {exc}"
+            no_output = any(marker in str(exc) for marker in (
+                "AI command did not produce any file changes", "empty output", "no file change proposed:",
+            ))
         self.environment_dirty = self.snapshot.environment_changed(environment_before)
-        if not self.environment_dirty and reason is None:
-            try:
+        try:
+            if self.environment_dirty:
+                reason = (
+                    "test environment changed during the task rerun or candidate checks; "
+                    "discarding and reprovisioning it"
+                )
+            else:
                 proposed = self.snapshot.capture()
-                reason = self.change_problem(owner, before, proposed, unstable)
-                if reason is None:
-                    target = self.candidate_target(owner, proposed)
-                    self.snapshot.restore(target)
-                    reason, candidate = self.assess(round_record, attempt, suite, failures, owner, before, target)
-            except Exception as exc:
-                reason = f"could not evaluate the candidate: {exc}"
-        dirty = self.environment_dirty or self.snapshot.environment_changed(environment_before)
-        if not dirty and reason is None:
-            try:
-                self.keep_outputs(round_record, target)
-            except (OSError, ValueError) as exc:
-                reason = f"could not keep the candidate: {exc}"
-        if dirty:
-            reason = (
-                "test environment changed during the task rerun or candidate checks; "
-                "discarding and reprovisioning it"
-            )
-            _restore_round_for_provisioning(self.snapshot, round_record)
-            _discard_feedback_environment(self.snapshot, self.state)
-            round_record["screened"].clear()
-            candidate = suite
-        elif reason is not None:
-            self.snapshot.restore(before)
-            candidate = suite
-        else:
-            # Every accepted change can affect another case's isolated result.
-            round_record["screened"].clear()
-        accepted_reason = "failures decreased" if failures else "unstable tests passed the suite and isolated checks"
-        attempt.update(decision="rejected" if reason else "accepted", reason=reason or accepted_reason)
+                if not body and (reason is None or no_output) and proposed == before:
+                    claim = self.read_claim(claim_file)
+                    if claim:
+                        attempt.update(decision="declined", verdict="declined", claim=claim,
+                                       reason=f"outside own outputs: {claim['path']}")
+                        routes = round_record.setdefault("claims", [])
+                        for failure in failures:
+                            if (recipient := self.body_owner(failure, claim["path"], test_owner=owner)) is not None:
+                                routes.append(self.route(failure, recipient))
+                if not reason and attempt["decision"] == "started":
+                    reason = self.change_problem(scope, before, proposed, unstable)
+                    if not reason:
+                        target = self.candidate_target(scope, proposed)
+                        self.snapshot.persist(target, _pending_archive(self.snapshot, round_record, index))
+                        attempt.update(decision="pending", reason="awaiting the candidate suite")
+        except (OSError, ValueError) as exc:
+            reason = f"could not evaluate the candidate: {exc}"
+        finally:
+            # Leave an interrupted AI turn to recovery. A completed turn owns
+            # only its archived candidate until it passes the review.
+            if attempt["decision"] != "started" or reason is not None:
+                self.snapshot.restore(before)
+        if attempt["decision"] == "started":
+            self.reject(attempt, reason)
         for case in unstable:
             self.pending_unstable.pop(case, None)
-        if dirty:
-            self.pipeline._checkpoint(self.root)
-            candidate.unavailable = self.prepare(round_record)
-        self.emit(
-            f"{owner}: {attempt['decision']} · {attempt['reason']} · "
-            f"owner {attempt['before']} → {attempt['after'] if attempt['after'] is not None else '—'} · "
-            f"suite {attempt['suite_before']} → {attempt['suite_after'] if attempt['suite_after'] is not None else '—'}"
+        self.emit(f"{owner}: {attempt['decision']} · {attempt['reason']}")
+        return self.environment_dirty
+
+    @staticmethod
+    def read_claim(path):
+        try:
+            claim = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return None
+        if (isinstance(claim, dict) and all(isinstance(claim.get(key), str) and claim[key].strip()
+                                          for key in ("path", "reason"))):
+            return {key: claim[key].strip() for key in ("path", "reason")}
+        return None
+
+    def settle(self, record, suite):
+        attempts = {index: attempt for index, attempt in enumerate(record["attempts"], 1)
+                    if attempt["decision"] == "pending"}
+        if not attempts:
+            return suite
+        before = self.target
+        self.candidate_unstable.clear()
+        self.isolated_failures.clear()
+        changes = {}
+        for index, attempt in attempts.items():
+            if not suite.unavailable and attempt["environment_before"] != record["environment_before"]:
+                if problem := self.check_reprovisioned_baseline(record, attempt):
+                    self.reject(attempt, problem)
+                    continue
+            try:
+                changes[index] = _writes(before, self.snapshot.read(_pending_archive(self.snapshot, record, index)))
+            except (OSError, ValueError, BadZipFile) as exc:
+                self.reject(attempt, f"could not read the pending candidate: {exc}")
+        # Keep records pending on disk while checks run. A resume can redo the
+        # tests even if interrupted during attribution or snapshot restoration.
+        if suite.unavailable or self.environment_dirty:
+            accepted, candidate = [], suite
+        else:
+            try:
+                accepted, candidate = self.review_batch(record, attempts, list(changes), changes, suite)
+            except Exception as exc:
+                accepted, candidate = [], suite
+                for attempt in attempts.values():
+                    self.reject(attempt, f"could not evaluate the candidate: {exc}")
+        if self.environment_dirty:
+            accepted, candidate = [], suite
+            for attempt in attempts.values():
+                self.reject(attempt, "test environment changed during candidate checks")
+        if accepted:
+            kept = self.combine(before, (changes[index] for index in accepted))
+            try:
+                self.keep_outputs(record, kept)
+            except (OSError, ValueError) as exc:
+                accepted, candidate = [], suite
+                for attempt in attempts.values():
+                    self.reject(attempt, f"could not keep the candidate: {exc}")
+        for index, attempt in attempts.items():
+            if index in accepted:
+                self.record_stall(attempt, candidate)
+                reason = ("failures decreased" if attempt["isolated_before"]
+                          else "unstable tests passed the suite and isolated checks")
+                verdict = "fixed"
+                if attempt["recipient"] == "body":
+                    verdict = attempt["progress"]
+                    reason = "returned tests passed" if verdict == "fixed" else "failure fingerprint advanced"
+                attempt.update(decision="accepted", reason=reason, verdict=verdict)
+            elif attempt["decision"] == "pending":
+                self.reject(attempt, "candidate suite could not complete")
+        self.snapshot.restore(self.target)
+        if accepted:
+            for case, passed, failed in self.candidate_unstable:
+                if failed is candidate:
+                    self.defer_unstable(record, case, passed, failed)
+        self.pipeline._checkpoint(self.root)
+        for index, attempt in attempts.items():
+            self.pipeline.echo(
+                f"[implement test feedback] {attempt['owner']}: {attempt['decision']} · {attempt['reason']} · "
+                f"owner {attempt['before']} → {attempt['after']} · "
+                f"suite {attempt['suite_before']} → {attempt['suite_after']}"
+            )
+            _pending_archive(self.snapshot, record, index).unlink(missing_ok=True)
+        return candidate
+
+    def check_reprovisioned_baseline(self, record, attempt):
+        if attempt.get("unstable_cases"):
+            return "unstable test observations are from a different environment"
+        deadline = time.monotonic() + self.timeout
+        returned = defaultdict(Counter)
+        for failure in attempt["returned_failures"]:
+            returned[failure["case"]][_failure_key(failure)] += 1
+        for case, expected in returned.items():
+            result, problem = self.isolate(record, case, "reprovisioned baseline isolate", self.target, deadline)
+            if problem or expected - Counter(map(_failure_key, result.failures)):
+                return f"returned failure no longer reproduces after reprovisioning: {case}"
+        return None
+
+    def record_stall(self, attempt, candidate):
+        if attempt["recipient"] != "test":
+            return False
+        before = {(f["case"], _failure_fingerprint(f)) for f in attempt["returned_failures"]}
+        stalled = [f for f in candidate.failures if (f["case"], _failure_fingerprint(f)) in before]
+        if stalled:
+            attempt["stalled_routes"] = [
+                self.route(failure, owner) for failure in stalled
+                if (owner := self.body_owner(failure, test_owner=attempt["owner"])) is not None
+            ]
+        return bool(stalled)
+
+    def reprovision(self, record):
+        _restore_round_for_provisioning(self.snapshot, record)
+        _discard_feedback_environment(self.snapshot, self.state)
+        self.suites.clear()
+        record["screened"].clear()
+        problem = self.prepare(record)
+        return _Suite(unavailable=problem) if problem else self.full_suite(
+            record, "suite after reprovisioning", self.target,
         )
-        if reason is None:
-            previous_target.unlink(missing_ok=True)
-        return candidate, dirty
 
     def run(self, rounds: int) -> None:
-        tasks = {task.task_id: task for task in self.tasks}
         for index in range(rounds):
             if index == len(self.state["rounds"]):
                 self.state["rounds"].append({
@@ -1006,83 +1537,122 @@ class _Feedback:
                     "isolated_seconds": 0.0, "passed_in_isolation": 0, "over_isolation_budget": 0,
                     "screened": {},
                 })
-            round_record = self.state["rounds"][index]
-            if round_record.get("done"):
-                if round_record["stop"]:
+            record = self.state["rounds"][index]
+            if record.get("done"):
+                if record["stop"]:
                     break
                 continue
-            problem = self.prepare(round_record)
-            suite = _Suite(unavailable=problem) if problem else self.run_tests(round_record, f"round {index + 1} suite")
-            handled = {attempt["owner"] for attempt in round_record["attempts"] if not attempt.get("interrupted")}
-            # Interrupted work stays ineligible for ordinary failure feedback.
-            # Pending unstable observations can still be returned on resume.
-            interrupted = {
-                attempt["owner"] for recorded in self.state["rounds"]
-                for attempt in recorded["attempts"] if attempt.get("interrupted")
-            }
-            limited = set(round_record.get("cases_outside_isolation_budget", ()))
+            prior_routes = [
+                route for attempt in self.state["rounds"][index - 1]["attempts"]
+                for route in attempt.get("stalled_routes", ())
+            ] if index else []
+            problem = self.prepare(record)
+            suite = _Suite(unavailable=problem) if problem else self.full_suite(
+                record, f"round {index + 1} suite", self.target,
+            )
+            handled = {(a["owner"], a.get("recipient", "test")) for a in record["attempts"]
+                       if not a.get("interrupted")}
+            interrupted = {a["owner"] for r in self.state["rounds"] for a in r["attempts"] if a.get("interrupted")}
+            limited = set(record.get("cases_outside_isolation_budget", ()))
             unreproduced = set()
+            deferred = record.setdefault("deferred_unstable", [])
             isolation_problem = None
             while not suite.unavailable:
+                body_groups = self.body_groups(suite, [*prior_routes, *record.get("claims", ())])
+                redirected = {_failure_key(f) for failures in body_groups.values() for f in failures}
                 pending = {
-                    owner: failures for owner, failures in self.owner_groups(suite)
-                    if owner not in handled and owner not in interrupted and owner not in unreproduced
+                    (owner, "test"): [f for f in failures if _failure_key(f) not in redirected]
+                    for owner, failures in self.owner_groups(suite) if owner not in interrupted
+                    and any(_failure_key(f) not in redirected for f in failures)
                 }
-                for owner in sorted(self.unstable_groups().keys() - handled):
-                    pending.setdefault(owner, [])
-                if not pending:
-                    break
-                owner = next(iter(pending))
-                failures, isolation_problem = self.screen(round_record, owner, suite, pending[owner], limited)
-                time_exhausted = round_record["isolated_seconds"] >= self.timeout
+                observations = self.unstable_groups()
+                for owner, unstable in sorted(observations.items()):
+                    if any(case not in deferred for case in unstable):
+                        pending.setdefault((owner, "test"), [])
+                for owner, failures in sorted(body_groups.items()):
+                    if owner not in interrupted:
+                        pending[owner, "body"] = failures
+                pending = {key: failures for key, failures in pending.items()
+                           if key not in handled and key not in unreproduced}
+
+                if not pending or record.get("isolation_time_exhausted"):
+                    before = self.target
+                    suite = self.settle(record, suite)
+                    if self.environment_dirty:
+                        suite = self.reprovision(record)
+                        unreproduced.clear()
+                        continue
+                    if self.target == before or record.get("isolation_time_exhausted"):
+                        break
+                    # An isolated failure may become reproducible only after
+                    # another owner has passed review. Preserve that opportunity.
+                    eligible = unreproduced | {(owner, "test") for owner in self.unstable_groups()}
+                    new_test_owners = {(owner, "test") for owner, _ in self.owner_groups(suite)}
+                    new_body_owners = {(owner, "body") for owner in self.body_groups(suite, prior_routes)}
+                    handled.update((new_test_owners | new_body_owners) - eligible)
+                    unreproduced.clear()
+                    continue
+
+                (owner, recipient), owned = next(iter(pending.items()))
+                if recipient == "body":
+                    failures, isolation_problem = self.screen(record, owner, suite, owned, limited, body=True)
+                else:
+                    failures, isolation_problem = self.screen(record, owner, suite, owned, limited)
+                time_exhausted = record["isolated_seconds"] >= self.timeout
                 if time_exhausted:
-                    limited.update(f["case"] for other, owned in pending.items() if other != owner for f in owned)
-                round_record["over_isolation_budget"] = len(limited)
-                if limited:
-                    round_record["cases_outside_isolation_budget"] = sorted(limited)
-                if time_exhausted:
-                    round_record["isolation_time_exhausted"] = True
+                    limited.update(f["case"] for key, group in pending.items() if key != (owner, recipient) for f in group)
+                    record["isolation_time_exhausted"] = True
                     self.emit("isolation time budget exhausted")
                 if isolation_problem:
                     break
-                owned_unstable = self.unstable_groups().get(owner, {})
-                unstable = dict(list(owned_unstable.items())[:_MAX_ISOLATED_CASES])
-                failures = [failure for failure in failures if failure["case"] not in owned_unstable]
-                if failures or unstable:
-                    handled.add(owner)
-                    suite, reprovisioned = self.attempt(round_record, tasks[owner], failures, suite, unstable)
-                    if reprovisioned or round_record["attempts"][-1]["decision"] == "accepted":
-                        unreproduced.clear()
-                    if not suite.unavailable and (reprovisioned or self.has_helper(failures)):
-                        round_record["screened"].clear()
-                        purpose = "suite after reprovisioning" if reprovisioned else "suite after helper decision"
-                        suite = self.run_tests(round_record, purpose)
-                else:
-                    unreproduced.add(owner)
-                if time_exhausted:
-                    break
-            # A clean suite can still leave evidence for an owner already handled this round.
+                own_observations = self.unstable_groups().get(owner, {}) if recipient == "test" else {}
+                unstable = dict((case, obs) for case, obs in own_observations.items() if case not in deferred)
+                unstable = dict(list(unstable.items())[:_MAX_ISOLATED_CASES])
+                failures = [failure for failure in failures if failure["case"] not in own_observations]
+                if not (failures or unstable):
+                    unreproduced.add((owner, recipient))
+                    continue
+                handled.add((owner, recipient))
+                args = (record, self.tasks_by_id[owner], failures, suite, unstable)
+                dirty = self.attempt(*args, body=True) if recipient == "body" else self.attempt(*args)
+                if dirty:
+                    unreproduced.clear()
+                    suite = self.reprovision(record)
+
+            if not self.environment_dirty:
+                suite = self.settle(record, suite)
+            else:
+                for attempt in record["attempts"]:
+                    if attempt["decision"] == "pending":
+                        self.reject(attempt, "test environment changed during candidate checks")
+            routes = [route for attempt in record["attempts"] for route in attempt.get("stalled_routes", ())]
             stop = bool(suite.unavailable) or not (
                 self.unstable_groups() or any(owner not in interrupted for owner, _ in self.owner_groups(suite))
+                or any(owner not in interrupted for owner in self.body_groups(suite, routes))
             )
+            record["over_isolation_budget"] = len(limited)
             if limited:
+                record["cases_outside_isolation_budget"] = sorted(limited)
                 self.emit(f"{len(limited)} failing case(s) left outside the isolation budget")
-            if round_record.get("baseline_saved"):
+            if record.get("baseline_saved"):
                 self.snapshot.restore(self.target)
                 if self.environment_dirty:
                     _discard_feedback_environment(self.snapshot, self.state)
+                    self.suites.clear()
                     self.emit("test environment changed; discarded before the next run")
-            round_record.update(done=True, stop=stop)
+            record.update(done=True, stop=stop)
+            self.remember_last_suite(record, suite)
             problem = suite.unavailable or isolation_problem
             if problem:
-                round_record["skipped"] = _command_output_tail(problem, None)
-                self.emit(f"round {index + 1} skipped · {round_record['skipped']}")
+                record["skipped"] = _command_output_tail(problem, None)
+                self.emit(f"round {index + 1} skipped · {record['skipped']}")
             self.emit(
                 f"round {index + 1}: {len(suite.failures)} failure(s)/error(s) remain · "
-                f"{round_record['passed_in_isolation']} passed in isolation"
+                f"{record['passed_in_isolation']} passed in isolation"
             )
-            for attempt_index in range(len(round_record["attempts"]) + 1):
-                _round_archive(self.snapshot, round_record, attempt_index).unlink(missing_ok=True)
+            for attempt_index in range(len(record["attempts"]) + 1):
+                _round_archive(self.snapshot, record, attempt_index).unlink(missing_ok=True)
+                _pending_archive(self.snapshot, record, attempt_index).unlink(missing_ok=True)
             if stop:
                 break
 

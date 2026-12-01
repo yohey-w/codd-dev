@@ -178,8 +178,8 @@ def test_candidate_isolation_counts_only_the_returned_owner(project_factory):
         ("case", "accepted", 1, 0),
     ]
     helper_attempt, case_attempt = record["attempts"]
-    assert (helper_attempt["suite_before"], helper_attempt["suite_after"]) == (2, 1)
-    assert (case_attempt["suite_before"], case_attempt["suite_after"]) == (1, 0)
+    assert (helper_attempt["suite_before"], helper_attempt["suite_after"]) == (2, 0)
+    assert (case_attempt["suite_before"], case_attempt["suite_after"]) == (2, 0)
     helper_prompt = trace.with_name("prompt-helper").read_text()
     case_prompt = trace.with_name("prompt-case").read_text()
     assert "test_shared (teardown" in helper_prompt and "test_shared (call" not in helper_prompt

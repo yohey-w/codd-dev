@@ -191,8 +191,11 @@ def baseline_script(*, origin=None, reprovision=False):
             failed = False
         cases = {A: "passed" if fixed else "failed", B: "failed" if failed else "passed"}
         if reprovision:
+            cases[B] = "failed" if not selected and not already_reprovisioned else "passed"
             cases[C] = "passed" if already_reprovisioned else "failed"
         details = {A: {"origin": HELPER}, B: {"detail": "baseline evidence", **(origin or {})}}
+        if reprovision:
+            details[B]["origin"] = HELPER
         return ({selected: cases[selected]} if selected else cases), details
 
     return outcomes
@@ -236,8 +239,10 @@ def test_reprovisioning_invalidates_pending_observations(tmp_path, monkeypatch):
     assert [owner for owner, _ in case.prompts] == ["repair", "third"] and n_provisions == 2
     [record] = state["rounds"]
     assert record["unstable_observations"][0]["case"] == B
-    assert record["runs"][-1]["purpose"] == "suite after reprovisioning"
-    assert record["runs"][-1]["failures_and_errors"] == 0
+    [reprovisioned] = [run for run in record["runs"] if run["purpose"] == "suite after reprovisioning"]
+    assert reprovisioned["failures_and_errors"] == 1
+    assert record["runs"][-1]["purpose"] == "candidate isolate"
+    assert record["attempts"][0]["suite_after"] == 0
     assert state["pending_unstable"] == {} and record["stop"]
 
 

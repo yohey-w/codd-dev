@@ -81,7 +81,8 @@ def test_exhausted_isolation_time_allows_next_round(project_factory, monkeypatch
     first, second = rounds
     assert first["isolation_time_exhausted"] and not first["stop"]
     assert first["attempts"] == []
-    assert second["runs"][0]["purpose"] == "round 2 suite"
+    assert second["reused_suites"] == [{"purpose": "round 2 suite", "from": "round 1 run 1 (round 1 suite)"}]
+    assert second["runs"][0]["purpose"] == "isolate"
     assert [(attempt["owner"], attempt["decision"]) for attempt in second["attempts"]] == [
         ("case", "accepted"),
     ]
@@ -123,6 +124,10 @@ def test_resumed_round_returns_only_to_owners_not_already_attempted(project_fact
         with pytest.raises(KeyboardInterrupt):
             pipeline.run(root)
 
+    [interrupted_round] = feedback(root)["rounds"]
+    assert [(attempt["owner"], attempt["decision"]) for attempt in interrupted_round["attempts"]] == [
+        ("a", "pending"), ("b", "started"),
+    ]
     [record] = _run(pipeline, root, resume=True)
     assert [(attempt["owner"], attempt["decision"]) for attempt in record["attempts"]] == [
         ("a", "accepted"), ("b", "rejected"), ("c", "accepted"),
