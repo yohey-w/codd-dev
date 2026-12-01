@@ -66,9 +66,11 @@ def pytest_load_initial_conftests(early_config):
 
 
 def pytest_configure(config):
-    # Only assertion rendering changes, including for wrapper commands that
-    # choose their own flags. Pytest has no scalar ini setter.
-    config._inicache["verbosity_assertions"] = "2"
+    # The assertion is rendered before makereport can read longrepr. Set only
+    # pytest's assertion verbosity, after the launcher has parsed its options.
+    # Pytest has no scalar ini setter.
+    if config.get_verbosity(pytest.Config.VERBOSITY_ASSERTIONS) < 2:
+        config._inicache["verbosity_assertions"] = "2"
     config.pluginmanager.register(_Probe(), "codd-feedback-observer")
 
 

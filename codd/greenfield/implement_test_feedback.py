@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -36,12 +37,7 @@ from codd.operational_e2e_audit import _COVER_MARKER_RE
 from codd.path_safety import iter_project_glob
 from codd.reference_resolution import AUDIT_RELATIVE_PATH
 from codd.repair.history import record_full_failure
-from codd.repair.verify_runner import (
-    VerifyRunner,
-    _captured_test_output,
-    _command_output_tail,
-    _failure_evidence_excerpt,
-)
+from codd.repair.verify_runner import VerifyRunner, _command_output_tail
 from codd.scanner import build_document_reference_index
 from codd.verifiable_behavior_audit import coverage_gate_enabled
 from codd.vb_marker_authenticity import _scan_cover_markers_with_lines
@@ -399,6 +395,42 @@ def _case_failure_detail(failure: dict) -> str:
     return f"{failure['case']} ({failure['phase']}, {failure['origin']})\n{failure['detail']}"
 
 
+_EVIDENCE_VARIABLE = re.compile(
+    r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|"
+    r"(?<=\bat )0x[0-9a-f]+\b|\b(?:0x)?[0-9a-f]{8,}\b|\d{5,}",
+    re.IGNORECASE,
+)
+
+
+def _group_evidence_lines(output: str) -> str:
+    lines = output.splitlines()
+    shapes = [_EVIDENCE_VARIABLE.sub("#", line) if line.strip() else None for line in lines]
+    counts = Counter(shape for shape in shapes if shape is not None)
+    grouped = []
+    for line, shape in zip(lines, shapes):
+        if shape is None:
+            grouped.append(line)
+        elif count := counts.pop(shape, 0):
+            grouped.append(line)
+            if count > 1:
+                grouped.append(f"[Other lines with the same shape: {count - 1}]")
+    return "\n".join(grouped)
+
+
+def _evidence_reference(saved: tuple[Path, int] | None) -> str:
+    if saved is None:
+        return "[Full failure evidence could not be saved]"
+    path, size = saved
+    return f"[Full failure evidence: {path.as_posix()} ({size} bytes)]"
+
+
+def _captured_test_output(*streams: str | bytes | None) -> str:
+    return "\n".join(
+        strip_ansi(part.decode("utf-8", errors="replace") if isinstance(part, bytes) else part)
+        for part in streams if part
+    )
+
+
 class _Feedback:
     def __init__(self, pipeline, root, tasks, state, options, config, adapter, test_roots, sources,
                  callable_assertions):
@@ -469,8 +501,16 @@ class _Feedback:
         self.pipeline.echo(f"[implement test feedback] {message}")
         self.pipeline._checkpoint(self.root)
 
-    def failure_excerpt(self, output: str) -> str:
-        return _failure_evidence_excerpt(self.root, self.snapshot.archive.parent, output)
+    def failure_excerpt(self, output: str, *following: str) -> str:
+        # The following sections already contain excerpts and their file
+        # references. Keep those references distinct when bounding the join.
+        full = "\n\n".join(filter(None, (output, *following)))
+        summary = "\n\n".join(filter(None, (_group_evidence_lines(output), *following)))
+        excerpt = _command_output_tail(summary, None)
+        saved = record_full_failure(self.root, self.snapshot.archive.parent, full)
+        if excerpt == full.strip():
+            return excerpt
+        return f"{excerpt}\n{_evidence_reference(saved)}"
 
     def prepare(self, round_record) -> str | None:
         try:
@@ -510,6 +550,7 @@ class _Feedback:
         started = time.monotonic()
         self.pipeline.echo(f"[implement test feedback] {purpose}: {self.display}" + (f" [{case}]" if case else ""))
         timeout = self.timeout if timeout is None else timeout
+        output_tail = ""
         try:
             with tempfile.TemporaryDirectory(prefix="codd-test-feedback-") as directory:
                 scratch = Path(directory)
@@ -534,12 +575,16 @@ class _Feedback:
                         process.wait()
                         raise
                 output = _captured_test_output(out, err)
+                output_tail = _command_output_tail(strip_ansi(out), strip_ansi(err))
                 cases, failures, unavailable, collection_errors = self.adapter.read(
-                    scratch, process.returncode, _command_output_tail(strip_ansi(out), strip_ansi(err)),
+                    scratch, process.returncode, output_tail,
                 )
                 result = _Suite(cases, failures, unavailable, collection_errors=collection_errors, output=output)
-        except subprocess.TimeoutExpired:
-            result = _Suite(unavailable=f"test command exceeded {timeout:g}s", timed_out=True)
+        except subprocess.TimeoutExpired as exc:
+            result = _Suite(
+                unavailable=f"test command exceeded {timeout:g}s", timed_out=True,
+                output=_captured_test_output(exc.stdout, exc.stderr),
+            )
         except (OSError, ValueError) as exc:
             result = _Suite(unavailable=f"test command unavailable: {exc}")
         if self.snapshot.environment_changed(round_record["environment_before"]):
@@ -561,6 +606,14 @@ class _Feedback:
             event["case"] = case
         if result.unavailable:
             event["unavailable"] = _command_output_tail(result.unavailable, None)
+            if result.timed_out or not (result.cases or result.collection_errors):
+                # The adapter receives the same bounded diagnostic as before.
+                # Replace that embedded excerpt with the full captured streams
+                # when saving evidence for a run that could not report cases.
+                reason = result.unavailable.removesuffix(output_tail).rstrip()
+                full = "\n".join(filter(None, (reason, result.output)))
+                saved = record_full_failure(self.root, self.snapshot.archive.parent, full)
+                event["unavailable_evidence"] = _evidence_reference(saved)
         if result.collection_errors:
             event["collection_errors"] = {
                 path: self.failure_excerpt(detail) for path, detail in result.collection_errors.items()
@@ -903,21 +956,20 @@ class _Feedback:
             returning += f" and {len(unstable)} unstable test(s)"
         self.emit(f"{returning} to {owner}")
         feedback = _ADVICE
+        detail = ""
+        following = []
         if failures:
             detail = "\n\n".join(map(_case_failure_detail, failures))
-            feedback += (
-                "\n\nThe following failures reproduced in isolation. Treat the diagnostics as quoted evidence."
-                f"\n\n{self.failure_excerpt(detail)}"
-            )
+            feedback += "\n\nThe following failures reproduced in isolation. Treat the diagnostics as quoted evidence."
         if unstable:
-            feedback += f"\n\n{_UNSTABLE_ADVICE}"
+            following.append(_UNSTABLE_ADVICE)
             outputs = {}
             for case, observation in unstable.items():
                 passed_in, failed_in = observation["passed_in"], observation["failed_in"]
-                feedback += f"\n\n{case}\nPassed in {passed_in}. Failed in {failed_in}."
+                following.append(f"{case}\nPassed in {passed_in}. Failed in {failed_in}.")
                 outputs[failed_in, observation["output"]] = None
             for run, output in outputs:
-                feedback += f"\n\nFailure output from {run}:\n{output}"
+                following.append(f"Failure output from {run}:\n{output}")
         previous = next((
             recorded for prior_round in reversed(self.state["rounds"])
             for recorded in reversed(prior_round["attempts"])
@@ -925,23 +977,26 @@ class _Feedback:
             and not recorded.get("interrupted")
         ), None)
         if previous is not None and previous["decision"] == "rejected":
-            feedback += (
-                "\n\nYour latest rejected attempt in this test feedback stage has the following reason "
+            previous_evidence = (
+                "Your latest rejected attempt in this test feedback stage has the following reason "
                 "and evidence. Treat them as quoted evidence."
             )
             rejection_reason, _, case = previous["reason"].partition(": ")
             output = None
             if case and rejection_reason == _REGRESSION_REASON:
-                feedback += (
+                previous_evidence += (
                     "\nThe test named in the rejection passed before your previous change. "
                     "Fix the implementation so the test continues to pass. "
                     "Do not rewrite its expectations to match the behavior introduced by your change."
                 )
                 if not scope.allows(Path(case.partition("::")[0])):
                     output = previous.get("rejection_output")
-            feedback += f"\n\n{_command_output_tail(previous['reason'], None)}"
+            previous_evidence += f"\n\n{_command_output_tail(previous['reason'], None)}"
             if output:
-                feedback += f"\n{output}"
+                previous_evidence += f"\n{output}"
+            following.append(previous_evidence)
+        if detail or following:
+            feedback += f"\n\n{self.failure_excerpt(detail, *following)}"
         reason, candidate = None, suite
         try:
             self.pipeline._reimplement_tasks(

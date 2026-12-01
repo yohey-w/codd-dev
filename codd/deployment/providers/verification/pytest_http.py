@@ -35,7 +35,7 @@ from codd.deployment.providers import (
     VerificationTemplate,
     register_verification_template,
 )
-from codd.languages.adapters.python_pytest import pytest_evidence_environment, pytest_launcher
+from codd.languages.adapters.python_pytest import pytest_launcher
 
 
 DEFAULTS_PATH = Path(__file__).parents[2] / "defaults" / "verification_templates.yaml"
@@ -108,18 +108,15 @@ class PytestHttpTemplate(VerificationTemplate):
                 command,
                 shell=True,
                 cwd=cwd,
-                env=pytest_evidence_environment(env),
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=self.timeout,
             )
         except subprocess.TimeoutExpired as exc:
             duration = time.monotonic() - started_at
-            output = "\n".join(
-                part.decode("utf-8", errors="replace") if isinstance(part, bytes) else part
-                for part in (exc.stdout, exc.stderr) if part
-            ) or f"Timed out after {self.timeout:g}s"
-            return VerificationResult(passed=False, output=strip_ansi(output), duration=duration)
+            output = exc.stderr or exc.stdout or f"Timed out after {self.timeout:g}s"
+            return VerificationResult(passed=False, output=strip_ansi(str(output)), duration=duration)
 
         duration = time.monotonic() - started_at
         # Sanitize at the capture boundary: every check below (and the caller's
@@ -162,7 +159,7 @@ class PytestHttpTemplate(VerificationTemplate):
             return VerificationResult(passed=True, output=stdout, duration=duration)
         return VerificationResult(
             passed=False,
-            output=combined,
+            output=stderr or stdout,
             duration=duration,
         )
 
