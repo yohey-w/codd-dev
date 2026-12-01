@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shlex
+from collections import Counter
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,10 +35,14 @@ from codd.dag.runner import run_checks
 from codd.deployment.providers import VERIFICATION_TEMPLATES
 from codd.discovery import iter_source_files, scan_exclude_patterns
 from codd.project_types import node_install_command
+from codd.repair.history import record_full_failure
 from codd.repair.schema import VerificationFailureReport, VerificationObservation
 from codd.repair.test_failure_attribution import attribute_command_failure
-from codd.test_detection import detect_test_command
+from codd.test_detection import detect_test_command, test_evidence_environment
 
+
+#: Verify's own state directory (its runner report lives here too).
+_VERIFY_STATE_DIR = Path(".codd/verify")
 
 DEFAULT_CHECKS: tuple[str, ...] = (
     # `acceptance_evidence` is amber by default (advisory mode), so adding it here
@@ -1089,7 +1094,7 @@ class VerifyRunner:
                 ))
                 try:
                     completed = self._run_evidence_subprocess(
-                        f"{prefix} {probe}", timeout=_test_timeout_seconds(settings),
+                        f"{prefix} {probe}", timeout=_test_timeout_seconds(settings), test_evidence=True,
                     )
                 except subprocess.TimeoutExpired as exc:
                     raise ValueError(
@@ -1108,7 +1113,7 @@ class VerifyRunner:
                 contract.profile.strictness == "strict" or _verify_report_available(plan, registry)
             ):
                 return verify_command_env(plan.env, self._exec_path_prepend())
-        return self._evidence_spawn_env() or dict(os.environ)
+        return test_evidence_environment(self._evidence_spawn_env())
 
     def _evidence_spawn_env(self) -> dict[str, str] | None:
         env = _go_aware_env(self.project_root)
@@ -1118,11 +1123,16 @@ class VerifyRunner:
             env["PATH"] = os.pathsep.join([*prepend, env.get("PATH", "")])
         return env
 
-    def _run_evidence_subprocess(self, command: str, *, timeout: float) -> subprocess.CompletedProcess:
-        # The same provisioned PATH applies to the verifier and its preflight.
+    def _run_evidence_subprocess(
+        self, command: str, *, timeout: float, test_evidence: bool = False,
+    ) -> subprocess.CompletedProcess:
+        # The same provisioned environment applies to the verifier and its preflight.
+        env = self._evidence_spawn_env()
+        if test_evidence:
+            env = test_evidence_environment(env)
         return subprocess.run(
             command, shell=True, cwd=self.project_root, capture_output=True,
-            text=True, timeout=timeout, env=self._evidence_spawn_env(),
+            text=True, timeout=timeout, env=env,
         )
 
     def _legacy_test_command(
@@ -1213,7 +1223,7 @@ class VerifyRunner:
             message_lines.append(
                 "failed/skipped test file(s): [" + ", ".join(failed_files) + "]"
             )
-        captured = _command_output_tail(strip_ansi(result.stdout), strip_ansi(result.stderr))
+        captured = self._test_failure_excerpt(_captured_test_output(result.stdout, result.stderr))
         if captured:
             details["output"] = captured
             # The parsed report has no assertion text; the captured output does.
@@ -1240,6 +1250,11 @@ class VerifyRunner:
         # FAIL / ZERO_TESTS / REPORT_MISSING / REPORT_UNREADABLE / SCOPE_MISSING:
         # the command executed and the observation is not-green.
         return True, command, result.detail, failure
+
+    def _test_failure_excerpt(self, output: str) -> str:
+        # Verify's own state directory (next to its runner report), not the repair
+        # history: a verify that never opens a repair session leaves no history.
+        return _failure_evidence_excerpt(self.project_root, _VERIFY_STATE_DIR, output)
 
     def _attach_contract_failure_evidence(
         self, details: dict[str, Any], command: str, stdout: str | None, stderr: str | None
@@ -1296,11 +1311,12 @@ class VerifyRunner:
         observed failure IS execution evidence; only "never ran" is not).
         """
         timeout = _test_timeout_seconds(settings)
+        is_test_command = check_name == "test_command"
         observation = VerificationObservation(check_name, command, str(self.project_root), False,
                                               started_at=datetime.now(timezone.utc).isoformat())
         self._observations.append(observation)
         try:
-            completed = self._run_evidence_subprocess(command, timeout=timeout)
+            completed = self._run_evidence_subprocess(command, timeout=timeout, test_evidence=is_test_command)
         except subprocess.TimeoutExpired as exc:
             observation.executed = True
             observation.timed_out = True
@@ -1308,6 +1324,12 @@ class VerifyRunner:
             observation.stdout = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else exc.stdout or ""
             observation.stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else exc.stderr or ""
             message = f"[TIMEOUT] {label} exceeded {timeout:g}s: {command}"
+            details = {"command": command, "timeout_seconds": timeout}
+            if is_test_command:
+                output = self._test_failure_excerpt(_captured_test_output(observation.stdout, observation.stderr))
+                if output:
+                    message += f"\n{output}"
+                    details["output"] = output
             return (
                 True,
                 f"timed out after {timeout:g}s",
@@ -1315,7 +1337,7 @@ class VerifyRunner:
                     check_name=check_name,
                     source=check_name,
                     message=message,
-                    details={"command": command, "timeout_seconds": timeout},
+                    details=details,
                 ),
             )
         finally:
@@ -1332,7 +1354,6 @@ class VerifyRunner:
         observation.stdout = stdout
         observation.stderr = stderr
         observation.verdict = "fail" if completed.returncode else "command_pass"
-        output = _command_output_tail(stdout, stderr)
         full_output = "\n".join(part for part in (stdout, stderr) if part)
         # ANTI-FALSE-GREEN (#4): a JS test runner (vitest/jest/playwright) that
         # collected/ran ZERO tests is a HARD FAIL even on exit 0 — these runners
@@ -1340,6 +1361,7 @@ class VerifyRunner:
         # pass as green-on-nothing. Checked BEFORE the exit-0 success path.
         if _js_test_runner_collected_zero(command, full_output):
             observation.verdict = "zero_tests"
+            output = self._test_failure_excerpt(full_output) if is_test_command else _command_output_tail(stdout, stderr)
             message = (
                 f"{label} collected/ran 0 tests (no test files / no tests found): {command}\n"
                 f"{output}"
@@ -1373,6 +1395,7 @@ class VerifyRunner:
             # but nothing was executed, which must NOT count as evidence.
             # Keyed on the command string the detector itself emits.
             return False, f"{label} collected no tests (pytest exit code 5)", None
+        output = self._test_failure_excerpt(full_output) if is_test_command else _command_output_tail(stdout, stderr)
         message = f"{label} failed (exit {completed.returncode}): {command}\n{output}".rstrip()
         details: dict[str, Any] = {
             "command": command,
@@ -1467,8 +1490,7 @@ class VerifyRunner:
         # THIRD spawn surface carries a failure_class / code_addressable the
         # repairability classifier can act on deterministically — instead of an
         # unclassified dict that can be force-routed to the engine and thrashed.
-        # An unrecognized command (curl / cdp) yields attribution None ⇒ details
-        # unchanged ⇒ byte-identical to before.
+        # Unrecognized commands (curl / cdp) carry no attribution.
         command = str(result.get("command") or "")
         if command:
             attribution = attribute_command_failure(
@@ -1482,10 +1504,13 @@ class VerifyRunner:
                 details["code_addressable"] = attribution.code_addressable
                 if attribution.diagnosis:
                     details["failure_diagnosis"] = attribution.diagnosis
+        output = self._test_failure_excerpt(str(result.get("output") or ""))
+        if output:
+            details["output"] = output
         return VerificationFailure(
             check_name="verification_test_runtime",
             source="verification_test_runtime",
-            message=str(result.get("output") or "verification test failed"),
+            message=output or "verification test failed",
             details=details,
         )
 
@@ -1924,6 +1949,42 @@ def _command_output_tail(
     if len(combined) <= head_limit + tail_limit:
         return combined
     return f"{combined[:head_limit]}\n... (truncated) ...\n{combined[-tail_limit:]}"
+
+
+_EVIDENCE_VARIABLE = re.compile(
+    r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|"
+    r"\b(?:0x[0-9a-f]+|[0-9a-f]{8,})\b|\d+", re.IGNORECASE,
+)
+
+
+def _group_evidence_lines(output: str) -> str:
+    lines = output.splitlines()
+    shapes = [_EVIDENCE_VARIABLE.sub("#", line) if line.strip() else None for line in lines]
+    counts = Counter(shape for shape in shapes if shape is not None)
+    grouped = []
+    for line, shape in zip(lines, shapes):
+        if shape is None:
+            grouped.append(line)
+        elif count := counts.pop(shape, 0):
+            grouped.append(line)
+            if count > 1:
+                grouped.append(f"[Other lines with the same shape: {count - 1}]")
+    return "\n".join(grouped)
+
+
+def _failure_evidence_excerpt(project_root: Path, state_dir: Path, output: str) -> str:
+    saved = record_full_failure(project_root, state_dir, output)
+    excerpt = _command_output_tail(_group_evidence_lines(output), None)
+    if excerpt == output.strip():
+        return excerpt
+    if saved is None:
+        return f"{excerpt}\n[Full failure evidence could not be saved]"
+    path, size = saved
+    return f"{excerpt}\n[Full failure evidence: {path.as_posix()} ({size} bytes)]"
+
+
+def _captured_test_output(stdout: str | None, stderr: str | None) -> str:
+    return "\n".join(strip_ansi(part) for part in (stdout, stderr) if part)
 
 
 def _last_line(text: str | None) -> str:

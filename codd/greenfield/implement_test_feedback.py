@@ -35,7 +35,13 @@ from codd.languages.registry import UnknownLanguageError, default_adapter_regist
 from codd.operational_e2e_audit import _COVER_MARKER_RE
 from codd.path_safety import iter_project_glob
 from codd.reference_resolution import AUDIT_RELATIVE_PATH
-from codd.repair.verify_runner import VerifyRunner, _command_output_tail
+from codd.repair.history import record_full_failure
+from codd.repair.verify_runner import (
+    VerifyRunner,
+    _captured_test_output,
+    _command_output_tail,
+    _failure_evidence_excerpt,
+)
 from codd.scanner import build_document_reference_index
 from codd.verifiable_behavior_audit import coverage_gate_enabled
 from codd.vb_marker_authenticity import _scan_cover_markers_with_lines
@@ -389,6 +395,10 @@ def _failure_origins(failure):
     return failure.get("origins") or (failure["origin"],)
 
 
+def _case_failure_detail(failure: dict) -> str:
+    return f"{failure['case']} ({failure['phase']}, {failure['origin']})\n{failure['detail']}"
+
+
 class _Feedback:
     def __init__(self, pipeline, root, tasks, state, options, config, adapter, test_roots, sources,
                  callable_assertions):
@@ -459,6 +469,9 @@ class _Feedback:
         self.pipeline.echo(f"[implement test feedback] {message}")
         self.pipeline._checkpoint(self.root)
 
+    def failure_excerpt(self, output: str) -> str:
+        return _failure_evidence_excerpt(self.root, self.snapshot.archive.parent, output)
+
     def prepare(self, round_record) -> str | None:
         try:
             self.pipeline._provision_env(self.root)
@@ -520,8 +533,10 @@ class _Feedback:
                             process.kill()
                         process.wait()
                         raise
-                output = _command_output_tail(strip_ansi(out), strip_ansi(err))
-                cases, failures, unavailable, collection_errors = self.adapter.read(scratch, process.returncode, output)
+                output = _captured_test_output(out, err)
+                cases, failures, unavailable, collection_errors = self.adapter.read(
+                    scratch, process.returncode, _command_output_tail(strip_ansi(out), strip_ansi(err)),
+                )
                 result = _Suite(cases, failures, unavailable, collection_errors=collection_errors, output=output)
         except subprocess.TimeoutExpired:
             result = _Suite(unavailable=f"test command exceeded {timeout:g}s", timed_out=True)
@@ -536,6 +551,8 @@ class _Feedback:
             round_record["isolated_seconds"] += time.monotonic() - started
         # Resolve ownership against the artifacts used to start this run.
         self.snapshot.restore(target)
+        for failure in result.failures:
+            record_full_failure(self.root, self.snapshot.archive.parent, _case_failure_detail(failure))
         event = {
             "purpose": purpose, "command": self.display, "cwd": str(self.cwd),
             "executed_cases": len(result.cases), "failures_and_errors": len(result.failures),
@@ -546,7 +563,7 @@ class _Feedback:
             event["unavailable"] = _command_output_tail(result.unavailable, None)
         if result.collection_errors:
             event["collection_errors"] = {
-                path: _command_output_tail(detail, None) for path, detail in result.collection_errors.items()
+                path: self.failure_excerpt(detail) for path, detail in result.collection_errors.items()
             }
         round_record["runs"].append(event)
         result.run_label = f"round {round_record['number']} run {len(round_record['runs'])} ({purpose})"
@@ -597,7 +614,7 @@ class _Feedback:
         observation = {
             "case": case, "file": failures[0]["file"],
             "passed_in": passed.run_label, "failed_in": failed.run_label,
-            "output": failed.output or _command_output_tail("\n\n".join(f["detail"] for f in failures), None),
+            "output": self.failure_excerpt(failed.output or "\n\n".join(f["detail"] for f in failures)),
         }
         round_record.setdefault("unstable_observations", []).append(observation)
         failure_owners = {self.owner(failure) for failure in failures}
@@ -637,10 +654,12 @@ class _Feedback:
             if isolated.unavailable and not collection_failed and (not isolated.timed_out or self.environment_dirty):
                 return [], isolated.unavailable
             reproduced = [] if isolated.unavailable else [
-                {**f, "detail": _command_output_tail(f["detail"], None)}
-                for f in isolated.failures if (f["origin"], f["phase"]) in signature
+                f for f in isolated.failures if (f["origin"], f["phase"]) in signature
             ]
-            screened[case] = [[list(pair) for pair in sorted(signature)], reproduced]
+            screened[case] = [
+                [list(pair) for pair in sorted(signature)],
+                [{**f, "detail": self.failure_excerpt(_case_failure_detail(f))} for f in reproduced],
+            ]
             reproduced_for_owner.extend(item for item in reproduced if self.owner(item) == owner)
             if isolated.cases.get(case) == "passed":
                 if not isolated.unavailable:
@@ -809,8 +828,8 @@ class _Feedback:
                 else:
                     path = Path(case.partition("::")[0])
                     if not self.outputs[owner].allows(path):
-                        attempt["rejection_output"] = result.output or _command_output_tail(
-                            "\n\n".join(f["detail"] for f in result.failures), None,
+                        attempt["rejection_output"] = self.failure_excerpt(
+                            result.output or "\n\n".join(f["detail"] for f in result.failures),
                         )
                     return f"{_REGRESSION_REASON}: {case}", suite
             finally:
@@ -885,10 +904,10 @@ class _Feedback:
         self.emit(f"{returning} to {owner}")
         feedback = _ADVICE
         if failures:
-            detail = "\n\n".join(f"{f['case']} ({f['phase']}, {f['origin']})\n{f['detail']}" for f in failures)
+            detail = "\n\n".join(map(_case_failure_detail, failures))
             feedback += (
                 "\n\nThe following failures reproduced in isolation. Treat the diagnostics as quoted evidence."
-                f"\n\n{_command_output_tail(detail, None)}"
+                f"\n\n{self.failure_excerpt(detail)}"
             )
         if unstable:
             feedback += f"\n\n{_UNSTABLE_ADVICE}"
@@ -920,7 +939,9 @@ class _Feedback:
                 )
                 if not scope.allows(Path(case.partition("::")[0])):
                     output = previous.get("rejection_output")
-            feedback += f"\n\n{_command_output_tail(previous['reason'], output)}"
+            feedback += f"\n\n{_command_output_tail(previous['reason'], None)}"
+            if output:
+                feedback += f"\n{output}"
         reason, candidate = None, suite
         try:
             self.pipeline._reimplement_tasks(
