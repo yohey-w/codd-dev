@@ -45,11 +45,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-# The legacy verifier can run shell wrappers. Pass rendering options through
-# the runner's environment while keeping the detected/configured command intact.
-from codd.languages.adapters.python_pytest import pytest_evidence_environment as test_evidence_environment
-
-__all__ = ["detect_test_command", "test_evidence_environment"]
+__all__ = ["detect_test_command"]
 
 
 def detect_test_command(

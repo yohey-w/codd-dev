@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import re
 import shutil
 from collections import Counter, defaultdict
 from collections.abc import Collection
@@ -17,6 +18,12 @@ from shlex import quote
 
 
 _PROBE = Path(__file__).with_name("_pytest_feedback_probe.py")
+_ASSERTION_OMISSION = re.compile(
+    r"^(?:E[ \t]+)?(?:Use -v to get more diff|"
+    r"(?:Omitting \d+ identical items|Skipping \d+ identical (?:leading|trailing) characters in diff),"
+    r" use -vv? to show|\.\.\.Full output truncated(?: \(\d+ lines? hidden\))?, use '-vv' to show)[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
 _MAX_ASSERTION_COPIES = 256
 _MAX_NAME_EXPANSION_DEPTH = 64
 _MAX_EXPANDED_FORM_NODES = 2_000
@@ -47,7 +54,7 @@ class PytestFeedbackAdapter:
 
     def environment(
         self, env: dict[str, str], scratch: Path, project_root: Path,
-        source_dirs: list[str], case: str | None,
+        source_dirs: list[str], case: str | None, *, detailed: bool = False,
     ) -> dict[str, str]:
         # The project's provisioned interpreter need not have CoDD installed.
         shutil.copyfile(_PROBE, scratch / _PROBE.name)
@@ -63,7 +70,14 @@ class PytestFeedbackAdapter:
             "CODD_TEST_FEEDBACK_SOURCES": json.dumps(source_dirs),
             "CODD_TEST_FEEDBACK_REPORT": str(scratch),
             "CODD_TEST_FEEDBACK_CASE": case or "",
+            "CODD_TEST_FEEDBACK_DETAILED": "1" if detailed else "",
         }
+
+    def needs_failure_replay(self, detail: str) -> bool:
+        return _ASSERTION_OMISSION.search(detail) is not None
+
+    def has_unreported_launch(self, scratch: Path) -> bool:
+        return next(scratch.glob("unreported-*"), None) is not None
 
     def read(
         self, scratch: Path, returncode: int, output: str,

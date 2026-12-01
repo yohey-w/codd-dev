@@ -291,9 +291,10 @@ def test_flaky(request):
     assert [item["decision"] for item in round_record["attempts"]] == ["accepted", "accepted"]
     assert [(item["before"], item["after"]) for item in round_record["attempts"]] == [(1, 0), (1, 0)]
     case_prompt = trace.with_name("prompt-case").read_text()
-    reproduced, unstable = case_prompt.split("\n\nUnstable tests\n", 1)
-    assert "test_subject (call" in reproduced
-    assert f"{TEST_FILE}::test_flaky\nPassed in " in unstable
+    instructions, diagnostics = case_prompt.split("\n\nUnstable tests\n", 1)
+    assert "The following failures reproduced in isolation." in instructions
+    assert "test_subject (call" in diagnostics
+    assert f"{TEST_FILE}::test_flaky\nPassed in " in diagnostics
     helper_prompt = trace.with_name("prompt-helper").read_text()
     review = helper_prompt.split("--- REVIEW FEEDBACK", 1)[1].split("--- END REVIEW FEEDBACK", 1)[0]
     assert HELPER in review and "test_helper" in review

@@ -88,8 +88,6 @@ commands:
       - "-m"
       - "pytest"
       - "tests"
-      - "-o"
-      - "verbosity_assertions=2"
       - "--junitxml=.codd/verify/pytest-junit.xml"
     cwd: "{module_root}"
     report:
