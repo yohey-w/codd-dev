@@ -81,6 +81,10 @@ class RederivationOutcome:
     rederived_tasks: list[str] = field(default_factory=list)
     skipped_paths: list[str] = field(default_factory=list)
     reason: str = ""
+    #: The fresh-verify result that decided a RED verdict, when the RED came from
+    #: that verify (not from an oracle / implement-gate rejection, which never ran
+    #: verify). The caller reuses it instead of verifying the unchanged tree again.
+    verify_result: Any = None
 
     @property
     def ran(self) -> bool:
@@ -583,6 +587,7 @@ def run_test_rederivation(
         STATUS_RED, trigger=trigger, rederived_paths=eligible_paths,
         rederived_tasks=eligible_task_ids, skipped_paths=skipped,
         reason="re-derived test still fails fresh verify",
+        verify_result=result,
     )
 
 

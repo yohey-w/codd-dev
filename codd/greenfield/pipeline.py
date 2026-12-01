@@ -5876,9 +5876,16 @@ def _drive_test_rederivation(
             return None  # nothing ever re-derived → keep the original honest terminal
 
         any_ran = True
-        # RED after re-derivation. A fresh verify (a re-derivation may already be
-        # green even though the outcome carried RED), else a follow-up repair.
-        result2 = verification.verify()
+        # RED after re-derivation. When the RED came from the re-derivation's own
+        # fresh verify, nothing has changed since: reuse that result instead of
+        # verifying the same tree again. Otherwise (an oracle / implement-gate RED
+        # that never ran verify) verify the re-derived tree now — it may already be
+        # green. Either way a RED result goes to a follow-up repair.
+        result2 = (
+            rederived.verify_result
+            if rederived.verify_result is not None
+            else verification.verify()
+        )
         if result2.passed:
             _certify_verify_executed(project_root, result2)
             return "verification passed after impl-blind test re-derivation"
