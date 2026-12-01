@@ -421,7 +421,7 @@ def invoke_file_writing_agent(
         _record_retry_stderr(result.stderr)
         detail = (result.stderr.strip() or result.stdout.strip()
                   or f"exit code {result.returncode}")
-        raise ValueError(f"AI command failed: {_with_error_headline(detail)}")
+        raise ValueError(f"AI command failed: {_with_usage_headline(detail)}")
 
     # Keep UTF-8 names literal in both listings and make diff paths relative to cwd.
     # Set the options in the subprocess environments to preserve the Git argv.
@@ -599,7 +599,7 @@ def _invoke_subprocess(
         stderr = result.stderr.strip()
         exit_code = f"exit code {result.returncode}"
         detail = stderr or result.stdout.strip() or exit_code
-        error = ValueError(f"AI command failed: {_with_error_headline(detail)}")
+        error = ValueError(f"AI command failed: {_with_usage_headline(detail)}")
         # Keep the existing exception contract and provide feedback without stdout.
         error.__dict__["retry_diagnostic"] = stderr or exit_code
         raise error
@@ -614,6 +614,8 @@ def _invoke_subprocess(
 def _is_transient_failure(exc: ValueError) -> bool:
     """Transient = nonzero exit or empty output. Missing binary is permanent."""
     message = str(exc)
+    if message.startswith("AI command failed") and _usage_exhausted_line(message):
+        return False  # an exhausted usage limit does not clear on retry
     return message.startswith("AI command failed") or message == "AI command returned empty output"
 
 
@@ -712,50 +714,44 @@ def _transport_error_text(detail: str, stderr: str | None, prompt: str) -> str:
     return "".join(parts).strip() or detail
 
 
-#: A CLI's own error lines ("ERROR: ...", "error: ...", "fatal: ..."). Agent
-#: CLIs print long transcripts and benign warnings to stderr; the line that
-#: names the failure is usually one of these, near the end.
-_ERROR_LINE = re.compile(r"^\s*(?:error|fatal)\b\s*[:!-]", re.IGNORECASE)
+#: A CLI's own error line ("ERROR: ...", "error: ...", "fatal: ..."), also when
+#: it follows the "AI command failed: " prefix on the message's first line.
+_ERROR_LINE = re.compile(r"^\s*(?:AI command failed:\s*)?(?:error|fatal)\s*[:!]", re.IGNORECASE)
 
-# Exhausted usage: the account's usage limit, quota or credits ran out. These
-# are permanent for the rest of the run; the message usually says when the
-# limit resets.
-_USAGE_EXHAUSTED_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\busage limit\b", re.IGNORECASE),
-    re.compile(r"\bquota\b.{0,40}\b(?:exceeded|exhausted|reached|used up)\b", re.IGNORECASE),
-    re.compile(r"\binsufficient\s+(?:credits?|quota|balance|funds)\b", re.IGNORECASE),
-    re.compile(r"\bout of credits\b", re.IGNORECASE),
+# An exhausted usage limit or credit balance: permanent for the rest of the
+# run (the CLI usually says when it resets). Deliberately narrow: per-minute
+# quotas and rate limits ("429", "quota exceeded for ... per minute") stay
+# transient and keep their retry.
+_USAGE_EXHAUSTED = re.compile(
+    r"\busage limit\b|\bpurchase more credits\b|\bout of credits\b|\binsufficient credits?\b",
+    re.IGNORECASE,
 )
 
 
-def _error_lines(text: str) -> list[str]:
-    """The CLI's own error lines in *text*, in order, without duplicates."""
-    seen: dict[str, None] = {}
-    for line in text.splitlines():
+def _usage_exhausted_line(text: str) -> str | None:
+    """The CLI's last own error line, when it says the usage limit or credits
+    are exhausted. Only the last error line counts: earlier "ERROR:" lines can
+    be log output the agent printed while working."""
+    last = None
+    for line in (text or "").splitlines():
         if _ERROR_LINE.match(line):
-            seen.setdefault(line.strip(), None)
-    return list(seen)
+            last = line
+    if last is None or not _USAGE_EXHAUSTED.search(last):
+        return None
+    return re.sub(r"^\s*AI command failed:\s*", "", last).strip()
 
 
-def _with_error_headline(detail: str) -> str:
-    """Put the CLI's last error line first, so a one-line summary names the
-    failure instead of a leading warning. The full detail follows unchanged."""
-    lines = _error_lines(detail)
-    if not lines:
+def _with_usage_headline(detail: str) -> str:
+    """Put an exhausted-usage error line first, so the one-line summary of the
+    failure names it instead of a leading warning. Any other failure keeps its
+    detail unchanged."""
+    line = _usage_exhausted_line(detail)
+    if line is None:
         return detail
-    headline = lines[-1]
     first = detail.strip().splitlines()[0].strip() if detail.strip() else ""
-    if first == headline:
+    if first == line:
         return detail
-    return f"{headline}\n{detail}"
-
-
-def _is_usage_exhausted(text: str) -> bool:
-    """True when one of the CLI's own error lines says the usage limit, quota
-    or credits are exhausted. Only error lines count: an agent transcript can
-    mention such words without the call having failed for that reason."""
-    basis = "\n".join(_error_lines(text or ""))
-    return bool(basis) and any(pattern.search(basis) for pattern in _USAGE_EXHAUSTED_PATTERNS)
+    return f"{line}\n{detail}"
 
 
 def _is_transient_error(stderr: str) -> bool:
@@ -864,7 +860,7 @@ def _invoke_with_recovery(
             transport_text = _transport_error_text(detail, _retry_stderr.get(), prompt)
             if (
                 transient_attempts < TRANSIENT_AUTO_RETRIES
-                and not _is_usage_exhausted(transport_text)
+                and not _usage_exhausted_line(detail)
                 and _is_transient_error(transport_text)
             ):
                 transient_attempts += 1
