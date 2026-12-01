@@ -5839,7 +5839,7 @@ def _drive_test_rederivation(
     def _tree_state() -> str | None:
         try:
             return project_tree_state(project_root, runtime_paths)
-        except OSError:
+        except Exception:  # noqa: BLE001 — an unreadable tree only disables reuse (verify again).
             return None
 
     # Records the last verify the re-derivation ran and whether it left the tree

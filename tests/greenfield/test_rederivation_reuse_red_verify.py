@@ -290,3 +290,34 @@ def test_route_gate_red_carries_no_verify_result(tmp_path: Path):
     assert result.status == STATUS_RED
     assert result.verify_result is None
     assert verify_calls == []
+
+
+def test_project_tree_state_sees_same_size_same_mtime_content_change(tmp_path: Path):
+    import os
+
+    from codd.greenfield.test_rederivation import project_tree_state
+
+    _write(tmp_path, "tests/fixture.txt", "aaaa\n")
+    stamp = os.stat(tmp_path / "tests/fixture.txt")
+    base = project_tree_state(tmp_path)
+    _write(tmp_path, "tests/fixture.txt", "bbbb\n")
+    os.utime(tmp_path / "tests/fixture.txt", ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert project_tree_state(tmp_path) != base
+
+
+def test_project_tree_state_handles_non_utf8_names(tmp_path: Path):
+    import os
+
+    from codd.greenfield.test_rederivation import project_tree_state
+
+    name = os.fsencode(str(tmp_path)) + b"/legacy-data-\xff.dat"
+    try:
+        with open(name, "wb") as stream:
+            stream.write(b"x")
+    except OSError:
+        pytest.skip("this filesystem refuses non-UTF-8 names")
+    base = project_tree_state(tmp_path)
+    assert project_tree_state(tmp_path) == base
+    with open(name, "wb") as stream:
+        stream.write(b"yy")
+    assert project_tree_state(tmp_path) != base

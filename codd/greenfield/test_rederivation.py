@@ -603,11 +603,13 @@ _TREE_STATE_IGNORED = (".codd/**",)
 
 
 def project_tree_state(root: Path, ignored: tuple[str, ...] = ()) -> str:
-    """A cheap fingerprint of the project tree: every file's path, mode, size and
-    modification time and every directory's path, except version-control metadata, CoDD's state directory
-    and the given runtime-cache patterns (the language profile's
-    ``feedback_runtime_paths``). Two equal fingerprints mean nothing in the tree was
-    added, removed or rewritten in between."""
+    """A fingerprint of the project tree: every file's path, mode and content
+    (SHA-256), every symlink's target and every directory's path, except
+    version-control metadata, CoDD's state directory and the given runtime-cache
+    patterns (the language profile's ``feedback_runtime_paths``). Two equal
+    fingerprints mean nothing in the tree was added, removed or rewritten in
+    between. Paths are handled as bytes, so names that are not valid UTF-8 are
+    fingerprinted rather than rejected."""
     root = Path(root)
     patterns = (*_TREE_STATE_IGNORED, *ignored)
     digest = hashlib.sha256()
@@ -615,14 +617,15 @@ def project_tree_state(root: Path, ignored: tuple[str, ...] = ()) -> str:
     while pending:
         directory = pending.pop()
         try:
-            entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
+            entries = sorted(os.scandir(directory), key=lambda entry: os.fsencode(entry.name))
         except FileNotFoundError:
             continue
         for entry in entries:
-            rel = Path(entry.path).relative_to(root).as_posix()
+            rel = Path(entry.path).relative_to(root)
+            rel_text = os.fsdecode(os.fsencode(rel.as_posix()))
             if entry.name in _TREE_STATE_SKIPPED_NAMES or any(
-                fnmatchcase(rel, pattern)
-                or (pattern.endswith("/**") and fnmatchcase(rel, pattern[:-3]))
+                fnmatchcase(rel_text, pattern)
+                or (pattern.endswith("/**") and fnmatchcase(rel_text, pattern[:-3]))
                 for pattern in patterns
             ):
                 continue
@@ -630,13 +633,21 @@ def project_tree_state(root: Path, ignored: tuple[str, ...] = ()) -> str:
                 info = entry.stat(follow_symlinks=False)
             except FileNotFoundError:
                 continue
+            name = os.fsencode(rel.as_posix())
             if stat.S_ISDIR(info.st_mode):
                 # A directory's own size/mtime moves when an ignored child (a
                 # runtime cache) appears; its real content is covered entry by entry.
-                digest.update(f"{rel}\0dir\n".encode())
+                digest.update(name + b"\0dir\n")
                 pending.append(Path(entry.path))
                 continue
-            digest.update(f"{rel}\0{info.st_mode}\0{info.st_size}\0{info.st_mtime_ns}\n".encode())
+            digest.update(name + f"\0{info.st_mode}\0".encode())
+            if stat.S_ISLNK(info.st_mode):
+                digest.update(os.fsencode(os.readlink(entry.path)))
+            elif stat.S_ISREG(info.st_mode):
+                with open(entry.path, "rb") as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(chunk)
+            digest.update(b"\n")
     return digest.hexdigest()
 
 
