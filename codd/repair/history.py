@@ -27,6 +27,7 @@ from codd.repair.schema import (
 
 
 LOGGER = logging.getLogger(__name__)
+_FAILURE_EVIDENCE_DIR = ".failure-evidence"
 REPAIR_HISTORY_PROMPT_LIMIT = 16000
 SNAPSHOT_FILE_LIMIT = 256_000
 SNAPSHOT_TOTAL_LIMIT = 2_000_000
@@ -59,6 +60,26 @@ def _redact_data(value: Any) -> Any:
     if isinstance(value, list):
         return [_redact_data(item) for item in value]
     return value
+
+
+def record_full_failure(project_root: Path, state_dir: Path, output: str) -> tuple[Path, int] | None:
+    """Store the full captured text privately, with a stable path for retries."""
+    directory = resolve_project_path(project_root, state_dir / _FAILURE_EVIDENCE_DIR)
+    if directory is None or not output.strip():
+        return None
+    try:
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        ignore = directory / ".gitignore"
+        if not ignore.is_file():
+            _write_text(ignore, "*\n")
+        path = directory / f"{_digest(output)}.txt"
+        if not path.is_file() or path.is_symlink():
+            _write_text(path, output)
+        size = path.stat().st_size
+    except (OSError, UnicodeError) as exc:
+        LOGGER.warning("Could not store full failure evidence: %s", exc)
+        return None
+    return path.relative_to(project_root.resolve()), size
 
 
 class RepairHistory:
