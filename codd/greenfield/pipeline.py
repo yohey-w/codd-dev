@@ -5823,17 +5823,49 @@ def _drive_test_rederivation(
         except Exception:  # noqa: BLE001 — best-effort acceptance probe.
             return None
 
+    # The tree fingerprint lets a RED re-derivation verify be reused only when that
+    # verify left the tree unchanged. Runtime caches the language profile declares
+    # (written by every run) are not part of it.
+    from codd.greenfield.test_rederivation import project_tree_state
+
+    try:
+        from codd.languages.contract import resolve_language_profile
+
+        profile = resolve_language_profile(config)
+        runtime_paths = tuple(profile.tests.feedback_runtime_paths) if profile and profile.tests else ()
+    except Exception:  # noqa: BLE001 — no profile ⇒ no ignores (reuse is then rarer, never wrong).
+        runtime_paths = ()
+
+    def _tree_state() -> str | None:
+        try:
+            return project_tree_state(project_root, runtime_paths)
+        except Exception:  # noqa: BLE001 — an unreadable tree only disables reuse (verify again).
+            return None
+
+    # Records the last verify the re-derivation ran and whether it left the tree
+    # exactly as it found it (a verify can install dependencies or let a test write
+    # a file; then the changed tree must be verified again).
+    last_verify: dict[str, Any] = {}
+
+    def _verify_recording() -> Any:
+        before = _tree_state()
+        result = verification.verify()
+        after = _tree_state() if before is not None else None
+        last_verify.update(result=result, unchanged=before is not None and after == before)
+        return result
+
     budget_used: dict[str, int] = {}
     current = outcome
     any_ran = False
     while True:
+        last_verify.clear()
         rederived = run_test_rederivation(
             project_root,
             outcome=current,
             config=config,
             tasks=tasks,
             implement_runner=_implement_runner,
-            verify=verification.verify,
+            verify=_verify_recording,
             echo=echo,
             budget_used=budget_used,
             history_session_dir=getattr(outcome, "history_session_dir", None),
@@ -5876,9 +5908,18 @@ def _drive_test_rederivation(
             return None  # nothing ever re-derived → keep the original honest terminal
 
         any_ran = True
-        # RED after re-derivation. A fresh verify (a re-derivation may already be
-        # green even though the outcome carried RED), else a follow-up repair.
-        result2 = verification.verify()
+        # RED after re-derivation. When the RED came from the re-derivation's own
+        # fresh verify and that verify left the tree unchanged, reuse that result
+        # instead of verifying the same tree again. Otherwise (an oracle /
+        # implement-gate RED that never ran verify, or a verify that changed the
+        # tree) verify the re-derived tree now — it may already be green. Either way
+        # a RED result goes to a follow-up repair.
+        reusable = (
+            rederived.verify_result is not None
+            and rederived.verify_result is last_verify.get("result")
+            and last_verify.get("unchanged") is True
+        )
+        result2 = rederived.verify_result if reusable else verification.verify()
         if result2.passed:
             _certify_verify_executed(project_root, result2)
             return "verification passed after impl-blind test re-derivation"
