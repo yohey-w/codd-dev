@@ -5,22 +5,27 @@ import json
 import shlex
 import subprocess
 import sys
+from textwrap import dedent
 
 import pytest
 
 from codd import implementer
 from codd.ai_invoke import _CapturedFileOutput
 from codd.cli import CoddCLIError
+from codd.greenfield.implement_test_feedback import _ADVICE, DeclaredOutputs
+from codd.greenfield.pipeline import GreenfieldPipeline, ImplementTaskRef
 from codd.requirement_appendix import DOCUMENT_MARKER, PROVISIONAL_DECISIONS_PATH
 from tests.test_implement_one_shot import DESIGN, OUTPUT, SUCCESS, Project
 
 
 FILE_FORMAT = "Required output format (repeat this block for each file and output nothing else)"
 DISK_FORMAT = (
-    "Write the output files to disk. In your final answer, list only the paths "
-    "of the files you wrote, one per line. Do not include file contents."
+    "Write the output files to disk. If you can write to disk, list only the paths "
+    "of the files you wrote in your final answer, one per line, without repeating their contents."
 )
+FILE_FALLBACK = "Only if you cannot write to disk, return each complete file in the FILE block format below"
 FILE_RETRY = "Regenerate complete files using === FILE: relative/path === headers"
+STANDARD_RETRY = "Regenerate the files following the file-output contract above."
 DISK_BODY = b"value = 17\n"
 TRACEABILITY = (
     b"# @generated-by: codd implement\n"
@@ -38,10 +43,10 @@ def project(tmp_path, monkeypatch):
     return Project(root)
 
 
-def _run(project, command=None, *, feedback=None):
+def _run(project, command=None, *, feedback=None, outputs=(OUTPUT,)):
     return implementer.Implementer(
         project.root, ai_command=command, use_derived_steps=False, sleep=lambda _: None,
-    ).run_implement(implementer.ImplementSpec(DESIGN, [OUTPUT]), feedback=feedback)
+    ).run_implement(implementer.ImplementSpec(DESIGN, list(outputs)), feedback=feedback)
 
 
 def test_y1_standard_prompt_for_existing_output(project):
@@ -54,8 +59,10 @@ def test_y1_standard_prompt_for_existing_output(project):
     assert role == "override"
     assert project.routing == [("standard", "explicit_override", False)]
     assert prompt.count(DISK_FORMAT) == 1
-    assert "Edit each file below directly on disk. Keep every existing line" in prompt
-    assert "Edit the file on disk even when the requested change is small." in prompt
+    assert "When you can write to disk, edit each file below in place, even for small changes." in prompt
+    assert "Keep every existing line that this task does not change" in prompt
+    assert FILE_FALLBACK in prompt
+    assert f"=== FILE: {OUTPUT} ===\n```python\n# code\n```" in prompt
     assert "value = 1\n" in prompt
     assert FILE_FORMAT not in prompt
     assert "Your response for each path shown below MUST still be the COMPLETE" not in prompt
@@ -102,24 +109,42 @@ def _disk_agent(project, mode):
     agent = project.root.parent / "codex-implement-stub"
     prompt_log = project.root.parent / "prompts.jsonl"
     agent.write_text(
-        f"#!{sys.executable}\n"
-        "import json, sys\n"
-        "from pathlib import Path\n"
-        "prompt = sys.stdin.read()\n"
-        f"with Path({str(prompt_log)!r}).open('a', encoding='utf-8') as log:\n"
-        "    log.write(json.dumps(prompt) + '\\n')\n"
-        f"target = Path({OUTPUT!r})\n"
-        f"if sys.argv[1] == 'write' and {DISK_FORMAT!r} in prompt:\n"
-        "    target.parent.mkdir(parents=True, exist_ok=True)\n"
-        f"    target.write_bytes({DISK_BODY!r})\n"
-        f"if sys.argv[1] == 'fallback' and {FILE_RETRY!r} in prompt:\n"
-        f"    print({SUCCESS!r}, end='')\n"
-        "else:\n"
-        "    print(target.as_posix())\n",
+        f"#!{sys.executable}\n" + dedent(f"""\
+            import json
+            import sys
+            from pathlib import Path
+
+            prompt = sys.stdin.read()
+            mode = sys.argv[1]
+            target = Path({OUTPUT!r})
+            log = Path({str(prompt_log)!r})
+            reply = target.as_posix() + '\\n'
+            if mode == 'write':
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes({DISK_BODY!r})
+                if {FILE_FORMAT!r} in prompt:
+                    reply = f'=== FILE: {{target}} ===\\n' + {DISK_BODY.decode()!r}
+            elif mode.startswith('read-only') and ({FILE_FALLBACK!r} in prompt or {FILE_FORMAT!r} in prompt):
+                reply = {SUCCESS!r}
+                if mode == 'read-only-syntax' and not log.exists():
+                    reply = f'=== FILE: {{target}} ===\\nvalue = (\\n'
+            elif mode == 'appendix-header-after-write':
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes({DISK_BODY!r})
+                if not log.exists():
+                    reply = '=== FILE: {PROVISIONAL_DECISIONS_PATH.as_posix()} ===\\nReplaced requirements.\\n'
+            with log.open('a', encoding='utf-8') as stream:
+                stream.write(json.dumps([prompt, reply]) + '\\n')
+            print(reply, end='')
+            """),
         encoding="utf-8",
     )
     agent.chmod(0o755)
     return shlex.join([str(agent), mode])
+
+
+def _disk_agent_calls(project):
+    return [json.loads(line) for line in (project.root.parent / "prompts.jsonl").read_text().splitlines()]
 
 
 def test_y3_paths_only_delivers_disk_contents(project):
@@ -127,6 +152,8 @@ def test_y3_paths_only_delivers_disk_contents(project):
 
     assert result.generated_files == [project.root / OUTPUT]
     assert result.generated_files[0].read_bytes() == TRACEABILITY + DISK_BODY
+    [(_, reply)] = _disk_agent_calls(project)
+    assert reply == f"{OUTPUT}\n"
 
 
 def test_y4_paths_only_without_writes_is_rejected(project):
@@ -135,25 +162,74 @@ def test_y4_paths_only_without_writes_is_rejected(project):
         _run(project, _disk_agent(project, "path-only"))
 
     assert not (project.root / OUTPUT).exists()
+    (first, first_reply), (retry, retry_reply) = _disk_agent_calls(project)
+    assert first_reply == retry_reply == f"{OUTPUT}\n"
+    assert all(DISK_FORMAT in prompt and FILE_FALLBACK in prompt for prompt in (first, retry))
+    assert STANDARD_RETRY not in first and STANDARD_RETRY in retry
+    assert FILE_RETRY not in retry
 
 
-def test_no_write_retry_restores_stdout_contract(project):
+def test_read_only_command_delivers_file_block_on_first_attempt(project):
     project.put(OUTPUT, "value = 1\n")
-    project.config["implement"]["no_usable_file_retries"] = 1
+    result = _run(project, _disk_agent(project, "read-only"))
 
-    result = _run(project, _disk_agent(project, "fallback"))
-
-    first, retry = [
-        json.loads(line) for line in (project.root.parent / "prompts.jsonl").read_text().splitlines()
-    ]
-    assert DISK_FORMAT in first and FILE_RETRY not in first
-    assert DISK_FORMAT not in retry and FILE_FORMAT in retry
-    assert "Your response for each path shown below MUST still be the COMPLETE" in retry
-    assert "outside the required FILE blocks" in retry
-    assert "=== FILE: .github/workflows/ci.yml ===" in retry
-    assert "A previous implementation attempt produced no usable files." in retry
-    assert FILE_RETRY in retry
+    [(prompt, reply)] = _disk_agent_calls(project)
+    assert DISK_FORMAT in prompt and FILE_FALLBACK in prompt
+    assert reply == SUCCESS
     assert result.generated_files[0].read_bytes() == TRACEABILITY + b"value = 2\n"
+
+
+@pytest.mark.parametrize("after_one_shot", [False, True], ids=["explicit", "after-one-shot"])
+def test_read_only_command_can_repair_syntax_through_file_blocks(project, after_one_shot):
+    project.config["implement"]["syntax_gate"] = True
+    command = _disk_agent(project, "read-only-syntax")
+    if after_one_shot:
+        project.config["ai_commands"]["implement"] = command
+        project.configure(**{"one-shot": ["no files"]})
+        result = _run(project)
+        assert project.routing == [("one_shot", "complete_context", False), ("standard", "no_usable_output", True)]
+    else:
+        result = _run(project, command)
+
+    (first, _), (retry, reply) = _disk_agent_calls(project)
+    assert all(DISK_FORMAT in prompt and FILE_FALLBACK in prompt for prompt in (first, retry))
+    assert "Regenerate ALL files for this task" in retry
+    assert reply == SUCCESS
+    assert result.generated_files[0].read_bytes() == TRACEABILITY + b"value = 2\n"
+
+
+def test_read_only_command_delivers_on_the_only_owner_repair_attempt(project, monkeypatch):
+    command = _disk_agent(project, "read-only")
+    monkeypatch.setattr(implementer, "_implementation_steps_context", lambda *args, **kwargs: None)
+    pipeline = GreenfieldPipeline(ai_command=command, echo=lambda _: None)
+    scope = DeclaredOutputs(project.root, [OUTPUT])
+    task = ImplementTaskRef("owner", DESIGN, (OUTPUT,), expected_outputs=(OUTPUT,))
+
+    assert "owner" in pipeline._reimplement_tasks(
+        project.root, [task], _ADVICE, project.config, feedback_output_paths=scope,
+    )
+    [(prompt, reply)] = _disk_agent_calls(project)
+    assert DISK_FORMAT in prompt and FILE_FALLBACK in prompt
+    assert _ADVICE in prompt
+    assert reply == SUCCESS
+    assert (project.root / OUTPUT).read_bytes() == TRACEABILITY + b"value = 2\n"
+
+
+def test_partial_existing_output_keeps_its_safety_rule(project):
+    partial = "src/partial.py"
+    original = "# " + "x" * 80 + "\n"
+    existing = project.put(partial, original)
+
+    result = _run(project, _disk_agent(project, "read-only"), outputs=(OUTPUT, partial))
+
+    [(prompt, _)] = _disk_agent_calls(project)
+    assert "Safety rule for PARTIAL/OMITTED files without a FULL copy" in prompt
+    assert "whole-file response requirements above" not in prompt
+    assert "read the full file before editing it" in prompt
+    assert "text blocks are ignored once files have been changed on disk" in prompt
+    assert "If you cannot read and edit files on disk, omit those files" in prompt
+    assert result.generated_files == [project.root / OUTPUT]
+    assert existing.read_text() == original
 
 
 @pytest.mark.parametrize("first_write", [True, False], ids=["disk-rejection", "no-disk-write"])
@@ -180,11 +256,9 @@ def test_disk_rejections_use_disk_contract(project, monkeypatch, first_write):
     result = _run(project, f"{project.command} override")
 
     first, scope_retry, syntax_retry = prompts
-    assert all(DISK_FORMAT in prompt and FILE_FORMAT not in prompt for prompt in (first, syntax_retry))
-    assert all(FILE_RETRY not in prompt for prompt in (first, syntax_retry))
-    assert (DISK_FORMAT in scope_retry) == first_write
-    assert (FILE_FORMAT in scope_retry) != first_write
-    assert (FILE_RETRY in scope_retry) != first_write
+    assert all(DISK_FORMAT in prompt and FILE_FALLBACK in prompt for prompt in prompts)
+    assert all(FILE_FORMAT not in prompt and FILE_RETRY not in prompt for prompt in prompts)
+    assert STANDARD_RETRY in scope_retry and STANDARD_RETRY in syntax_retry
     assert "A previous implementation attempt produced no usable files." not in first
     assert "A previous implementation attempt produced no usable files." in scope_retry
     assert "Regenerate ALL files for this task" in syntax_retry
@@ -213,8 +287,23 @@ def test_appendix_rejection_preserves_the_appendix(project, monkeypatch, direct_
     result = _run(project, f"{project.command} override")
 
     first, retry = prompts
-    assert DISK_FORMAT in first
-    assert (DISK_FORMAT in retry) == direct_write
-    assert (FILE_RETRY in retry) != direct_write
+    assert all(DISK_FORMAT in prompt and FILE_FALLBACK in prompt for prompt in (first, retry))
+    assert STANDARD_RETRY in retry and FILE_RETRY not in retry
     assert appendix.read_bytes() == original.encode("utf-8")
     assert result.generated_files == [project.root / OUTPUT]
+
+
+def test_appendix_stdout_header_is_rejected_even_with_disk_changes(project):
+    original = f"{DOCUMENT_MARKER}\nExisting requirements.\n"
+    appendix = project.put(PROVISIONAL_DECISIONS_PATH, original)
+    project.config["implement"]["no_usable_file_retries"] = 1
+
+    result = _run(project, _disk_agent(project, "appendix-header-after-write"))
+
+    (first, _), (retry, reply) = _disk_agent_calls(project)
+    assert all(DISK_FORMAT in prompt and FILE_FALLBACK in prompt for prompt in (first, retry))
+    assert "Cannot overwrite the managed requirements appendix" in retry
+    assert STANDARD_RETRY in retry and FILE_RETRY not in retry
+    assert reply == f"{OUTPUT}\n"
+    assert appendix.read_bytes() == original.encode("utf-8")
+    assert result.generated_files[0].read_bytes() == TRACEABILITY + DISK_BODY

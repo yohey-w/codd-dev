@@ -546,7 +546,7 @@ def test_directory_dependency_artifacts_use_existing_budget(project, overflow):
     ("value = 1\n", "one-shot", "one_shot", "complete_context",
      "81a8c6d098a3c6a145330a999fe8e2189f2b87d89f6f90c171501fd90e802a2b"),
     (None, "normal", "standard", "incomplete_dependency_artifact",
-     "7026362074f311d5ef78b2e459e17d56423b81866b99a04908fdde00c7b96b2c"),
+     "58bf661cdb269b53148b6175a4cdb072df50f2d2ebb7cd51764ca29cca0571ad"),
 ], ids=["full", "missing"])
 def test_file_only_dependency_artifact_prompt_matches_baseline(project, producer_body, role, route, reason, digest):
     producer = "src/producer.py"
@@ -564,7 +564,7 @@ def test_file_only_dependency_artifact_prompt_matches_baseline(project, producer
     assert called == role
     assert project.routing == [(route, reason, False)]
     # The full-context prompt still matches d943740. The missing-artifact case
-    # selects the standard route and asks for files on disk.
+    # selects the standard route with disk delivery and a FILE-block fallback.
     assert hashlib.sha256(prompt.encode()).hexdigest() == digest
 
 
