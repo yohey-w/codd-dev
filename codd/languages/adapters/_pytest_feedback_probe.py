@@ -11,11 +11,13 @@ import sys
 import tempfile
 import time
 from collections import defaultdict
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
 
 
+_UNREPORTED_LAUNCH = pytest.StashKey[Path]()
 _ENVIRONMENT_ERRNOS = {
     errno.EACCES, errno.EPERM, errno.ECONNREFUSED, errno.ECONNRESET,
     errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EADDRINUSE,
@@ -42,6 +44,14 @@ _SHELL_EXECUTION_ERROR = re.compile(
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_load_initial_conftests(early_config):
+    # A compound command can hide this launch's exit status. Mark the launch
+    # before conftest imports and clear it once its case report is available.
+    report_dir = os.environ.get("CODD_TEST_FEEDBACK_REPORT")
+    if report_dir:
+        with suppress(OSError), tempfile.NamedTemporaryFile(
+            dir=report_dir, prefix="unreported-", delete=False,
+        ) as marker:
+            early_config.stash[_UNREPORTED_LAUNCH] = Path(marker.name)
     cache_dir = os.environ.get("CODD_TEST_FEEDBACK_CACHE_DIR")
     if not cache_dir or not early_config.pluginmanager.hasplugin("cacheprovider"):
         return
@@ -66,10 +76,10 @@ def pytest_load_initial_conftests(early_config):
 
 
 def pytest_configure(config):
-    # The assertion is rendered before makereport can read longrepr. Set only
-    # pytest's assertion verbosity, after the launcher has parsed its options.
-    # Pytest has no scalar ini setter.
-    if config.get_verbosity(pytest.Config.VERBOSITY_ASSERTIONS) < 2:
+    # Assertion rewriting also uses this setting in the exception message.
+    # Change it only when replaying a case for evidence. Pytest has no scalar ini setter.
+    if (os.environ.get("CODD_TEST_FEEDBACK_DETAILED") == "1"
+            and config.get_verbosity(pytest.Config.VERBOSITY_ASSERTIONS) < 2):
         config._inicache["verbosity_assertions"] = "2"
     config.pluginmanager.register(_Probe(), "codd-feedback-observer")
 
@@ -177,6 +187,7 @@ class _Probe:
             if problem:
                 self.environment.append(problem)
             origins, paths = self._failure_paths(chain)
+            crash = getattr(report.longrepr, "reprcrash", None)
             self.failures.append({
                 "case": case,
                 "file": file,
@@ -184,6 +195,7 @@ class _Probe:
                 "origins": origins,
                 "paths": paths,
                 "phase": report.when,
+                "location": [crash.path, crash.lineno] if crash is not None else None,
                 "detail": str(report.longrepr),
             })
         outcome = report.outcome if not getattr(report, "wasxfail", None) else "skipped"
@@ -209,6 +221,9 @@ class _Probe:
                 "cases": cases, "failures": self.failures, "environment": self.environment,
                 "collection_errors": self.collection_errors, "exitstatus": exitstatus,
             }, stream)
+        if marker := session.config.stash.get(_UNREPORTED_LAUNCH, None):
+            with suppress(OSError):
+                marker.unlink(missing_ok=True)
 
     def _project_path(self, filename):
         if str(filename).startswith("<"):

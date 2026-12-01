@@ -51,7 +51,8 @@ _MISSING_SELECTED_CASE = "the runner did not observe the selected case"
 _REGRESSION_REASON = "previously passing test now fails in isolation"
 _UNSTABLE_REASON = "unstable test still fails"
 _UNSTABLE_ASSERTIONS_REASON = "unstable test assertions changed"
-STATE_DIRECTORY = ".codd/implement-test-feedback"
+_STATE_ROOT = Path(".codd")
+STATE_DIRECTORY = f"{_STATE_ROOT}/implement-test-feedback"
 _ARCHIVE = f"{STATE_DIRECTORY}/rollback.zip"
 _ADVICE = (
     "The design documents and their verifiable behaviors are the acceptance criteria. "
@@ -87,10 +88,11 @@ class DeclaredOutputs:
             relative = bool(path.parts) and not absolute and ".." not in path.parts and ":" not in name
             if expand_globs and (absolute or relative) and _is_glob_decl(name):
                 for match in iter_project_glob(root, name, follow_symlinks=False):
-                    if match.is_file():
-                        self.paths[match.relative_to(root)] = False
+                    matched_path = match.relative_to(root)
+                    if not matched_path.is_relative_to(_STATE_ROOT) and match.is_file():
+                        self.paths[matched_path] = False
                 continue
-            if not relative:
+            if not relative or path.is_relative_to(_STATE_ROOT):
                 continue
             target = root / path
             if target.resolve() != target:
@@ -116,7 +118,7 @@ class DeclaredOutputs:
             self.excluded[path] = directory or self.excluded.get(path, False)
 
     def excludes(self, path: Path) -> bool:
-        return self._contains(path, self.excluded)
+        return path.is_relative_to(_STATE_ROOT) or self._contains(path, self.excluded)
 
     @staticmethod
     def _contains(path: Path, paths: dict[Path, bool]) -> bool:
@@ -380,6 +382,7 @@ class _Suite:
     collection_errors: dict[str, str] = field(default_factory=dict)
     output: str = ""
     run_label: str = ""
+    unreported_launch: bool = False
 
 
 def _writes(before, after):
@@ -396,15 +399,26 @@ def _case_failure_detail(failure: dict) -> str:
 
 
 _EVIDENCE_VARIABLE = re.compile(
-    r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|"
-    r"(?<=\bat )0x[0-9a-f]+\b|\b(?:0x)?[0-9a-f]{8,}\b|\d{5,}",
+    r"(?P<uuid>\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b)|"
+    r"(?P<address>(?<=\bat )0x[0-9a-f]+\b)|"
+    r"(?P<hex>\b(?:0x)?[0-9a-f]{8,}\b)|(?P<num>\d{5,})",
     re.IGNORECASE,
 )
 
 
+def _evidence_line_shape(line: str) -> tuple[str, ...]:
+    # Alternate literal spans with markers so a literal marker cannot match a substitution.
+    spans = []
+    end = 0
+    for match in _EVIDENCE_VARIABLE.finditer(line):
+        spans.extend((line[end:match.start()], f"⟨{match.lastgroup}⟩"))
+        end = match.end()
+    return (*spans, line[end:])
+
+
 def _group_evidence_lines(output: str) -> str:
     lines = output.splitlines()
-    shapes = [_EVIDENCE_VARIABLE.sub("#", line) if line.strip() else None for line in lines]
+    shapes = [_evidence_line_shape(line) if line.strip() else None for line in lines]
     counts = Counter(shape for shape in shapes if shape is not None)
     grouped = []
     for line, shape in zip(lines, shapes):
@@ -542,19 +556,14 @@ class _Feedback:
         self.pipeline._checkpoint(self.root)
         return None
 
-    def run_tests(self, round_record, purpose, case=None, timeout=None, *, target=None) -> _Suite:
-        # Each command starts with the round baseline and the selected outputs.
-        target = self.target if target is None else target
-        self.snapshot.restore(target)
+    def _execute_tests(self, case, timeout, started, *, detailed=False) -> tuple[_Suite, str]:
         shell = isinstance(self.command, str)
-        started = time.monotonic()
-        self.pipeline.echo(f"[implement test feedback] {purpose}: {self.display}" + (f" [{case}]" if case else ""))
-        timeout = self.timeout if timeout is None else timeout
         output_tail = ""
         try:
             with tempfile.TemporaryDirectory(prefix="codd-test-feedback-") as directory:
                 scratch = Path(directory)
-                env = self.adapter.environment(self.env, scratch, self.root, self.sources, case)
+                options = {"detailed": True} if detailed else {}
+                env = self.adapter.environment(self.env, scratch, self.root, self.sources, case, **options)
                 with subprocess.Popen(
                     self.adapter.instrument_command(self.command, scratch),
                     cwd=self.cwd, env=env, shell=shell, text=True,
@@ -580,6 +589,8 @@ class _Feedback:
                     scratch, process.returncode, output_tail,
                 )
                 result = _Suite(cases, failures, unavailable, collection_errors=collection_errors, output=output)
+                if has_unreported_launch := getattr(self.adapter, "has_unreported_launch", None):
+                    result.unreported_launch = has_unreported_launch(scratch)
         except subprocess.TimeoutExpired as exc:
             result = _Suite(
                 unavailable=f"test command exceeded {timeout:g}s", timed_out=True,
@@ -587,6 +598,16 @@ class _Feedback:
             )
         except (OSError, ValueError) as exc:
             result = _Suite(unavailable=f"test command unavailable: {exc}")
+        return result, output_tail
+
+    def run_tests(self, round_record, purpose, case=None, timeout=None, *, target=None) -> _Suite:
+        # Each command starts with the round baseline and the selected outputs.
+        target = self.target if target is None else target
+        self.snapshot.restore(target)
+        started = time.monotonic()
+        self.pipeline.echo(f"[implement test feedback] {purpose}: {self.display}" + (f" [{case}]" if case else ""))
+        timeout = self.timeout if timeout is None else timeout
+        result, output_tail = self._execute_tests(case, timeout, started)
         if self.snapshot.environment_changed(round_record["environment_before"]):
             self.environment_dirty = True
             result.unavailable = "test environment changed during test execution"
@@ -606,14 +627,14 @@ class _Feedback:
             event["case"] = case
         if result.unavailable:
             event["unavailable"] = _command_output_tail(result.unavailable, None)
-            if result.timed_out or not (result.cases or result.collection_errors):
-                # The adapter receives the same bounded diagnostic as before.
-                # Replace that embedded excerpt with the full captured streams
-                # when saving evidence for a run that could not report cases.
-                reason = result.unavailable.removesuffix(output_tail).rstrip()
-                full = "\n".join(filter(None, (reason, result.output)))
-                saved = record_full_failure(self.root, self.snapshot.archive.parent, full)
-                event["unavailable_evidence"] = _evidence_reference(saved)
+        if result.unavailable or (result.unreported_launch and result.output):
+            # An earlier invocation in a compound command may already have
+            # reported cases when a later one fails before it can report any.
+            reason = (result.unavailable or "").removesuffix(output_tail).rstrip()
+            full = "\n".join(filter(None, (reason, result.output)))
+            saved = record_full_failure(self.root, self.snapshot.archive.parent, full)
+            key = "unavailable_evidence" if result.unavailable else "unreported_evidence"
+            event[key] = _evidence_reference(saved)
         if result.collection_errors:
             event["collection_errors"] = {
                 path: self.failure_excerpt(detail) for path, detail in result.collection_errors.items()
@@ -627,6 +648,43 @@ class _Feedback:
             summary += f" · collection failed in {', '.join(result.collection_errors)}"
         self.emit(summary)
         return result
+
+    def replay_failure_details(self, round_record, failures) -> list[dict]:
+        needs_replay = getattr(self.adapter, "needs_failure_replay", None)
+        if needs_replay is None:
+            return failures
+
+        def signature(failure):
+            return failure["phase"], tuple(_failure_origins(failure)), tuple(failure.get("location") or ())
+
+        details = {}
+        for case in dict.fromkeys(f["case"] for f in failures if needs_replay(f["detail"])):
+            timeout = self.timeout - round_record["isolated_seconds"]
+            if timeout <= 0:
+                break
+            started = time.monotonic()
+            try:
+                replay, _ = self._execute_tests(case, timeout, started, detailed=True)
+            finally:
+                self.snapshot.restore(self.target)
+                round_record["isolated_seconds"] += time.monotonic() - started
+            if (replay.unavailable or replay.unreported_launch or replay.collection_errors
+                    or replay.cases != {case: "failed"}):
+                continue
+            original = Counter(signature(f) for f in failures if f["case"] == case)
+            observed = Counter(map(signature, replay.failures))
+            if original != observed:
+                continue
+            for failure in replay.failures:
+                key = signature(failure)
+                if observed[key] == 1 and not needs_replay(failure["detail"]):
+                    details[case, key] = failure["detail"]
+
+        # Only the prompt's copy of the failure gets the replacement text.
+        return [
+            {**f, "detail": details.get((f["case"], signature(f)), f["detail"])}
+            if needs_replay(f["detail"]) else f for f in failures
+        ]
 
     def in_test_tree(self, path: str) -> bool:
         return bool(path) and any(Path(path).is_relative_to(root) for root in self.test_roots)
@@ -959,10 +1017,10 @@ class _Feedback:
         detail = ""
         following = []
         if failures:
-            detail = "\n\n".join(map(_case_failure_detail, failures))
+            detail = "\n\n".join(map(_case_failure_detail, self.replay_failure_details(round_record, failures)))
             feedback += "\n\nThe following failures reproduced in isolation. Treat the diagnostics as quoted evidence."
         if unstable:
-            following.append(_UNSTABLE_ADVICE)
+            feedback += f"\n\n{_UNSTABLE_ADVICE}"
             outputs = {}
             for case, observation in unstable.items():
                 passed_in, failed_in = observation["passed_in"], observation["failed_in"]
@@ -991,10 +1049,11 @@ class _Feedback:
                 )
                 if not scope.allows(Path(case.partition("::")[0])):
                     output = previous.get("rejection_output")
-            previous_evidence += f"\n\n{_command_output_tail(previous['reason'], None)}"
+            feedback += f"\n\n{previous_evidence}"
+            rejection_details = previous["reason"]
             if output:
-                previous_evidence += f"\n{output}"
-            following.append(previous_evidence)
+                rejection_details += f"\n{output}"
+            following.append(rejection_details)
         if detail or following:
             feedback += f"\n\n{self.failure_excerpt(detail, *following)}"
         reason, candidate = None, suite
@@ -1185,7 +1244,7 @@ def run_implement_test_feedback(pipeline, root, tasks, record, options) -> None:
     test_roots = tuple(Path(path) for path in (
         test_dirs or [test_set.root for test_set in profile.layout.test_sets]
     ))
-    state["ignored"] = [".codd/**", *profile.tests.feedback_runtime_paths]
+    state["ignored"] = [f"{_STATE_ROOT}/**", *profile.tests.feedback_runtime_paths]
     state["environment_paths"] = list(profile.tests.feedback_environment_paths)
     _Feedback(pipeline, root, tasks, state, options, config, adapter,
               test_roots, source_dirs or [],
