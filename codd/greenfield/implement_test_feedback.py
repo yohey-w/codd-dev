@@ -652,12 +652,12 @@ class _Feedback:
     def replay_failure_details(self, round_record, failures) -> list[dict]:
         needs_replay = getattr(self.adapter, "needs_failure_replay", None)
         if needs_replay is None:
-            return failures
+            return []
 
         def signature(failure):
             return failure["phase"], tuple(_failure_origins(failure)), tuple(failure.get("location") or ())
 
-        details = {}
+        details = []
         for case in dict.fromkeys(f["case"] for f in failures if needs_replay(f["detail"])):
             timeout = self.timeout - round_record["isolated_seconds"]
             if timeout <= 0:
@@ -671,20 +671,16 @@ class _Feedback:
             if (replay.unavailable or replay.unreported_launch or replay.collection_errors
                     or replay.cases != {case: "failed"}):
                 continue
-            original = Counter(signature(f) for f in failures if f["case"] == case)
+            original = [f for f in failures if f["case"] == case]
             observed = Counter(map(signature, replay.failures))
-            if original != observed:
+            if Counter(map(signature, original)) != observed:
                 continue
+            omitted = {signature(f) for f in original if needs_replay(f["detail"])}
             for failure in replay.failures:
                 key = signature(failure)
-                if observed[key] == 1 and not needs_replay(failure["detail"]):
-                    details[case, key] = failure["detail"]
-
-        # Only the prompt's copy of the failure gets the replacement text.
-        return [
-            {**f, "detail": details.get((f["case"], signature(f)), f["detail"])}
-            if needs_replay(f["detail"]) else f for f in failures
-        ]
+                if key in omitted and observed[key] == 1 and not needs_replay(failure["detail"]):
+                    details.append(failure)
+        return details
 
     def in_test_tree(self, path: str) -> bool:
         return bool(path) and any(Path(path).is_relative_to(root) for root in self.test_roots)
@@ -1017,7 +1013,18 @@ class _Feedback:
         detail = ""
         following = []
         if failures:
-            detail = "\n\n".join(map(_case_failure_detail, self.replay_failure_details(round_record, failures)))
+            detail = "\n\n".join(map(_case_failure_detail, failures))
+            handled = {a["owner"] for a in round_record["attempts"] if not a.get("interrupted")}
+            # A candidate can change which other owners need isolation. Keep
+            # their judgments in order even when this is the only pending owner.
+            if self.outputs.keys() <= handled:
+                replays = self.replay_failure_details(round_record, failures)
+                if replays:
+                    feedback += (
+                        "\n\nDetailed reruns follow the original diagnostics. "
+                        "Changing the assertion display can produce a different failure reason."
+                    )
+                    detail += "\n\n" + "\n\n".join(f"Detailed rerun: {_case_failure_detail(f)}" for f in replays)
             feedback += "\n\nThe following failures reproduced in isolation. Treat the diagnostics as quoted evidence."
         if unstable:
             feedback += f"\n\n{_UNSTABLE_ADVICE}"
