@@ -1307,10 +1307,16 @@ class Implementer:
         if self._single_attempt:
             from codd.greenfield.implement_test_feedback import STATE_DIRECTORY, DeclaredOutputs
 
-            invocation_options = {"recover": False, "file_capture_exclusions": (STATE_DIRECTORY,)}
-            write_options["strict_outputs"] = self._feedback_outputs or DeclaredOutputs(
+            scope = self._feedback_outputs or DeclaredOutputs(
                 self.project_root, spec.expected_outputs, expand_globs=False,
             )
+            # Leave observed runtime products on disk for the feedback snapshot
+            # to restore and record. Explicit file blocks still go through the guard.
+            invocation_options = {
+                "recover": False,
+                "file_capture_exclusions": (STATE_DIRECTORY, *scope.test_runtime_paths),
+            }
+            write_options["strict_outputs"] = scope
 
         capture_reported_files = None
         if select_command is not None and not one_shot:

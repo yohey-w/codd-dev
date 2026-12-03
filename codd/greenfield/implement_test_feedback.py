@@ -55,6 +55,8 @@ _UNSTABLE_ASSERTIONS_REASON = "unstable test assertions changed"
 _STATE_ROOT = Path(".codd")
 STATE_DIRECTORY = f"{_STATE_ROOT}/implement-test-feedback"
 _ARCHIVE = f"{STATE_DIRECTORY}/rollback.zip"
+_MAX_RUNTIME_EXCLUSION_PATHS = 200
+_MAX_RUNTIME_EXCLUSION_BYTES = 16 * 1024
 _ADVICE = (
     "The design documents and their verifiable behaviors are the acceptance criteria. "
     "Do not rewrite expectations to match observed behavior. If the cause is outside your "
@@ -82,6 +84,7 @@ class DeclaredOutputs:
         self.root = root
         self.paths: dict[Path, bool] = {}
         self.excluded: dict[Path, bool] = {}
+        self.test_runtime_paths: tuple[str, ...] = ()
         for raw in outputs:
             name = raw.strip().replace("\\", "/")
             path = Path(name)
@@ -189,16 +192,24 @@ class _Snapshot:
                 raise ValueError(f"invalid feedback environment path: {path}")
         self.archive = root / _ARCHIVE
 
-    def _walk(self, pending, excluded=()):
+    def _ignored_path(self, path: Path) -> bool:
+        name = path.as_posix()
+        return any(
+            fnmatchcase(name, pattern)
+            or (pattern.endswith("/**") and fnmatchcase(name, pattern[:-3]))
+            for pattern in self.ignored
+        )
+
+    def _walk(self, pending, excluded=(), *, excluded_targets=None):
         while pending:
             path = pending.pop()
             rel = path.relative_to(self.root)
             name = rel.as_posix()
-            if rel.name in _VERSION_CONTROL_METADATA or rel in excluded or any(
-                fnmatchcase(name, pattern)
-                or (pattern.endswith("/**") and fnmatchcase(name, pattern[:-3]))
-                for pattern in self.ignored
-            ):
+            if rel.name in _VERSION_CONTROL_METADATA:
+                continue
+            if rel in excluded or self._ignored_path(rel):
+                if excluded_targets is not None and path.is_symlink():
+                    self._protect_runtime_target(rel, excluded_targets)
                 continue
             try:
                 mode = path.lstat().st_mode
@@ -208,9 +219,45 @@ class _Snapshot:
             if stat.S_ISDIR(mode):
                 pending.extend(sorted(path.iterdir(), reverse=True))
 
-    def capture(self) -> dict[str, _Entry]:
+    def _protect_runtime_target(self, relative, targets):
+        try:
+            target = (self.root / relative).resolve().relative_to(self.root)
+        except (OSError, RuntimeError, ValueError):
+            return
+        targets.add(target)
+
+    def _protect_runtime_roots(self, targets):
+        for relative in (*self.environment_paths, _STATE_ROOT):
+            targets.add(relative)
+            self._protect_runtime_target(relative, targets)
+
+    def runtime_exclusions(self) -> set[Path]:
+        targets = set()
+        self._protect_runtime_roots(targets)
+        for _ in self._walk(list(self.root.iterdir()), self.environment_paths, excluded_targets=targets):
+            pass
+        return targets
+
+    def excludes_runtime_path(self, path: Path, targets: set[Path]) -> bool:
+        if not path.parts or path.is_absolute() or ".." in path.parts:
+            return True
+        if any(path.is_relative_to(target) for target in targets):
+            return True
+        if any(self._ignored_path(part) for part in (path, *path.parents)):
+            return True
+        full = self.root / path
+        try:
+            return full.resolve() != full
+        except (OSError, RuntimeError):
+            return True
+
+    def capture(self, *, excluded_targets=None) -> dict[str, _Entry]:
         entries: dict[str, _Entry] = {}
-        for rel, path, mode in self._walk(list(self.root.iterdir()), self.environment_paths):
+        if excluded_targets is not None:
+            self._protect_runtime_roots(excluded_targets)
+        for rel, path, mode in self._walk(
+            list(self.root.iterdir()), self.environment_paths, excluded_targets=excluded_targets,
+        ):
             if stat.S_ISLNK(mode):
                 entries[rel] = _Entry(mode, os.fsencode(os.readlink(path)))
             elif stat.S_ISREG(mode):
@@ -289,11 +336,13 @@ class _Snapshot:
                 for info in archive.infolist()
             }
 
-    def restore(self, before: dict[str, _Entry]) -> None:
+    def restore(self, before: dict[str, _Entry], *, current: dict[str, _Entry] | None = None,
+                excluded_targets=None) -> None:
         # Older rollback archives may still include repository metadata.
         before = {name: entry for name, entry in before.items()
                   if not _VERSION_CONTROL_METADATA.intersection(Path(name).parts)}
-        current = self.capture()
+        if current is None:
+            current = self.capture(excluded_targets=excluded_targets)
         removed_directories = set()
         for rel, entry in sorted(current.items()):
             original = before.get(rel)
@@ -459,7 +508,7 @@ def _captured_test_output(*streams: str | bytes | None) -> str:
 
 class _Feedback:
     def __init__(self, pipeline, root, tasks, state, options, config, adapter, test_roots, sources,
-                 callable_assertions):
+                 callable_assertions, *, source_extensions=(), layout_code_roots=()):
         self.pipeline = pipeline
         self.root = root
         self.tasks = tasks
@@ -474,6 +523,10 @@ class _Feedback:
         self.adapter = adapter
         self.test_roots = test_roots
         self.sources = sources
+        self.code_roots = None if layout_code_roots is None else (
+            *test_roots, *(Path(path) for path in (*sources, *layout_code_roots)),
+        )
+        self.source_extensions = tuple(extension.lower() for extension in source_extensions)
         self.callable_assertions = callable_assertions
         self.snapshot = _Snapshot(root, tuple(state["ignored"]), state["environment_paths"])
         self.target: dict[str, _Entry] = {}
@@ -617,7 +670,8 @@ class _Feedback:
     def run_tests(self, round_record, purpose, case=None, timeout=None, *, target=None) -> _Suite:
         # Each command starts with the round baseline and the selected outputs.
         target = self.target if target is None else target
-        self.snapshot.restore(target)
+        excluded_targets = set() if self.code_roots is not None else None
+        self.snapshot.restore(target, excluded_targets=excluded_targets)
         started = time.monotonic()
         self.pipeline.echo(f"[implement test feedback] {purpose}: {self.display}" + (f" [{case}]" if case else ""))
         timeout = self.timeout if timeout is None else timeout
@@ -630,7 +684,7 @@ class _Feedback:
         if purpose == "isolate":
             round_record["isolated_seconds"] += time.monotonic() - started
         # Resolve ownership against the artifacts used to start this run.
-        self.snapshot.restore(target)
+        self.restore_test_run(target, excluded_targets)
         for failure in result.failures:
             record_full_failure(self.root, self.snapshot.archive.parent, _case_failure_detail(failure))
         event = {
@@ -666,6 +720,32 @@ class _Feedback:
         self.emit(summary)
         return result
 
+    def restore_test_run(self, target, excluded_targets):
+        if self.code_roots is None:
+            self.snapshot.restore(target)
+            return
+        current = self.snapshot.capture(excluded_targets=excluded_targets)
+        try:
+            known = set(self.state.get("test_runtime_paths", ()))
+            observed = set()
+            code = self.test_tree_paths(current, roots=self.code_roots)
+            for rel in current.keys() - known:
+                entry = current[rel]
+                old = target.get(rel)
+                if not stat.S_ISREG(entry.mode) or (old is not None and (
+                    not stat.S_ISREG(old.mode) or old.data == entry.data
+                )):
+                    continue
+                path = Path(rel)
+                if (not rel.lower().endswith(self.source_extensions) and not DeclaredOutputs._contains(path, code)
+                        and not self.snapshot.excludes_runtime_path(path, excluded_targets)):
+                    observed.add(rel)
+            if observed:
+                self.state["test_runtime_paths"] = sorted(known | observed)
+                self.pipeline._checkpoint(self.root)
+        finally:
+            self.snapshot.restore(target, current=current)
+
     @staticmethod
     def fingerprints(suite):
         by_case = defaultdict(list)
@@ -686,11 +766,12 @@ class _Feedback:
             timeout = self.timeout - round_record["isolated_seconds"]
             if timeout <= 0:
                 break
+            excluded_targets = self.snapshot.runtime_exclusions() if self.code_roots is not None else None
             started = time.monotonic()
             try:
                 replay, _ = self._execute_tests(case, timeout, started, detailed=True)
             finally:
-                self.snapshot.restore(self.target)
+                self.restore_test_run(self.target, excluded_targets)
                 round_record["isolated_seconds"] += time.monotonic() - started
             if (replay.unavailable or replay.unreported_launch or replay.collection_errors
                     or replay.cases != {case: "failed"}):
@@ -1145,9 +1226,10 @@ class _Feedback:
         return {"case": failure["case"], "fingerprint": _failure_fingerprint(failure),
                 "owner": owner, "paths": sorted(set(paths))}
 
-    def test_tree_paths(self, entries):
-        protected = dict.fromkeys(self.test_roots, True)
-        for root in self.test_roots:
+    def test_tree_paths(self, entries, *, roots=None):
+        roots = self.test_roots if roots is None else roots
+        protected = dict.fromkeys(roots, True)
+        for root in roots:
             try:
                 resolved = project_relative_path(self.root, root)
             except RuntimeError:  # A symlink loop on older Python versions.
@@ -1171,21 +1253,58 @@ class _Feedback:
 
     def scope(self, owner, protected):
         scope = self.outputs[owner]
-        if not protected:
-            return scope
         narrowed = DeclaredOutputs(self.root, ())
         narrowed.paths = scope.paths.copy()
         narrowed.excluded = scope.excluded.copy()
         for path, directory in protected.items():
             narrowed.excluded[path] = directory or narrowed.excluded.get(path, False)
+        if self.code_roots is not None and (known := self.state.get("test_runtime_paths")):
+            code = self.test_tree_paths(self.target, roots=self.code_roots)
+            excluded_targets = self.snapshot.runtime_exclusions()
+            runtime_paths = tuple(
+                rel for rel in known
+                if not self.declared[owner].matches(Path(rel)) and not scope.matches(Path(rel))
+                and not rel.lower().endswith(self.source_extensions)
+                and not DeclaredOutputs._contains(Path(rel), code)
+                and not self.snapshot.excludes_runtime_path(Path(rel), excluded_targets)
+            )
+            # Bound both the Git argv size and the number of pathspecs. Use the
+            # same set for Git capture and the snapshot-based output guard.
+            if (len(runtime_paths) <= _MAX_RUNTIME_EXCLUSION_PATHS
+                    and sum(len(os.fsencode(rel)) + 1 for rel in runtime_paths) <= _MAX_RUNTIME_EXCLUSION_BYTES):
+                narrowed.test_runtime_paths = runtime_paths
         return narrowed
+
+    def restore_runtime_writes(self, scope, before, current):
+        proposed = current.copy()
+        restored = []
+        new_parents = set()
+        for rel in scope.test_runtime_paths:
+            old, new = before.get(rel), current.get(rel)
+            if old == new or any(entry is not None and not stat.S_ISREG(entry.mode) for entry in (old, new)):
+                continue
+            parents = {parent.as_posix() for parent in Path(rel).parents if parent.parts}
+            if old is not None:
+                # Leave directory removals and replacements for the scope check.
+                if any(parent not in current or not stat.S_ISDIR(current[parent].mode) for parent in parents):
+                    continue
+                proposed[rel] = old
+            else:
+                del proposed[rel]
+                new_parents.update(parent for parent in parents - before.keys() if not scope.matches(Path(parent)))
+            restored.append(rel)
+        if restored:
+            occupied = {parent.as_posix() for rel in proposed.keys() - new_parents for parent in Path(rel).parents}
+            for rel in new_parents - occupied:
+                proposed.pop(rel, None)
+            self.snapshot.restore(proposed, current=current)
+        return proposed, restored
 
     def attempt(self, round_record, task, failures, suite, unstable, *, body=False):
         owner = task.task_id
         before = self.target
         self.snapshot.restore(before)
         protected = self.test_tree_paths(before) if body else {}
-        scope = self.scope(owner, protected)
         environment_before = round_record["environment_before"]
         case_ids = {f["case"] for f in failures}
         attempt = {
@@ -1213,6 +1332,7 @@ class _Feedback:
             returning += f" and {len(unstable)} unstable test(s)"
         self.emit(f"{returning} to {owner}")
         feedback = self.attempt_feedback(round_record, attempt, failures, unstable, claim_file)
+        scope = self.scope(owner, protected)
         reason = None
         no_output = False
         claim = None
@@ -1228,12 +1348,18 @@ class _Feedback:
                 "AI command did not produce any file changes", "empty output", "no file change proposed:",
             ))
         self.environment_dirty = self.snapshot.environment_changed(environment_before)
-        if not self.environment_dirty and (reason is None or not body and no_output):
+        evaluate = not self.environment_dirty and (reason is None or not body and no_output)
+        if evaluate or scope.test_runtime_paths:
             try:
                 proposed = self.snapshot.capture()
-                if not body and self.only_log_appends(before, proposed):
+                if scope.test_runtime_paths:
+                    proposed, restored = self.restore_runtime_writes(scope, before, proposed)
+                    if restored:
+                        attempt["restored_test_runtime_paths"] = restored
+                        attempt["restored_test_runtime_count"] = len(restored)
+                if evaluate and not body and self.only_log_appends(before, proposed):
                     claim = self.read_claim(claim_file, case_ids)
-                if reason is None and claim is None:
+                if evaluate and reason is None and claim is None:
                     reason = self.change_problem(scope, before, proposed, unstable)
                     if reason is None and body and self.test_tree_paths(proposed) != protected:
                         reason = "test-tree symbolic link targets changed"
@@ -1274,12 +1400,15 @@ class _Feedback:
         self.snapshot.restore(self.target)
         for case in unstable:
             self.pending_unstable.pop(case, None)
-        self.emit(
+        summary = (
             f"{owner}: {attempt['decision']} · {attempt['reason']} · "
             f"owner {attempt['before']} → {attempt['after'] if attempt['after'] is not None else '—'} · "
             f"suite {attempt['suite_before']} → "
             f"{attempt['suite_after'] if attempt['suite_after'] is not None else '—'}"
         )
+        if restored := attempt.get("restored_test_runtime_paths"):
+            summary += f" · restored {len(restored)} test runtime file(s): {json.dumps(restored, ensure_ascii=False)}"
+        self.emit(summary)
         if attempt["decision"] == "accepted":
             previous_target.unlink(missing_ok=True)
         return suite, dirty
@@ -1638,6 +1767,11 @@ def run_implement_test_feedback(pipeline, root, tasks, record, options) -> None:
     ))
     state["ignored"] = [f"{_STATE_ROOT}/**", *profile.tests.feedback_runtime_paths]
     state["environment_paths"] = list(profile.tests.feedback_environment_paths)
+    layout = pipeline._resolve_layout_profile(root)
+    layout_code_roots = None if not layout or not layout.source_root else (
+        layout.source_root, layout.package_root, layout.test_root, *(placement.root for placement in layout.source_placements),
+    )
     _Feedback(pipeline, root, tasks, state, options, config, adapter,
               test_roots, source_dirs or [],
-              profile.tests.assertion_hints.get("feedback_callable_assertions", ())).run(rounds)
+              profile.tests.assertion_hints.get("feedback_callable_assertions", ()),
+              source_extensions=profile.identity.file_extensions, layout_code_roots=layout_code_roots).run(rounds)

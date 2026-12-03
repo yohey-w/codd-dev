@@ -18,6 +18,7 @@ import pytest
 
 
 _UNREPORTED_LAUNCH = pytest.StashKey[Path]()
+_SELECTED_PROBE = pytest.StashKey["_Probe"]()
 _ENVIRONMENT_ERRNOS = {
     errno.EACCES, errno.EPERM, errno.ECONNREFUSED, errno.ECONNRESET,
     errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EADDRINUSE,
@@ -75,13 +76,24 @@ def pytest_load_initial_conftests(early_config):
         pass
 
 
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
+def pytest_cmdline_main(config):
+    # Parsed args are available here, before even tryfirst configure hooks.
+    if os.environ["CODD_TEST_FEEDBACK_CASE"]:
+        probe = _Probe()
+        probe.select_case(config)
+        config.stash[_SELECTED_PROBE] = probe
+    yield
+
+
 def pytest_configure(config):
     # Assertion rewriting also uses this setting in the exception message.
     # Change it only when replaying a case for evidence. Pytest has no scalar ini setter.
     if (os.environ.get("CODD_TEST_FEEDBACK_DETAILED") == "1"
             and config.get_verbosity(pytest.Config.VERBOSITY_ASSERTIONS) < 2):
         config._inicache["verbosity_assertions"] = "2"
-    config.pluginmanager.register(_Probe(), "codd-feedback-observer")
+    probe = config.stash.get(_SELECTED_PROBE, None)
+    config.pluginmanager.register(probe or _Probe(), "codd-feedback-observer")
 
 
 def _exception_children(exc):
@@ -130,10 +142,7 @@ class _Probe:
         self.environment = []
         self.collection_errors = {}
 
-    def pytest_sessionstart(self, session):
-        if not self.selected:
-            return
-        config = session.config
+    def select_case(self, config):
         filename, _, selection = self.selected.partition("::")
         target = (self.root / filename).resolve()
         cwd = config.invocation_params.dir
@@ -146,8 +155,13 @@ class _Probe:
                 continue
             if target == requested or requested.is_dir() and target.is_relative_to(requested):
                 config.args[:] = [f"{target}::{selection}"]
-                return
-        self.bypassed = True
+                return True
+        return False
+
+    def pytest_sessionstart(self, session):
+        if self.selected:
+            # Project hooks can rewrite collection arguments after cmdline_main.
+            self.bypassed = not self.select_case(session.config)
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_collection(self, session):
