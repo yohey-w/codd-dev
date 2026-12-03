@@ -949,3 +949,28 @@ def test_dependency_artifact_prompt_limit_also_sets_the_budget_left_for_distant_
     [(_called, prompt)] = project.calls
     assert f"--- BEGIN DEPENDENCY ARTIFACT {near} ---\n{near_body}" in prompt
     assert (far_body in prompt) == shown_in_full
+
+
+@pytest.mark.parametrize("role", ["normal", "one-shot"], ids=["disk", "one-shot"])
+@pytest.mark.parametrize(
+    ("output", "expected", "writes_tests"),
+    [
+        pytest.param("tests/test_unit.py", [], True, id="test-output"),
+        pytest.param("src", ["src/test_unit.py"], True, id="declared-colocated-test"),
+        pytest.param(OUTPUT, [], False, id="source-only"),
+    ],
+)
+def test_deterministic_test_guidance_follows_delivery_and_scope(project, role, output, expected, writes_tests):
+    destination = expected[0] if expected else output
+    response = f"=== FILE: {destination} ===\nvalue = 2\n"
+    project.configure(normal=[response], **{"one-shot": [response]})
+    command = f"{project.command} normal" if role == "normal" else None
+    spec = ImplementSpec(DESIGN, [output], expected_outputs=expected)
+
+    Implementer(project.root, ai_command=command, use_derived_steps=False).run_implement(spec)
+
+    [(called, prompt)] = project.calls
+    assert called == role
+    assert ("Write the output files to disk." in prompt) == (role == "normal")
+    for heading in ("Deterministic tests:", "Independent test cases:"):
+        assert prompt.splitlines().count(heading) == int(writes_tests)

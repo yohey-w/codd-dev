@@ -3696,6 +3696,20 @@ def _test_writing_guidance() -> str:
         "before the effect appears. Keep the direct assertion and put the wait before it. "
         "Waiting for a response, request completion, or an action to return does not wait for "
         "the expected state.\n\n"
+        "Deterministic tests:\n"
+        "- The same implementation must yield the same verdict on every run. Incidental ordering, "
+        "overlap, or delays between concurrent operations must never fail a correct implementation.\n"
+        "- When the design requires overlap, synchronize the operations. For example, confirm that "
+        "the other operation is in progress before starting the measured operation and keep it active "
+        "as required. If overlap cannot be established, retry the run or report a test setup failure.\n"
+        "- Compare timestamps only on the same clock and only for events whose relative order the design specifies.\n\n"
+        "Independent test cases:\n"
+        "- When independent checks share expensive setup, run it once (e.g. using a module- or "
+        "session-scoped fixture). Give each check its own test case (e.g. a parameterized case or "
+        "a separately counted subtest) so each failure can be reported, counted, and fixed separately.\n"
+        "- Do not aggregate independent violations into a list checked by one assertion.\n"
+        "- Keep all design-specified setup conditions. Each check that would fail in the combined test "
+        "must still fail in its own case.\n\n"
     )
 
 
