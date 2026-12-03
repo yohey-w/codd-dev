@@ -972,5 +972,9 @@ def test_deterministic_test_guidance_follows_delivery_and_scope(project, role, o
     [(called, prompt)] = project.calls
     assert called == role
     assert ("Write the output files to disk." in prompt) == (role == "normal")
-    for heading in ("Deterministic tests:", "Independent test cases:"):
-        assert prompt.splitlines().count(heading) == int(writes_tests)
+    assert prompt.splitlines().count("Deterministic tests:") == int(writes_tests)
+    for rule in (
+        "the test must fail as a setup error; it must never pass, skip, or drop the measurement.",
+        "real failure. Do not retry it, discard it, or average it away.",
+    ):
+        assert (rule in " ".join(prompt.split())) == writes_tests
