@@ -3696,6 +3696,18 @@ def _test_writing_guidance() -> str:
         "before the effect appears. Keep the direct assertion and put the wait before it. "
         "Waiting for a response, request completion, or an action to return does not wait for "
         "the expected state.\n\n"
+        "Deterministic tests:\n"
+        "- A check must not depend on incidental scheduling between concurrent operations: which one "
+        "starts first, whether two happen to overlap, or how long a wait happens to take. Such a check "
+        "can fail a correct implementation.\n"
+        "- When the design requires an operation to run while another is in progress, synchronize "
+        "them: start the other operation, confirm that it is in progress, then start the measured "
+        "operation, and keep the other one active as required. Only this setup step may be retried. "
+        "If the required condition still cannot be established, the test must fail as a setup error; "
+        "it must never pass, skip, or drop the measurement.\n"
+        "- A measurement taken under the design's conditions that violates the design's limit is a "
+        "real failure. Do not retry it, discard it, or average it away.\n"
+        "- Compare timestamps only on the same clock and only for events whose relative order the design specifies.\n\n"
     )
 
 
