@@ -82,6 +82,7 @@ class DeclaredOutputs:
         self.root = root
         self.paths: dict[Path, bool] = {}
         self.excluded: dict[Path, bool] = {}
+        self.test_runtime_paths: tuple[str, ...] = ()
         for raw in outputs:
             name = raw.strip().replace("\\", "/")
             path = Path(name)
@@ -289,11 +290,12 @@ class _Snapshot:
                 for info in archive.infolist()
             }
 
-    def restore(self, before: dict[str, _Entry]) -> None:
+    def restore(self, before: dict[str, _Entry], *, current: dict[str, _Entry] | None = None) -> None:
         # Older rollback archives may still include repository metadata.
         before = {name: entry for name, entry in before.items()
                   if not _VERSION_CONTROL_METADATA.intersection(Path(name).parts)}
-        current = self.capture()
+        if current is None:
+            current = self.capture()
         removed_directories = set()
         for rel, entry in sorted(current.items()):
             original = before.get(rel)
@@ -384,6 +386,7 @@ class _Suite:
     output: str = ""
     run_label: str = ""
     unreported_launch: bool = False
+    note: str | None = None
 
 
 def _writes(before, after):
@@ -459,7 +462,7 @@ def _captured_test_output(*streams: str | bytes | None) -> str:
 
 class _Feedback:
     def __init__(self, pipeline, root, tasks, state, options, config, adapter, test_roots, sources,
-                 callable_assertions):
+                 callable_assertions, *, source_extensions=()):
         self.pipeline = pipeline
         self.root = root
         self.tasks = tasks
@@ -474,6 +477,8 @@ class _Feedback:
         self.adapter = adapter
         self.test_roots = test_roots
         self.sources = sources
+        self.code_roots = (*test_roots, *(Path(path) for path in sources))
+        self.source_extensions = tuple(extension.lower() for extension in source_extensions)
         self.callable_assertions = callable_assertions
         self.snapshot = _Snapshot(root, tuple(state["ignored"]), state["environment_paths"])
         self.target: dict[str, _Entry] = {}
@@ -599,10 +604,15 @@ class _Feedback:
                         raise
                 output = _captured_test_output(out, err)
                 output_tail = _command_output_tail(strip_ansi(out), strip_ansi(err))
-                cases, failures, unavailable, collection_errors = self.adapter.read(
-                    scratch, process.returncode, output_tail,
-                )
-                result = _Suite(cases, failures, unavailable, collection_errors=collection_errors, output=output)
+                note = None
+                read_selected = getattr(self.adapter, "read_selected", None)
+                if case and read_selected is not None:
+                    observed, note = read_selected(scratch, process.returncode, output_tail, case)
+                else:
+                    observed = self.adapter.read(scratch, process.returncode, output_tail)
+                cases, failures, unavailable, collection_errors = observed
+                result = _Suite(cases, failures, unavailable, collection_errors=collection_errors,
+                                output=output, note=note)
                 if has_unreported_launch := getattr(self.adapter, "has_unreported_launch", None):
                     result.unreported_launch = has_unreported_launch(scratch)
         except subprocess.TimeoutExpired as exc:
@@ -630,7 +640,7 @@ class _Feedback:
         if purpose == "isolate":
             round_record["isolated_seconds"] += time.monotonic() - started
         # Resolve ownership against the artifacts used to start this run.
-        self.snapshot.restore(target)
+        self.restore_test_run(target)
         for failure in result.failures:
             record_full_failure(self.root, self.snapshot.archive.parent, _case_failure_detail(failure))
         event = {
@@ -663,8 +673,29 @@ class _Feedback:
             summary += f" · {event['unavailable']}"
         if result.collection_errors:
             summary += f" · collection failed in {', '.join(result.collection_errors)}"
+        if result.note and not result.unavailable:
+            event["note"] = result.note
+            summary += f" · {result.note}"
         self.emit(summary)
         return result
+
+    def restore_test_run(self, target):
+        current = self.snapshot.capture()
+        try:
+            known = set(self.state.get("test_runtime_paths", ()))
+            code = self.test_tree_paths(current, roots=self.code_roots)
+            for rel, entry in current.items():
+                old = target.get(rel)
+                if not stat.S_ISREG(entry.mode) or (old is not None and (
+                    not stat.S_ISREG(old.mode) or old.data == entry.data
+                )):
+                    continue
+                if not rel.lower().endswith(self.source_extensions) and not DeclaredOutputs._contains(Path(rel), code):
+                    known.add(rel)
+            if known:
+                self.state["test_runtime_paths"] = sorted(known)
+        finally:
+            self.snapshot.restore(target, current=current)
 
     @staticmethod
     def fingerprints(suite):
@@ -690,8 +721,10 @@ class _Feedback:
             try:
                 replay, _ = self._execute_tests(case, timeout, started, detailed=True)
             finally:
-                self.snapshot.restore(self.target)
+                self.restore_test_run(self.target)
                 round_record["isolated_seconds"] += time.monotonic() - started
+            if replay.note and not replay.unavailable:
+                self.emit(f"evidence replay [{case}]: {replay.note}")
             if (replay.unavailable or replay.unreported_launch or replay.collection_errors
                     or replay.cases != {case: "failed"}):
                 continue
@@ -1145,9 +1178,10 @@ class _Feedback:
         return {"case": failure["case"], "fingerprint": _failure_fingerprint(failure),
                 "owner": owner, "paths": sorted(set(paths))}
 
-    def test_tree_paths(self, entries):
-        protected = dict.fromkeys(self.test_roots, True)
-        for root in self.test_roots:
+    def test_tree_paths(self, entries, *, roots=None):
+        roots = self.test_roots if roots is None else roots
+        protected = dict.fromkeys(roots, True)
+        for root in roots:
             try:
                 resolved = project_relative_path(self.root, root)
             except RuntimeError:  # A symlink loop on older Python versions.
@@ -1171,21 +1205,50 @@ class _Feedback:
 
     def scope(self, owner, protected):
         scope = self.outputs[owner]
-        if not protected:
-            return scope
         narrowed = DeclaredOutputs(self.root, ())
         narrowed.paths = scope.paths.copy()
         narrowed.excluded = scope.excluded.copy()
         for path, directory in protected.items():
             narrowed.excluded[path] = directory or narrowed.excluded.get(path, False)
+        if known := self.state.get("test_runtime_paths"):
+            code = self.test_tree_paths(self.target, roots=self.code_roots)
+            narrowed.test_runtime_paths = tuple(
+                rel for rel in known
+                if not self.declared[owner].matches(Path(rel)) and not scope.matches(Path(rel))
+                and not DeclaredOutputs._contains(Path(rel), code)
+            )
         return narrowed
+
+    def restore_runtime_writes(self, scope, before, current):
+        proposed = current.copy()
+        restored = []
+        new_parents = set()
+        for rel in scope.test_runtime_paths:
+            old, new = before.get(rel), current.get(rel)
+            if old == new or any(entry is not None and not stat.S_ISREG(entry.mode) for entry in (old, new)):
+                continue
+            parents = {parent.as_posix() for parent in Path(rel).parents if parent.parts}
+            if old is not None:
+                # Leave directory removals and replacements for the scope check.
+                if any(parent not in current or not stat.S_ISDIR(current[parent].mode) for parent in parents):
+                    continue
+                proposed[rel] = old
+            else:
+                del proposed[rel]
+                new_parents.update(parent for parent in parents - before.keys() if not scope.matches(Path(parent)))
+            restored.append(rel)
+        if restored:
+            occupied = {parent.as_posix() for rel in proposed.keys() - new_parents for parent in Path(rel).parents}
+            for rel in new_parents - occupied:
+                proposed.pop(rel, None)
+            self.snapshot.restore(proposed, current=current)
+        return proposed, restored
 
     def attempt(self, round_record, task, failures, suite, unstable, *, body=False):
         owner = task.task_id
         before = self.target
         self.snapshot.restore(before)
         protected = self.test_tree_paths(before) if body else {}
-        scope = self.scope(owner, protected)
         environment_before = round_record["environment_before"]
         case_ids = {f["case"] for f in failures}
         attempt = {
@@ -1213,6 +1276,7 @@ class _Feedback:
             returning += f" and {len(unstable)} unstable test(s)"
         self.emit(f"{returning} to {owner}")
         feedback = self.attempt_feedback(round_record, attempt, failures, unstable, claim_file)
+        scope = self.scope(owner, protected)
         reason = None
         no_output = False
         claim = None
@@ -1228,12 +1292,18 @@ class _Feedback:
                 "AI command did not produce any file changes", "empty output", "no file change proposed:",
             ))
         self.environment_dirty = self.snapshot.environment_changed(environment_before)
-        if not self.environment_dirty and (reason is None or not body and no_output):
+        evaluate = not self.environment_dirty and (reason is None or not body and no_output)
+        if evaluate or scope.test_runtime_paths:
             try:
                 proposed = self.snapshot.capture()
-                if not body and self.only_log_appends(before, proposed):
+                if scope.test_runtime_paths:
+                    proposed, restored = self.restore_runtime_writes(scope, before, proposed)
+                    if restored:
+                        attempt["restored_test_runtime_paths"] = restored
+                        attempt["restored_test_runtime_count"] = len(restored)
+                if evaluate and not body and self.only_log_appends(before, proposed):
                     claim = self.read_claim(claim_file, case_ids)
-                if reason is None and claim is None:
+                if evaluate and reason is None and claim is None:
                     reason = self.change_problem(scope, before, proposed, unstable)
                     if reason is None and body and self.test_tree_paths(proposed) != protected:
                         reason = "test-tree symbolic link targets changed"
@@ -1274,12 +1344,15 @@ class _Feedback:
         self.snapshot.restore(self.target)
         for case in unstable:
             self.pending_unstable.pop(case, None)
-        self.emit(
+        summary = (
             f"{owner}: {attempt['decision']} · {attempt['reason']} · "
             f"owner {attempt['before']} → {attempt['after'] if attempt['after'] is not None else '—'} · "
             f"suite {attempt['suite_before']} → "
             f"{attempt['suite_after'] if attempt['suite_after'] is not None else '—'}"
         )
+        if restored := attempt.get("restored_test_runtime_paths"):
+            summary += f" · restored {len(restored)} test runtime file(s): {json.dumps(restored, ensure_ascii=False)}"
+        self.emit(summary)
         if attempt["decision"] == "accepted":
             previous_target.unlink(missing_ok=True)
         return suite, dirty
@@ -1640,4 +1713,5 @@ def run_implement_test_feedback(pipeline, root, tasks, record, options) -> None:
     state["environment_paths"] = list(profile.tests.feedback_environment_paths)
     _Feedback(pipeline, root, tasks, state, options, config, adapter,
               test_roots, source_dirs or [],
-              profile.tests.assertion_hints.get("feedback_callable_assertions", ())).run(rounds)
+              profile.tests.assertion_hints.get("feedback_callable_assertions", ()),
+              source_extensions=profile.identity.file_extensions).run(rounds)

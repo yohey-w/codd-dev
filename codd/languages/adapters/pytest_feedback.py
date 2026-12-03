@@ -82,6 +82,13 @@ class PytestFeedbackAdapter:
     def read(
         self, scratch: Path, returncode: int, output: str,
     ) -> tuple[dict[str, str], list[dict], str | None, dict[str, str]]:
+        result, _ = self._read(scratch, returncode, output)
+        return result
+
+    def read_selected(self, scratch: Path, returncode: int, output: str, case: str):
+        return self._read(scratch, returncode, output, selected=case)
+
+    def _read(self, scratch: Path, returncode: int, output: str, *, selected: str | None = None):
         try:
             reports = [
                 json.loads(path.read_text(encoding="utf-8"))
@@ -94,7 +101,7 @@ class PytestFeedbackAdapter:
                 126: "permission denied starting the test command",
                 127: "test executable unavailable",
             }.get(returncode, "test command did not produce a case-level report")
-            return {}, [], f"{reason}\n{output}".rstrip(), {}
+            return ({}, [], f"{reason}\n{output}".rstrip(), {}), None
 
         cases = {}
         failures = []
@@ -118,13 +125,19 @@ class PytestFeedbackAdapter:
                 )
         failures = [failure for failure in failures if failure["file"] not in collection_errors]
         completed = returncode in (0, 1, 5) or returncode == 2 and collection_interrupted
-        if unavailable:
-            return cases, failures, unavailable, collection_errors
-        if f'Error importing plugin "{_PROBE.stem}"' in output:
-            unavailable = f"test command could not load the feedback probe\n{output}"
-        elif not completed or (returncode == 1 and not (failures or collection_errors)):
-            unavailable = f"test command could not complete (exit {returncode})\n{output}"
-        return cases, failures, unavailable, collection_errors
+        note = None
+        if not unavailable:
+            if f'Error importing plugin "{_PROBE.stem}"' in output:
+                unavailable = f"test command could not load the feedback probe\n{output}"
+            elif returncode == 1 and not (failures or collection_errors):
+                if (selected is not None and cases.keys() == {selected} and cases[selected] != "failed"
+                        and not self.has_unreported_launch(scratch)):
+                    note = "session reported failure without a failing case; judged by the selected case"
+                else:
+                    unavailable = f"test command could not complete (exit {returncode})\n{output}"
+            elif not completed:
+                unavailable = f"test command could not complete (exit {returncode})\n{output}"
+        return (cases, failures, unavailable, collection_errors), note
 
     def test_metrics(
         self, path: str, content: bytes, *, callable_assertions: Collection[str],
