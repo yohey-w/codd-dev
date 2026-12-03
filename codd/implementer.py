@@ -17,7 +17,7 @@ import warnings
 from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Iterator
 
 import codd.generator as generator_module
-from codd.ai_invoke import FILE_BLOCK_RE, FileCaptureExclusions, _CapturedFileOutput, file_block_paths
+from codd.ai_invoke import FILE_BLOCK_RE, _CapturedFileOutput, file_block_paths
 from codd.ai_usage import note_implement_routing, usage_session
 from codd.discovery import (
     DEFAULT_IGNORED_DIRS,
@@ -1304,7 +1304,6 @@ class Implementer:
                     prompt = prompt[:prefix_length + start] + replacement + prompt[prefix_length + end:]
         invocation_options: dict[str, Any] = {}
         write_options: dict[str, Any] = {}
-        capture_exclusions = None
         if self._single_attempt:
             from codd.greenfield.implement_test_feedback import STATE_DIRECTORY, DeclaredOutputs
 
@@ -1313,10 +1312,9 @@ class Implementer:
             )
             # Leave observed runtime products on disk for the feedback snapshot
             # to restore and record. Explicit file blocks still go through the guard.
-            capture_exclusions = FileCaptureExclusions((STATE_DIRECTORY,), scope.test_runtime_paths)
             invocation_options = {
                 "recover": False,
-                "file_capture_exclusions": capture_exclusions,
+                "file_capture_exclusions": (STATE_DIRECTORY, *scope.test_runtime_paths),
             }
             write_options["strict_outputs"] = scope
 
@@ -1351,9 +1349,6 @@ class Implementer:
                 raw_output = ""
             else:
                 raise NoUsableGeneratedFiles(str(exc)) from exc
-        finally:
-            if capture_exclusions is not None:
-                scope.test_runtime_paths = capture_exclusions.optional
 
         if skip_generation and not raw_output.strip():
             return []

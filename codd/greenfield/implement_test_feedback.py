@@ -55,6 +55,8 @@ _UNSTABLE_ASSERTIONS_REASON = "unstable test assertions changed"
 _STATE_ROOT = Path(".codd")
 STATE_DIRECTORY = f"{_STATE_ROOT}/implement-test-feedback"
 _ARCHIVE = f"{STATE_DIRECTORY}/rollback.zip"
+_MAX_RUNTIME_EXCLUSION_PATHS = 200
+_MAX_RUNTIME_EXCLUSION_BYTES = 16 * 1024
 _ADVICE = (
     "The design documents and their verifiable behaviors are the acceptance criteria. "
     "Do not rewrite expectations to match observed behavior. If the cause is outside your "
@@ -1259,13 +1261,18 @@ class _Feedback:
         if self.code_roots is not None and (known := self.state.get("test_runtime_paths")):
             code = self.test_tree_paths(self.target, roots=self.code_roots)
             excluded_targets = self.snapshot.runtime_exclusions()
-            narrowed.test_runtime_paths = tuple(
+            runtime_paths = tuple(
                 rel for rel in known
                 if not self.declared[owner].matches(Path(rel)) and not scope.matches(Path(rel))
                 and not rel.lower().endswith(self.source_extensions)
                 and not DeclaredOutputs._contains(Path(rel), code)
                 and not self.snapshot.excludes_runtime_path(Path(rel), excluded_targets)
             )
+            # Bound both the Git argv size and the number of pathspecs. Use the
+            # same set for Git capture and the snapshot-based output guard.
+            if (len(runtime_paths) <= _MAX_RUNTIME_EXCLUSION_PATHS
+                    and sum(len(os.fsencode(rel)) + 1 for rel in runtime_paths) <= _MAX_RUNTIME_EXCLUSION_BYTES):
+                narrowed.test_runtime_paths = runtime_paths
         return narrowed
 
     def restore_runtime_writes(self, scope, before, current):

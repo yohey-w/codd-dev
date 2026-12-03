@@ -52,7 +52,6 @@ import sys
 import tempfile
 import time
 from contextvars import ContextVar
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -111,15 +110,6 @@ AI_TIMEOUT_ENV = "CODD_AI_TIMEOUT_SECONDS"
 AiInvoke = Callable[[str], str]
 
 FileCaptureFallback = Callable[[str], str | None]
-
-
-@dataclass
-class FileCaptureExclusions:
-    """Project-relative exclusions, with optional ones cleared on fallback."""
-
-    required: tuple[str, ...]
-    optional: tuple[str, ...]
-
 
 # The implement/generate file-output contract a text-in/text-out CLI emits on
 # stdout: one ``=== FILE: <path> ===`` header per generated file. Kept local
@@ -371,7 +361,7 @@ class _CapturedFileOutput(str):
 def invoke_file_writing_agent(
     command: list[str], prompt: str, project_root: Path,
     *, env: Mapping[str, str] | None = None, timeout: float | None = None,
-    file_capture_exclusions: FileCaptureExclusions | None = None,
+    file_capture_exclusions: tuple[str, ...] = (),
     file_capture_fallback: FileCaptureFallback | None = None,
 ) -> str:
     """Invoke an AI agent that writes files directly, capture changes as === FILE: === blocks.
@@ -395,50 +385,14 @@ def invoke_file_writing_agent(
     if preserve_appendix:
         # Keep Git cleanup from obscuring a direct write to the appendix.
         exclusions.append(f":(literal,exclude){PROVISIONAL_DECISIONS_PATH.as_posix()}")
-    if file_capture_exclusions is not None:
-        exclusions.extend(f":(literal,exclude){path}" for path in file_capture_exclusions.required)
+    exclusions.extend(f":(literal,exclude){path}" for path in file_capture_exclusions)
     project_paths = (
         ["--", ".", *exclusions] if relative_log is not None or preserve_appendix or file_capture_exclusions else []
     )
     checkout_paths = project_paths or ["--", "."]
     # Stage the repository-wide baseline even when cwd is a subdirectory.
     repo_paths = ["--", ":/", *exclusions] if exclusions else []
-    runtime_paths = frozenset()
-    pathspec_options = ["--pathspec-from-file=-", "--pathspec-file-nul"]
-    excluded_pathspecs = b""
-    if file_capture_exclusions is not None and file_capture_exclusions.optional:
-        # diff and ls-files cannot take pathspecs from stdin. Use it for add
-        # and checkout, and filter their listings below using the same paths.
-        help_output = subprocess.run(["git", "checkout", "-h"], cwd=cwd, capture_output=True)
-        help_text = help_output.stdout + help_output.stderr
-        if b"pathspec-from-file" in help_text and b"pathspec-file-nul" in help_text:
-            runtime_paths = frozenset(file_capture_exclusions.optional)
-            patterns = (*exclusions, *(f":(literal,exclude){path}" for path in sorted(runtime_paths)))
-            excluded_pathspecs = b"".join(os.fsencode(pattern) + b"\0" for pattern in patterns)
-            staged = subprocess.run(
-                ["git", "add", "-A", *pathspec_options], cwd=cwd, capture_output=True,
-                input=b":/\0" + excluded_pathspecs,
-            )
-            if staged.returncode:
-                runtime_paths = frozenset()
-        if not runtime_paths:
-            # Keep the strict scope check for these files when Git cannot
-            # exclude them. The feedback snapshot must use the same scope.
-            file_capture_exclusions.optional = ()
-    if not runtime_paths:
-        subprocess.run(["git", "add", "-A", *repo_paths], cwd=cwd, capture_output=True)
-
-    def checkout_baseline():
-        if runtime_paths:
-            restored = subprocess.run(
-                ["git", "checkout", *pathspec_options], cwd=cwd, capture_output=True,
-                input=b".\0" + excluded_pathspecs,
-            )
-            if restored.returncode:
-                subprocess.run(["git", "reset", "--quiet"], cwd=cwd, capture_output=True)
-                raise ValueError("could not restore Git capture baseline: " + os.fsdecode(restored.stderr).strip())
-        else:
-            subprocess.run(["git", "checkout", *checkout_paths], cwd=cwd, capture_output=True)
+    subprocess.run(["git", "add", "-A", *repo_paths], cwd=cwd, capture_output=True)
 
     try:
         result = subprocess.run(
@@ -476,30 +430,17 @@ def invoke_file_writing_agent(
     git_config = f"{git_config} 'core.quotepath=false'".lstrip()
     list_env["GIT_CONFIG_PARAMETERS"] = git_config
     diff_env = {**list_env, "GIT_CONFIG_PARAMETERS": f"{git_config} 'diff.relative=true'"}
-    name_format = ["-z"] if runtime_paths else []
-    diff = subprocess.run(
-        ["git", "diff", "--name-only", *name_format, *repo_paths],
+    diff_out = subprocess.run(
+        ["git", "diff", "--name-only", *repo_paths],
         cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", env=diff_env,
-    )
-    untracked = subprocess.run(
-        ["git", "ls-files", "--others", "--exclude-standard", *name_format, *project_paths],
+    ).stdout.strip()
+    untracked_out = subprocess.run(
+        ["git", "ls-files", "--others", "--exclude-standard", *project_paths],
         cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", env=list_env,
-    )
+    ).stdout.strip()
 
-    def captured_names(listing):
-        if not runtime_paths:
-            return listing.stdout.strip().splitlines()
-        if listing.returncode:
-            subprocess.run(["git", "reset", "--quiet"], cwd=cwd, capture_output=True)
-            raise ValueError("could not list Git capture paths: " + listing.stderr.strip())
-        return [
-            name for name in listing.stdout.split("\0")
-            if name and name not in runtime_paths
-            and not any(parent.as_posix() in runtime_paths for parent in Path(name).parents)
-        ]
-
-    changed_files = captured_names(diff)
-    new_files = captured_names(untracked)
+    changed_files = diff_out.splitlines() if diff_out else []
+    new_files = untracked_out.splitlines() if untracked_out else []
     all_files = sorted(set(changed_files + new_files))
 
     if not all_files:
@@ -547,7 +488,7 @@ def invoke_file_writing_agent(
         # to the staged baseline (same cleanup as the success branch below)
         # BEFORE raising, so an implement-level retry starts from a clean tree
         # rather than inheriting the agent's half-written artifacts.
-        checkout_baseline()
+        subprocess.run(["git", "checkout", *checkout_paths], cwd=cwd, capture_output=True)
         for f in new_files:
             fp = project_root / f
             if fp.is_file():
@@ -557,7 +498,7 @@ def invoke_file_writing_agent(
         raise ValueError("AI command did not produce any readable file changes")
 
     # Revert: restore tracked files from index, remove agent-created files
-    checkout_baseline()
+    subprocess.run(["git", "checkout", *checkout_paths], cwd=cwd, capture_output=True)
     for f in new_files:
         fp = project_root / f
         if fp.is_file():
@@ -592,7 +533,7 @@ def _invoke_subprocess(
     ai_command: str, prompt: str, *, project_root: Path | None = None,
     env: Mapping[str, str] | None = None, timeout: float | None = None,
     working_directory: Path | None = None,
-    file_capture_exclusions: FileCaptureExclusions | None = None,
+    file_capture_exclusions: tuple[str, ...] = (),
     file_capture_fallback: FileCaptureFallback | None = None,
 ) -> str:
     """Single-attempt subprocess invocation (the historical generator path).
@@ -949,7 +890,7 @@ def invoke_ai(
     config: Mapping[str, Any] | None = None,
     stage: str | None = None,
     recover: bool = True,
-    file_capture_exclusions: FileCaptureExclusions | None = None,
+    file_capture_exclusions: tuple[str, ...] = (),
     file_capture_fallback: FileCaptureFallback | None = None,
 ) -> str:
     """Invoke the AI CLI through the one unified path.
@@ -980,8 +921,8 @@ def invoke_ai(
         stage: Optional usage label; otherwise the Click subcommand path or empty.
         recover: Enable transport retries, output-ceiling recovery and a fallback
             after an App Server invocation fails.
-        file_capture_exclusions: Project-relative files excluded from staging
-            and capture. Optional exclusions are cleared if Git cannot use them.
+        file_capture_exclusions: Project-relative harness files excluded from
+            staging and capture by the file-writing command path.
         file_capture_fallback: Optional stdout handler when Git finds no
             changes and stdout has no FILE headers. Return None to keep the
             usual no-file-changes error.

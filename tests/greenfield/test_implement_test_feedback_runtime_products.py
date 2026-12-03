@@ -5,6 +5,7 @@ import os
 import shlex
 import subprocess
 import sys
+import venv
 from dataclasses import replace
 from pathlib import Path
 
@@ -208,7 +209,7 @@ def _file_writer(pipeline, root, monkeypatch):
     monkeypatch.setattr(pipeline, "_reimplement_tasks", with_capture)
 
 
-def _runtime_project(project_factory, product, fixes):
+def _runtime_project(project_factory, product, fixes, *, content="written by tests"):
     producer = "checks/test_writer.py"
     tests = f"""\
 from pathlib import Path
@@ -216,7 +217,7 @@ from pathlib import Path
 def test_write_evidence():
     product = Path({product!r})
     product.parent.mkdir(parents=True, exist_ok=True)
-    product.write_text('written by tests', encoding='utf-8')
+    product.write_text({content!r}, encoding='utf-8')
     assert product.is_file()
 """
     return project_factory(
@@ -492,44 +493,138 @@ def test_y14_saved_path_with_linked_parent_is_not_exempt(tmp_path):
     assert runner.scope("case", {}).test_runtime_paths == ("artifacts/other.json",)
 
 
-@pytest.mark.parametrize("fallback", [False, True])
-def test_y15_large_runtime_set_allows_owner_to_start(project_factory, monkeypatch, fallback):
+@pytest.mark.parametrize("limit", ["count", "bytes"])
+def test_y15_oversized_runtime_set_keeps_owner_start_and_rejects_outside_write(
+    project_factory, monkeypatch, limit,
+):
     fixed = "# codd: covers vb=VB-observe\n" + FIXED
     product = "artifacts/evidence [1].json"
-    pipeline, root, _, _ = _runtime_project(
+    pipeline, root, trace, _ = _runtime_project(
         project_factory, product, {"direct": {TEST_FILE: fixed, product: "owner wrote evidence"}},
     )
     _write(root, product, "baseline")
     _file_writer(pipeline, root, monkeypatch)
-    directory = "/".join(("artifacts", *("s" * 240 for _ in range(5))))
-    known = [product, *(f"{directory}/{number:06d}.json" for number in range(1728))]
+    if limit == "count":
+        known = [product, *(f"a/{number:03d}" for number in range(1728))]
+    else:
+        directory = "/".join(("artifacts", *("é" * 120 for _ in range(5))))
+        known = [product, *(f"{directory}/{number:02d}.json" for number in range(16))]
     prepare = engine._Feedback.prepare
+    invoke = ai_invoke.invoke_file_writing_agent
+    exclusions = []
 
     def prepare_with_saved_paths(runner, record):
         runner.state["test_runtime_paths"] = known
         return prepare(runner, record)
 
+    def record_exclusions(*args, **kwargs):
+        exclusions.append(kwargs["file_capture_exclusions"])
+        return invoke(*args, **kwargs)
+
     monkeypatch.setattr(engine._Feedback, "prepare", prepare_with_saved_paths)
-    if fallback:
-        run = subprocess.run
-
-        def unsupported_pathspec(command, *args, **kwargs):
-            if command[:2] == ["git", "add"] and "--pathspec-from-file=-" in command:
-                return subprocess.CompletedProcess(command, 129, b"", b"unknown option")
-            return run(command, *args, **kwargs)
-
-        monkeypatch.setattr(subprocess, "run", unsupported_pathspec)
+    monkeypatch.setattr(ai_invoke, "invoke_file_writing_agent", record_exclusions)
 
     pipeline.run(root)
 
     [attempt] = feedback(root)["rounds"][0]["attempts"]
-    if fallback:
-        assert attempt["decision"] == "rejected"
-        assert "write outside declared outputs:" in attempt["reason"] and product in attempt["reason"]
-        assert "restored_test_runtime_paths" not in attempt
+    assert exclusions == [(engine.STATE_DIRECTORY,)]
+    assert trace.read_text(encoding="utf-8").splitlines().count("feedback case") == 1
+    assert attempt["decision"] == "rejected"
+    assert "write outside declared outputs:" in attempt["reason"] and product in attempt["reason"]
+    assert "restored_test_runtime_paths" not in attempt
+
+
+def test_y16_venv_with_internal_links_still_restores_artifact(project_factory, monkeypatch):
+    baseline = '{"baseline": true}'
+    fixed = "# codd: covers vb=VB-observe\n" + FIXED
+    pipeline, root, _, messages = _runtime_project(
+        project_factory, EVIDENCE, {"direct": {TEST_FILE: fixed, EVIDENCE: '{"owner": true}'}},
+        content='{"test": true}',
+    )
+    _write(root, EVIDENCE, baseline)
+    _write(root, ".gitignore", ".venv/\n.codd/\n")
+    venv.EnvBuilder(symlinks=True).create(root / ".venv")
+    executable_link = root / ".venv/bin/python3"
+    assert (root / ".venv").is_dir() and not (root / ".venv").is_symlink()
+    assert executable_link.is_symlink() and executable_link.is_file()
+    _file_writer(pipeline, root, monkeypatch)
+    verify, before_verify = pipeline.verify_runner, []
+
+    def record_before_verify(project_root, **kwargs):
+        before_verify.append((project_root / EVIDENCE).read_text(encoding="utf-8"))
+        return verify(project_root, **kwargs)
+
+    pipeline.verify_runner = record_before_verify
+
+    result = pipeline.run(root)
+
+    state = feedback(root)
+    [attempt] = state["rounds"][0]["attempts"]
+    assert attempt["decision"] == "accepted", attempt["reason"]
+    assert state["test_runtime_paths"] == [EVIDENCE]
+    assert attempt["restored_test_runtime_paths"] == [EVIDENCE]
+    assert before_verify == [baseline]
+    assert any(f'restored 1 test runtime file(s): ["{EVIDENCE}"]' in line for line in messages)
+    assert executable_link.is_symlink() and executable_link.is_file()
+    assert result.status == "success", result.error
+
+
+@pytest.mark.parametrize("recipient", ["test", "body"])
+def test_y17_accepted_owner_fix_cannot_keep_observed_outside_writes(project_factory, monkeypatch, recipient):
+    linked = "support_data/observation.json"
+    ordinary = "notes/review.json"
+    outside = {path: '{"owner": true}' for path in (linked, ordinary)}
+    if recipient == "test":
+        fixed = "# codd: covers vb=VB-observe\n" + FIXED
+        pipeline, root, _, _ = project_factory(fixes={"case": {"direct": {**outside, TEST_FILE: fixed}}})
     else:
-        assert attempt["decision"] == "accepted", attempt["reason"]
-        assert attempt["restored_test_runtime_paths"] == [product]
+        tests = "from stub_app import subject\n\n" + TESTS.replace("[7][1]", "subject.value()")
+        claim = {"case": CASE, "path": APP, "reason": "value returns the wrong result"}
+        pipeline, root, _, _ = project_factory(
+            initial={"application": {APP: "def value():\n    return 8\n"}, "case": {TEST_FILE: tests}},
+            owned={"application": (APP,), "case": (TEST_FILE,)},
+            fixes={
+                "case": {"direct": {f"{engine.STATE_DIRECTORY}/claims/1-1.json": json.dumps(claim)}},
+                "application": {"direct": {**outside, APP: "def value():\n    return 7\n"}},
+            },
+        )
+        lister = pipeline.task_lister
+        pipeline.task_lister = lambda project: [
+            replace(task, dependencies=("application",)) if task.task_id == "case" else task
+            for task in lister(project)
+        ]
+    for path in outside:
+        _write(root, path, '{"baseline": true}')
+    (root / ".venv").mkdir()
+    (root / ".venv/shared").symlink_to("../support_data", target_is_directory=True)
+    # During feedback, a test hook also writes these ordinary project files.
+    # The write through the excluded directory is visible at its physical path.
+    _write(root, "conftest.py", f"""\
+import os
+from pathlib import Path
+
+
+def pytest_sessionfinish(session, exitstatus):
+    if 'CODD_TEST_FEEDBACK_CASE' in os.environ:
+        for path in ('.venv/shared/observation.json', {ordinary!r}):
+            Path(path).write_text('{{"test": true}}', encoding='utf-8')
+""")
+    _file_writer(pipeline, root, monkeypatch)
+
+    result = pipeline.run(root)
+
+    state = feedback(root)
+    attempts = state["rounds"][0]["attempts"]
+    assert [(a["recipient"], a["decision"]) for a in attempts] == (
+        [("test", "accepted")] if recipient == "test" else [("test", "declined"), ("body", "accepted")]
+    ), attempts
+    assert set(state["test_runtime_paths"]) == set(outside)
+    assert set(attempts[-1]["restored_test_runtime_paths"]) == set(outside)
+    assert attempts[-1]["restored_test_runtime_count"] == len(outside)
+    assert {path: (root / path).read_text(encoding="utf-8") for path in outside} == dict.fromkeys(
+        outside, '{"baseline": true}',
+    )
+    assert result.status == "success", result.error
 
 
 def test_replay_learns_runtime_products_without_using_passing_evidence(tmp_path):
