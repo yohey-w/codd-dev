@@ -386,7 +386,6 @@ class _Suite:
     output: str = ""
     run_label: str = ""
     unreported_launch: bool = False
-    note: str | None = None
 
 
 def _writes(before, after):
@@ -462,7 +461,7 @@ def _captured_test_output(*streams: str | bytes | None) -> str:
 
 class _Feedback:
     def __init__(self, pipeline, root, tasks, state, options, config, adapter, test_roots, sources,
-                 callable_assertions, *, source_extensions=()):
+                 callable_assertions, *, source_extensions=(), layout_code_roots=()):
         self.pipeline = pipeline
         self.root = root
         self.tasks = tasks
@@ -477,7 +476,9 @@ class _Feedback:
         self.adapter = adapter
         self.test_roots = test_roots
         self.sources = sources
-        self.code_roots = (*test_roots, *(Path(path) for path in sources))
+        self.code_roots = None if layout_code_roots is None else (
+            *test_roots, *(Path(path) for path in (*sources, *layout_code_roots)),
+        )
         self.source_extensions = tuple(extension.lower() for extension in source_extensions)
         self.callable_assertions = callable_assertions
         self.snapshot = _Snapshot(root, tuple(state["ignored"]), state["environment_paths"])
@@ -604,15 +605,10 @@ class _Feedback:
                         raise
                 output = _captured_test_output(out, err)
                 output_tail = _command_output_tail(strip_ansi(out), strip_ansi(err))
-                note = None
-                read_selected = getattr(self.adapter, "read_selected", None)
-                if case and read_selected is not None:
-                    observed, note = read_selected(scratch, process.returncode, output_tail, case)
-                else:
-                    observed = self.adapter.read(scratch, process.returncode, output_tail)
-                cases, failures, unavailable, collection_errors = observed
-                result = _Suite(cases, failures, unavailable, collection_errors=collection_errors,
-                                output=output, note=note)
+                cases, failures, unavailable, collection_errors = self.adapter.read(
+                    scratch, process.returncode, output_tail,
+                )
+                result = _Suite(cases, failures, unavailable, collection_errors=collection_errors, output=output)
                 if has_unreported_launch := getattr(self.adapter, "has_unreported_launch", None):
                     result.unreported_launch = has_unreported_launch(scratch)
         except subprocess.TimeoutExpired as exc:
@@ -673,27 +669,30 @@ class _Feedback:
             summary += f" · {event['unavailable']}"
         if result.collection_errors:
             summary += f" · collection failed in {', '.join(result.collection_errors)}"
-        if result.note and not result.unavailable:
-            event["note"] = result.note
-            summary += f" · {result.note}"
         self.emit(summary)
         return result
 
     def restore_test_run(self, target):
+        if self.code_roots is None:
+            self.snapshot.restore(target)
+            return
         current = self.snapshot.capture()
         try:
             known = set(self.state.get("test_runtime_paths", ()))
+            observed = set()
             code = self.test_tree_paths(current, roots=self.code_roots)
-            for rel, entry in current.items():
+            for rel in current.keys() - known:
+                entry = current[rel]
                 old = target.get(rel)
                 if not stat.S_ISREG(entry.mode) or (old is not None and (
                     not stat.S_ISREG(old.mode) or old.data == entry.data
                 )):
                     continue
                 if not rel.lower().endswith(self.source_extensions) and not DeclaredOutputs._contains(Path(rel), code):
-                    known.add(rel)
-            if known:
-                self.state["test_runtime_paths"] = sorted(known)
+                    observed.add(rel)
+            if observed:
+                self.state["test_runtime_paths"] = sorted(known | observed)
+                self.pipeline._checkpoint(self.root)
         finally:
             self.snapshot.restore(target, current=current)
 
@@ -723,8 +722,6 @@ class _Feedback:
             finally:
                 self.restore_test_run(self.target)
                 round_record["isolated_seconds"] += time.monotonic() - started
-            if replay.note and not replay.unavailable:
-                self.emit(f"evidence replay [{case}]: {replay.note}")
             if (replay.unavailable or replay.unreported_launch or replay.collection_errors
                     or replay.cases != {case: "failed"}):
                 continue
@@ -1210,11 +1207,12 @@ class _Feedback:
         narrowed.excluded = scope.excluded.copy()
         for path, directory in protected.items():
             narrowed.excluded[path] = directory or narrowed.excluded.get(path, False)
-        if known := self.state.get("test_runtime_paths"):
+        if self.code_roots is not None and (known := self.state.get("test_runtime_paths")):
             code = self.test_tree_paths(self.target, roots=self.code_roots)
             narrowed.test_runtime_paths = tuple(
                 rel for rel in known
                 if not self.declared[owner].matches(Path(rel)) and not scope.matches(Path(rel))
+                and not rel.lower().endswith(self.source_extensions)
                 and not DeclaredOutputs._contains(Path(rel), code)
             )
         return narrowed
@@ -1711,7 +1709,11 @@ def run_implement_test_feedback(pipeline, root, tasks, record, options) -> None:
     ))
     state["ignored"] = [f"{_STATE_ROOT}/**", *profile.tests.feedback_runtime_paths]
     state["environment_paths"] = list(profile.tests.feedback_environment_paths)
+    layout = pipeline._resolve_layout_profile(root)
+    layout_code_roots = None if not layout or not layout.source_root else (
+        layout.source_root, layout.package_root, layout.test_root, *(placement.root for placement in layout.source_placements),
+    )
     _Feedback(pipeline, root, tasks, state, options, config, adapter,
               test_roots, source_dirs or [],
               profile.tests.assertion_hints.get("feedback_callable_assertions", ()),
-              source_extensions=profile.identity.file_extensions).run(rounds)
+              source_extensions=profile.identity.file_extensions, layout_code_roots=layout_code_roots).run(rounds)

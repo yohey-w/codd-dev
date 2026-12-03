@@ -6,8 +6,10 @@ import shlex
 import subprocess
 import sys
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
+import yaml
 
 from codd import ai_invoke
 from codd.greenfield import implement_test_feedback as engine
@@ -18,17 +20,17 @@ from .test_implement_test_feedback import APP, FIXED, TEST_FILE, TESTS, feedback
 
 CASE = f"{TEST_FILE}::test_subject"
 EVIDENCE = "artifacts/evidence.json"
-NOTE = "session reported failure without a failing case; judged by the selected case"
 RELEASE_CHECK = """\
 from pathlib import Path
 
 import pytest
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
-    root = Path(__file__).parent
     full = any(
-        "::" not in arg and (config.invocation_params.dir / arg).resolve() in {root, root / "tests"}
+        "::" not in arg and (config.invocation_params.dir / arg).resolve()
+        in {config.rootpath, Path(__file__).parent}
         for arg in config.args
     )
     config.pluginmanager.register(ReleaseCheck(full))
@@ -72,8 +74,10 @@ def test_y1_selected_case_accepts_test_and_body_fixes(project_factory, recipient
                 "application": {"files": {APP: "def value():\n    return 7\n"}},
             },
         }
-    pipeline, root, _, messages = project_factory(enabled=True, command=_pytest_command("."), **options)
-    _write(root, "conftest.py", RELEASE_CHECK)
+    selection = "." if recipient == "test" else str(Path(TEST_FILE).parent)
+    pipeline, root, _, messages = project_factory(enabled=True, command=_pytest_command(selection), **options)
+    conftest = "conftest.py" if recipient == "test" else Path(TEST_FILE).with_name("conftest.py")
+    _write(root, conftest, RELEASE_CHECK)
     if recipient == "body":
         lister = pipeline.task_lister
         pipeline.task_lister = lambda project: [
@@ -88,8 +92,9 @@ def test_y1_selected_case_accepts_test_and_body_fixes(project_factory, recipient
         [("test", "accepted")] if recipient == "test" else [("test", "declined"), ("body", "accepted")]
     ), record["attempts"]
     [isolated] = [run for run in record["runs"] if run["purpose"] == "candidate isolate"]
-    assert isolated["case"] == CASE and isolated["note"] == NOTE
-    assert any(f"candidate isolate: 0 failure(s)/error(s) · {NOTE}" in line for line in messages)
+    assert isolated["case"] == CASE and isolated["executed_cases"] == 1
+    assert "unavailable" not in isolated
+    assert "[implement test feedback] candidate isolate: 0 failure(s)/error(s)" in messages
     assert result.status == "success", result.error
 
 
@@ -175,7 +180,6 @@ def test_y3_selected_case_preserves_failure_and_unavailable_results(tmp_path, sc
     assert result.cases == ({} if scenario == "no report" else report["cases"])
     assert result.failures == report["failures"]
     assert result.collection_errors == report["collection_errors"]
-    assert "note" not in record["runs"][0]
 
 
 def test_y4_full_suite_exit_one_without_failing_cases_stays_unavailable(tmp_path):
@@ -188,7 +192,6 @@ def test_y4_full_suite_exit_one_without_failing_cases_stays_unavailable(tmp_path
     assert result.cases == {CASE: "passed"}
     assert not result.failures
     assert "could not complete (exit 1)" in result.unavailable
-    assert "note" not in record["runs"][0]
 
 
 def _file_writer(pipeline, root, monkeypatch):
@@ -299,6 +302,136 @@ def test_y7_test_written_code_paths_stay_guarded(project_factory, monkeypatch, p
     assert "restored_test_runtime_paths" not in attempt
 
 
+def test_y9_selected_case_session_check_can_reject_candidate(project_factory):
+    original = TESTS.replace("    assert actual == 7", "    print('assertion executed')\n    assert actual == 7")
+    original += "\ndef test_unfixed_other():\n    assert False\n"
+    fixed = original.replace("actual = [7][1]", "actual = 7").replace(
+        "    print('assertion executed')\n    assert actual == 7",
+        "    if actual > 7:\n        print('assertion executed')\n        assert actual == 7",
+    )
+    pipeline, root, _, _ = project_factory(
+        enabled=True, initial={"case": {TEST_FILE: original}}, fixes={"case": {"files": {TEST_FILE: fixed}}},
+    )
+    _write(root, "conftest.py", """\
+import pytest
+
+missing_assertion = False
+
+
+def pytest_runtest_logreport(report):
+    global missing_assertion
+    if report.nodeid.endswith('::test_subject') and report.when == 'call' and report.passed:
+        missing_assertion = 'assertion executed' not in report.capstdout
+
+
+def pytest_sessionfinish(session, exitstatus):
+    if missing_assertion and exitstatus == pytest.ExitCode.OK:
+        print('test_subject had no executed assertion')
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+""")
+
+    pipeline.run(root)
+
+    [record] = feedback(root)["rounds"]
+    [attempt] = record["attempts"]
+    assert attempt["decision"] == "rejected"
+    assert attempt["reason"] == f"candidate could not verify {CASE}"
+    [isolated] = [run for run in record["runs"] if run["purpose"] == "candidate isolate"]
+    assert isolated["failures_and_errors"] == 0
+    assert "could not complete (exit 1)" in isolated["unavailable"]
+    assert "test_subject had no executed assertion" in isolated["unavailable"]
+
+
+@pytest.mark.parametrize("tail", ["pytest-without-probe", "false"])
+def test_y10_failed_compound_tail_stays_unavailable(tmp_path, tail):
+    _write(tmp_path, TEST_FILE, """\
+import os
+
+
+def test_subject():
+    assert 'SECOND_LAUNCH' not in os.environ
+""")
+    suffix = (
+        "env -u PYTEST_PLUGINS SECOND_LAUNCH=1 " + _pytest_command(CASE)
+        if tail == "pytest-without-probe" else "false"
+    )
+    command = f"{_pytest_command(TEST_FILE)} && {suffix}"
+    runner, record, _ = _feedback_runner(tmp_path, command, TEST_FILE, [])
+
+    result = runner.run_tests(record, "isolate", CASE)
+
+    assert result.cases == {CASE: "passed"}
+    assert result.failures == []
+    assert "could not complete (exit 1)" in result.unavailable
+    if tail == "pytest-without-probe":
+        assert "1 failed" in result.output
+
+
+def test_y11_default_source_layout_keeps_non_python_files_guarded(project_factory, monkeypatch):
+    product = "src/stub_app/template.html"
+    pipeline, root, _, _ = _runtime_project(
+        project_factory, product, {"direct": {TEST_FILE: FIXED, product: "outside the owner's scope"}},
+    )
+    config = root / "codd/codd.yaml"
+    data = yaml.safe_load(config.read_text(encoding="utf-8"))
+    data["scan"]["source_dirs"] = []
+    _write(root, config.relative_to(root), yaml.safe_dump(data))
+    assert pipeline._resolve_layout_profile(root).source_root == "src"
+    _file_writer(pipeline, root, monkeypatch)
+
+    pipeline.run(root)
+
+    state = feedback(root)
+    [record] = state["rounds"]
+    [attempt] = record["attempts"]
+    assert attempt["decision"] == "rejected", attempt["reason"]
+    assert "write outside declared outputs:" in attempt["reason"] and product in attempt["reason"]
+    assert product not in state.get("test_runtime_paths", ())
+    assert "restored_test_runtime_paths" not in attempt
+
+
+def test_y12_runtime_path_survives_interruption_before_restore(project_factory, monkeypatch):
+    pipeline, root, _, _ = project_factory(
+        enabled=True, owned={"case": (TEST_FILE,), "writer": (EVIDENCE,)},
+        fixes={"case": {"direct": {EVIDENCE: "owner side effect"}, "files": {TEST_FILE: FIXED}}},
+    )
+    flag = root.parent / "wrote_evidence_once"
+    _write(root, "conftest.py", f"""\
+from pathlib import Path
+
+
+def pytest_sessionfinish(session, exitstatus):
+    flag = Path({str(flag)!r})
+    if not flag.exists():
+        Path({EVIDENCE!r}).write_text('first run only')
+        flag.touch()
+""")
+    restore = engine._Snapshot.restore
+
+    def interrupt_before_restore(snapshot, target, **kwargs):
+        if flag.exists() and (root / EVIDENCE).exists():
+            raise KeyboardInterrupt
+        return restore(snapshot, target, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine._Snapshot, "restore", interrupt_before_restore)
+        with pytest.raises(KeyboardInterrupt):
+            pipeline.run(root)
+    assert (root / EVIDENCE).read_text(encoding="utf-8") == "first run only"
+    learned_before_restore = feedback(root).get("test_runtime_paths", [])
+
+    result = pipeline.run(root, resume=True)
+
+    state = feedback(root)
+    [record] = state["rounds"]
+    [attempt] = record["attempts"]
+    assert attempt["decision"] == "accepted", attempt["reason"]
+    assert learned_before_restore == state["test_runtime_paths"] == [EVIDENCE]
+    assert attempt["restored_test_runtime_paths"] == [EVIDENCE]
+    assert not (root / EVIDENCE).exists()
+    assert result.status == "success", result.error
+
+
 def test_replay_learns_runtime_products_without_using_passing_evidence(tmp_path):
     _write(tmp_path, "conftest.py", RELEASE_CHECK)
     _write(tmp_path, TEST_FILE, f"""\
@@ -313,10 +446,7 @@ def test_passing():
 """)
     (tmp_path / EVIDENCE).parent.mkdir()
     runner, record, _ = _feedback_runner(tmp_path, _pytest_command(), TEST_FILE, [])
-    messages = []
-    runner.pipeline.echo = messages.append
 
     assert runner.replay_failure_details(record, [{"case": CASE, "detail": "Use -v to get more diff"}]) == []
     assert runner.state["test_runtime_paths"] == [EVIDENCE]
     assert not (tmp_path / EVIDENCE).exists()
-    assert messages == [f"[implement test feedback] evidence replay [{CASE}]: {NOTE}"]
