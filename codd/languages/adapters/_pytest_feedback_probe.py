@@ -155,8 +155,13 @@ class _Probe:
                 continue
             if target == requested or requested.is_dir() and target.is_relative_to(requested):
                 config.args[:] = [f"{target}::{selection}"]
-                return
-        self.bypassed = True
+                return True
+        return False
+
+    def pytest_sessionstart(self, session):
+        if self.selected:
+            # Project hooks can rewrite collection arguments after cmdline_main.
+            self.bypassed = not self.select_case(session.config)
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_collection(self, session):

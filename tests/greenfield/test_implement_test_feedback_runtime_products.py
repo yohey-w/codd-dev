@@ -432,6 +432,106 @@ def pytest_sessionfinish(session, exitstatus):
     assert result.status == "success", result.error
 
 
+@pytest.mark.parametrize("hook", ["pytest_cmdline_main", "pytest_configure"])
+@pytest.mark.parametrize("invocation", ["broadened", "expanded", "compound"])
+def test_y13_selects_again_after_project_rewrites_args(tmp_path, hook, invocation):
+    _write(tmp_path, TEST_FILE, "def test_subject():\n    assert True\n")
+    _write(tmp_path, "other/test_other.py", "def test_other():\n    assert False\n")
+    _write(tmp_path, "routes_plugin.py", f"""\
+def pytest_addoption(parser):
+    parser.addoption('--smoke', action='store_true')
+
+
+def {hook}(config):
+    if config.getoption('smoke'):
+        config.args[:] = [{('other' if invocation == 'compound' else '.')!r}]
+""")
+    arg = "smoke" if invocation == "expanded" else "."
+    command = _pytest_command("-p", "routes_plugin", "--smoke", arg)
+    if invocation == "compound":
+        command += " && " + _pytest_command(CASE)
+    runner, record, _ = _feedback_runner(tmp_path, command, TEST_FILE, [])
+
+    result = runner.run_tests(record, "isolate", CASE)
+
+    assert result.cases == {CASE: "passed"}
+    assert result.unavailable is None
+
+
+@pytest.mark.parametrize("alias", [".venv", ".pytest_cache"])
+def test_y14_linked_excluded_directory_stays_guarded(project_factory, monkeypatch, alias):
+    physical = "support_env"
+    product = f"{physical}/observation.json"
+    fixed = "# codd: covers vb=VB-observe\n" + FIXED
+    pipeline, root, _, _ = _runtime_project(
+        project_factory, f"{alias}/observation.json",
+        {"direct": {TEST_FILE: fixed, product: "owner changed the environment"}},
+    )
+    (root / alias).rmdir()
+    _write(root, product, "baseline")
+    (root / alias).symlink_to(physical, target_is_directory=True)
+    _file_writer(pipeline, root, monkeypatch)
+
+    pipeline.run(root)
+
+    state = feedback(root)
+    [attempt] = state["rounds"][0]["attempts"]
+    assert product not in state.get("test_runtime_paths", ())
+    assert attempt["decision"] == "rejected", attempt["reason"]
+    assert "write outside declared outputs:" in attempt["reason"] and product in attempt["reason"]
+
+
+def test_y14_saved_path_with_linked_parent_is_not_exempt(tmp_path):
+    _write(tmp_path, TEST_FILE, "def test_subject():\n    assert True\n")
+    (tmp_path / "physical").mkdir()
+    (tmp_path / "alias").symlink_to("physical", target_is_directory=True)
+    runner, _, _ = _feedback_runner(tmp_path, _pytest_command(), TEST_FILE, [])
+    # The older checkpoint may name a path that now passes through a link.
+    runner.state["test_runtime_paths"] = ["alias/old.json", "artifacts/other.json"]
+
+    assert runner.scope("case", {}).test_runtime_paths == ("artifacts/other.json",)
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_y15_large_runtime_set_allows_owner_to_start(project_factory, monkeypatch, fallback):
+    fixed = "# codd: covers vb=VB-observe\n" + FIXED
+    product = "artifacts/evidence [1].json"
+    pipeline, root, _, _ = _runtime_project(
+        project_factory, product, {"direct": {TEST_FILE: fixed, product: "owner wrote evidence"}},
+    )
+    _write(root, product, "baseline")
+    _file_writer(pipeline, root, monkeypatch)
+    directory = "/".join(("artifacts", *("s" * 240 for _ in range(5))))
+    known = [product, *(f"{directory}/{number:06d}.json" for number in range(1728))]
+    prepare = engine._Feedback.prepare
+
+    def prepare_with_saved_paths(runner, record):
+        runner.state["test_runtime_paths"] = known
+        return prepare(runner, record)
+
+    monkeypatch.setattr(engine._Feedback, "prepare", prepare_with_saved_paths)
+    if fallback:
+        run = subprocess.run
+
+        def unsupported_pathspec(command, *args, **kwargs):
+            if command[:2] == ["git", "add"] and "--pathspec-from-file=-" in command:
+                return subprocess.CompletedProcess(command, 129, b"", b"unknown option")
+            return run(command, *args, **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", unsupported_pathspec)
+
+    pipeline.run(root)
+
+    [attempt] = feedback(root)["rounds"][0]["attempts"]
+    if fallback:
+        assert attempt["decision"] == "rejected"
+        assert "write outside declared outputs:" in attempt["reason"] and product in attempt["reason"]
+        assert "restored_test_runtime_paths" not in attempt
+    else:
+        assert attempt["decision"] == "accepted", attempt["reason"]
+        assert attempt["restored_test_runtime_paths"] == [product]
+
+
 def test_replay_learns_runtime_products_without_using_passing_evidence(tmp_path):
     _write(tmp_path, "conftest.py", RELEASE_CHECK)
     _write(tmp_path, TEST_FILE, f"""\

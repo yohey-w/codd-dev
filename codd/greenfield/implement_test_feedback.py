@@ -190,16 +190,24 @@ class _Snapshot:
                 raise ValueError(f"invalid feedback environment path: {path}")
         self.archive = root / _ARCHIVE
 
-    def _walk(self, pending, excluded=()):
+    def _ignored_path(self, path: Path) -> bool:
+        name = path.as_posix()
+        return any(
+            fnmatchcase(name, pattern)
+            or (pattern.endswith("/**") and fnmatchcase(name, pattern[:-3]))
+            for pattern in self.ignored
+        )
+
+    def _walk(self, pending, excluded=(), *, excluded_targets=None):
         while pending:
             path = pending.pop()
             rel = path.relative_to(self.root)
             name = rel.as_posix()
-            if rel.name in _VERSION_CONTROL_METADATA or rel in excluded or any(
-                fnmatchcase(name, pattern)
-                or (pattern.endswith("/**") and fnmatchcase(name, pattern[:-3]))
-                for pattern in self.ignored
-            ):
+            if rel.name in _VERSION_CONTROL_METADATA:
+                continue
+            if rel in excluded or self._ignored_path(rel):
+                if excluded_targets is not None and path.is_symlink():
+                    self._protect_runtime_target(rel, excluded_targets)
                 continue
             try:
                 mode = path.lstat().st_mode
@@ -209,9 +217,45 @@ class _Snapshot:
             if stat.S_ISDIR(mode):
                 pending.extend(sorted(path.iterdir(), reverse=True))
 
-    def capture(self) -> dict[str, _Entry]:
+    def _protect_runtime_target(self, relative, targets):
+        try:
+            target = (self.root / relative).resolve().relative_to(self.root)
+        except (OSError, RuntimeError, ValueError):
+            return
+        targets.add(target)
+
+    def _protect_runtime_roots(self, targets):
+        for relative in (*self.environment_paths, _STATE_ROOT):
+            targets.add(relative)
+            self._protect_runtime_target(relative, targets)
+
+    def runtime_exclusions(self) -> set[Path]:
+        targets = set()
+        self._protect_runtime_roots(targets)
+        for _ in self._walk(list(self.root.iterdir()), self.environment_paths, excluded_targets=targets):
+            pass
+        return targets
+
+    def excludes_runtime_path(self, path: Path, targets: set[Path]) -> bool:
+        if not path.parts or path.is_absolute() or ".." in path.parts:
+            return True
+        if any(path.is_relative_to(target) for target in targets):
+            return True
+        if any(self._ignored_path(part) for part in (path, *path.parents)):
+            return True
+        full = self.root / path
+        try:
+            return full.resolve() != full
+        except (OSError, RuntimeError):
+            return True
+
+    def capture(self, *, excluded_targets=None) -> dict[str, _Entry]:
         entries: dict[str, _Entry] = {}
-        for rel, path, mode in self._walk(list(self.root.iterdir()), self.environment_paths):
+        if excluded_targets is not None:
+            self._protect_runtime_roots(excluded_targets)
+        for rel, path, mode in self._walk(
+            list(self.root.iterdir()), self.environment_paths, excluded_targets=excluded_targets,
+        ):
             if stat.S_ISLNK(mode):
                 entries[rel] = _Entry(mode, os.fsencode(os.readlink(path)))
             elif stat.S_ISREG(mode):
@@ -290,12 +334,13 @@ class _Snapshot:
                 for info in archive.infolist()
             }
 
-    def restore(self, before: dict[str, _Entry], *, current: dict[str, _Entry] | None = None) -> None:
+    def restore(self, before: dict[str, _Entry], *, current: dict[str, _Entry] | None = None,
+                excluded_targets=None) -> None:
         # Older rollback archives may still include repository metadata.
         before = {name: entry for name, entry in before.items()
                   if not _VERSION_CONTROL_METADATA.intersection(Path(name).parts)}
         if current is None:
-            current = self.capture()
+            current = self.capture(excluded_targets=excluded_targets)
         removed_directories = set()
         for rel, entry in sorted(current.items()):
             original = before.get(rel)
@@ -623,7 +668,8 @@ class _Feedback:
     def run_tests(self, round_record, purpose, case=None, timeout=None, *, target=None) -> _Suite:
         # Each command starts with the round baseline and the selected outputs.
         target = self.target if target is None else target
-        self.snapshot.restore(target)
+        excluded_targets = set() if self.code_roots is not None else None
+        self.snapshot.restore(target, excluded_targets=excluded_targets)
         started = time.monotonic()
         self.pipeline.echo(f"[implement test feedback] {purpose}: {self.display}" + (f" [{case}]" if case else ""))
         timeout = self.timeout if timeout is None else timeout
@@ -636,7 +682,7 @@ class _Feedback:
         if purpose == "isolate":
             round_record["isolated_seconds"] += time.monotonic() - started
         # Resolve ownership against the artifacts used to start this run.
-        self.restore_test_run(target)
+        self.restore_test_run(target, excluded_targets)
         for failure in result.failures:
             record_full_failure(self.root, self.snapshot.archive.parent, _case_failure_detail(failure))
         event = {
@@ -672,11 +718,11 @@ class _Feedback:
         self.emit(summary)
         return result
 
-    def restore_test_run(self, target):
+    def restore_test_run(self, target, excluded_targets):
         if self.code_roots is None:
             self.snapshot.restore(target)
             return
-        current = self.snapshot.capture()
+        current = self.snapshot.capture(excluded_targets=excluded_targets)
         try:
             known = set(self.state.get("test_runtime_paths", ()))
             observed = set()
@@ -688,7 +734,9 @@ class _Feedback:
                     not stat.S_ISREG(old.mode) or old.data == entry.data
                 )):
                     continue
-                if not rel.lower().endswith(self.source_extensions) and not DeclaredOutputs._contains(Path(rel), code):
+                path = Path(rel)
+                if (not rel.lower().endswith(self.source_extensions) and not DeclaredOutputs._contains(path, code)
+                        and not self.snapshot.excludes_runtime_path(path, excluded_targets)):
                     observed.add(rel)
             if observed:
                 self.state["test_runtime_paths"] = sorted(known | observed)
@@ -716,11 +764,12 @@ class _Feedback:
             timeout = self.timeout - round_record["isolated_seconds"]
             if timeout <= 0:
                 break
+            excluded_targets = self.snapshot.runtime_exclusions() if self.code_roots is not None else None
             started = time.monotonic()
             try:
                 replay, _ = self._execute_tests(case, timeout, started, detailed=True)
             finally:
-                self.restore_test_run(self.target)
+                self.restore_test_run(self.target, excluded_targets)
                 round_record["isolated_seconds"] += time.monotonic() - started
             if (replay.unavailable or replay.unreported_launch or replay.collection_errors
                     or replay.cases != {case: "failed"}):
@@ -1209,11 +1258,13 @@ class _Feedback:
             narrowed.excluded[path] = directory or narrowed.excluded.get(path, False)
         if self.code_roots is not None and (known := self.state.get("test_runtime_paths")):
             code = self.test_tree_paths(self.target, roots=self.code_roots)
+            excluded_targets = self.snapshot.runtime_exclusions()
             narrowed.test_runtime_paths = tuple(
                 rel for rel in known
                 if not self.declared[owner].matches(Path(rel)) and not scope.matches(Path(rel))
                 and not rel.lower().endswith(self.source_extensions)
                 and not DeclaredOutputs._contains(Path(rel), code)
+                and not self.snapshot.excludes_runtime_path(Path(rel), excluded_targets)
             )
         return narrowed
 
