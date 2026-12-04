@@ -508,10 +508,11 @@ def _captured_test_output(*streams: str | bytes | None) -> str:
 
 class _Feedback:
     def __init__(self, pipeline, root, tasks, state, options, config, adapter, test_roots, sources,
-                 callable_assertions, *, source_extensions=(), layout_code_roots=()):
+                 callable_assertions, *, source_extensions=(), layout_code_roots=(), written_files=None):
         self.pipeline = pipeline
         self.root = root
         self.tasks = tasks
+        self.written_files = written_files or {}
         self.state = state
         self.pending_unstable = state.setdefault("pending_unstable", {})
         # Older checkpoints did not establish ownership from the failed run.
@@ -542,17 +543,41 @@ class _Feedback:
 
     def round_outputs(self) -> dict[str, DeclaredOutputs]:
         outputs = {task.task_id: DeclaredOutputs(self.root, task.expected_outputs) for task in self.tasks}
-        self.add_provenance_claims(outputs)
+        written_claims = self.add_written_file_claims(outputs)
+        self.add_provenance_claims(outputs, written_claims)
         for owner, scope in outputs.items():
             for other, claims in outputs.items():
                 if other != owner:
                     scope.exclude_claims(claims)
         return outputs
 
-    def add_provenance_claims(self, outputs: dict[str, DeclaredOutputs]) -> None:
+    def add_written_file_claims(self, outputs: dict[str, DeclaredOutputs]) -> set[Path]:
+        writers: dict[Path, set[str]] = defaultdict(set)
+        for task_id, files in self.written_files.items():
+            for rel in files:
+                entry = self.target.get(rel)
+                if entry is not None and stat.S_ISREG(entry.mode):
+                    writers[Path(rel)].add(task_id)
+
+        claims = {}
+        for path, owners in writers.items():
+            if len(owners) != 1 or any(scope.matches(path) for scope in outputs.values()):
+                continue
+            owner = next(iter(owners))
+            if owner in outputs and not outputs[owner].excludes(path):
+                claims[path] = owner
+        for path, owner in claims.items():
+            outputs[owner].paths[path] = False
+        return set(claims)
+
+    def add_provenance_claims(
+        self, outputs: dict[str, DeclaredOutputs], written_claims: set[Path],
+    ) -> None:
         banners = []
         for rel, entry in sorted(self.target.items()):
             path = Path(rel)
+            if path in written_claims:
+                continue
             if stat.S_ISREG(entry.mode) and (design := _traceability_design(self.root, path, entry.data)):
                 banners.append((path, design))
         if not banners:
@@ -1708,6 +1733,16 @@ class _Feedback:
                     _discard_feedback_environment(self.snapshot, self.state)
                     self.emit("test environment changed; discarded before the next run")
             record.update(done=True, stop=stop)
+            if stop and not suite.unavailable:
+                unowned = Counter(
+                    failure["file"] for failure in suite.failures if self.owner(failure) is None
+                )
+                if unowned:
+                    record["unowned_failures"] = dict(sorted(unowned.items()))
+                    self.emit(
+                        f"unowned failures/errors by file: "
+                        f"{json.dumps(record['unowned_failures'], ensure_ascii=False)}"
+                    )
             problem = suite.unavailable or isolation_problem
             if problem:
                 record["skipped"] = _command_output_tail(problem, None)
@@ -1774,4 +1809,5 @@ def run_implement_test_feedback(pipeline, root, tasks, record, options) -> None:
     _Feedback(pipeline, root, tasks, state, options, config, adapter,
               test_roots, source_dirs or [],
               profile.tests.assertion_hints.get("feedback_callable_assertions", ()),
-              source_extensions=profile.identity.file_extensions, layout_code_roots=layout_code_roots).run(rounds)
+              source_extensions=profile.identity.file_extensions, layout_code_roots=layout_code_roots,
+              written_files=record.get("written_files")).run(rounds)

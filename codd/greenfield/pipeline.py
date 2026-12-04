@@ -64,6 +64,7 @@ truth for ``codd greenfield --resume``. Written after every completed unit::
       implement:                             # unit-tracked stage
         status: pending
         units: {"docs/design/auth.md": pending}
+        written_files: {}                     # completed task ID -> relative paths
       verify:    {status: pending}
       propagate: {status: pending}
       check:     {status: pending}
@@ -109,7 +110,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 # Leaf module (stdlib-only imports): safe to import at module load, no cycle.
-from codd.path_safety import has_plausible_file_extension, is_glob_decl, resolve_project_path
+from codd.path_safety import has_plausible_file_extension, is_glob_decl, project_relative_path, resolve_project_path
 from codd.requirement_appendix import UnreadableRequirementAppendix
 
 if TYPE_CHECKING:
@@ -329,8 +330,10 @@ def save_session(project_root: Path, session: dict[str, Any]) -> Path:
     path = session_path(project_root)
     path.parent.mkdir(parents=True, exist_ok=True)
     body = yaml.safe_dump(session, sort_keys=False, allow_unicode=True)
-    if (session.get("stages") or {}).get("implement", {}).get("test_feedback"):
-        # The started-attempt checkpoint must survive an interrupted write.
+    implement = (session.get("stages") or {}).get("implement", {})
+    if implement.get("test_feedback") or implement.get("written_files"):
+        # Keep task completion and its written files together across interrupted saves.
+        # Feedback also relies on this to checkpoint started attempts.
         from tempfile import NamedTemporaryFile
 
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
@@ -1735,10 +1738,13 @@ class GreenfieldPipeline:
         # coherence gates remain the authorities on whether the build is certifiable.
         self._ensure_test_runner(project_root)
 
-        runner = self.implement_task_runner or self._default_implement_task_runner
         for task in tasks:
             if record["units"][task.task_id] == STATUS_DONE:
                 continue
+            written_files: list[str] = []
+            runner = self.implement_task_runner or partial(
+                self._default_implement_task_runner, written_files=written_files,
+            )
             try:
                 detail = runner(
                     project_root,
@@ -1754,6 +1760,8 @@ class GreenfieldPipeline:
             except (FileNotFoundError, ValueError) as exc:
                 record["units"][task.task_id] = STATUS_FAILED
                 raise StageError(f"task {task.task_id}: {exc}") from exc
+            if written_files:
+                record.setdefault("written_files", {})[task.task_id] = written_files
             record["units"][task.task_id] = STATUS_DONE
             self._checkpoint(project_root)
             self.echo(f"[greenfield] implement {task.task_id}: {detail}")
@@ -3292,6 +3300,7 @@ class GreenfieldPipeline:
         coverage_gate: bool,
         chunk_size: int | None,
         timeout_per_chunk: int,
+        written_files: list[str] | None = None,
     ) -> str:
         from codd.config import load_project_config
         from codd.implementer import implement_tasks
@@ -3395,6 +3404,11 @@ class GreenfieldPipeline:
         # seam / standalone callers; the greenfield default runner ignores it
         # at task granularity.
         del coverage_gate  # gated once at stage end, never per task
+        if written_files is not None:
+            written_files.extend(sorted({
+                rel for result in results for path in result.generated_files
+                if (rel := project_relative_path(project_root, path)) not in (None, ".")
+            }))
         generated = sum(len(result.generated_files) for result in results)
         suffix = f", {approved} step(s) auto-approved" if approved else ""
         return f"{generated} file(s) generated{suffix}"
