@@ -64,6 +64,7 @@ truth for ``codd greenfield --resume``. Written after every completed unit::
       implement:                             # unit-tracked stage
         status: pending
         units: {"docs/design/auth.md": pending}
+        written_files: {}                     # task ID -> relative path -> write evidence
       verify:    {status: pending}
       propagate: {status: pending}
       check:     {status: pending}
@@ -109,6 +110,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 # Leaf module (stdlib-only imports): safe to import at module load, no cycle.
+from codd.greenfield.written_files import FileWrite, collect_task_writes, record_task_writes
 from codd.path_safety import has_plausible_file_extension, is_glob_decl, resolve_project_path
 from codd.requirement_appendix import UnreadableRequirementAppendix
 
@@ -329,8 +331,10 @@ def save_session(project_root: Path, session: dict[str, Any]) -> Path:
     path = session_path(project_root)
     path.parent.mkdir(parents=True, exist_ok=True)
     body = yaml.safe_dump(session, sort_keys=False, allow_unicode=True)
-    if (session.get("stages") or {}).get("implement", {}).get("test_feedback"):
-        # The started-attempt checkpoint must survive an interrupted write.
+    implement = (session.get("stages") or {}).get("implement", {})
+    if implement.get("test_feedback") or implement.get("written_files"):
+        # Keep task completion and its written files together across interrupted saves.
+        # Feedback also relies on this to checkpoint started attempts.
         from tempfile import NamedTemporaryFile
 
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
@@ -1735,10 +1739,14 @@ class GreenfieldPipeline:
         # coherence gates remain the authorities on whether the build is certifiable.
         self._ensure_test_runner(project_root)
 
-        runner = self.implement_task_runner or self._default_implement_task_runner
+        implement_config = None
         for task in tasks:
             if record["units"][task.task_id] == STATUS_DONE:
                 continue
+            written_files: dict[str, FileWrite] = {}
+            runner = self.implement_task_runner or partial(
+                self._default_implement_task_runner, written_files=written_files,
+            )
             try:
                 detail = runner(
                     project_root,
@@ -1754,6 +1762,10 @@ class GreenfieldPipeline:
             except (FileNotFoundError, ValueError) as exc:
                 record["units"][task.task_id] = STATUS_FAILED
                 raise StageError(f"task {task.task_id}: {exc}") from exc
+            if written_files:
+                if implement_config is None:
+                    implement_config = self._layout_inputs(project_root)[0]
+                record_task_writes(record, task, written_files, implement_config)
             record["units"][task.task_id] = STATUS_DONE
             self._checkpoint(project_root)
             self.echo(f"[greenfield] implement {task.task_id}: {detail}")
@@ -3005,6 +3017,19 @@ class GreenfieldPipeline:
         except (FileNotFoundError, ValueError):
             config = {}
 
+        record = self._session_ref["stages"]["implement"] if self._session_ref is not None else None
+        writes: list[tuple[ImplementTaskRef, dict[str, FileWrite]]] = []
+        reimplement = partial(self._reimplement_tasks, feedback_rows=feedback_rows)
+        if record is not None:
+            reimplement = partial(reimplement, written_files=writes)
+
+        def checkpoint_writes(allowed: Callable[[str], bool]) -> None:
+            if record is None or not writes:
+                return
+            for task, paths in writes:
+                record_task_writes(record, task, {path: write for path, write in paths.items() if allowed(path)}, config)
+            self._checkpoint(project_root)
+
         # A rerun is FENCED (scoped execution) when the scope carries non-empty
         # ``allowed_paths`` — this covers a narrow/expanded scope AND a broad-CAMPAIGN
         # PHASE scope (logically broad — rung=broad — but with a per-phase write-fence
@@ -3018,7 +3043,8 @@ class GreenfieldPipeline:
             and not getattr(scope, "repair_plan", None)
         )
         if legacy_broad or not scoped:
-            self._reimplement_tasks(project_root, tasks, feedback, config, feedback_rows=feedback_rows)
+            reimplement(project_root, tasks, feedback, config)
+            checkpoint_writes(lambda _path: True)
             return
 
         # Fenced rerun: only the scope's tasks, fenced to its allowed paths.
@@ -3027,7 +3053,8 @@ class GreenfieldPipeline:
         if not scoped_tasks:
             # Nothing resolvable in this scope (defensive) → broad, never a no-op.
             self.echo("[greenfield] implement-oracle: scoped task set empty — re-running broad.")
-            self._reimplement_tasks(project_root, tasks, feedback, config, feedback_rows=feedback_rows)
+            reimplement(project_root, tasks, feedback, config)
+            checkpoint_writes(lambda _path: True)
             return
 
         # FIX-3 (Secondary 2): drop no-authored-artifact tasks from the repair scope
@@ -3048,8 +3075,9 @@ class GreenfieldPipeline:
 
         allowed = tuple(getattr(scope, "allowed_paths", ()) or ())
         with _OracleWriteFence(project_root, allowed_paths=allowed, echo=self.echo) as fence:
-            self._reimplement_tasks(project_root, scoped_tasks, feedback, config, feedback_rows=feedback_rows)
+            reimplement(project_root, scoped_tasks, feedback, config)
             fence.enforce()
+        checkpoint_writes(fence._is_allowed)
 
     def _reimplement_tasks(
         self,
@@ -3060,6 +3088,7 @@ class GreenfieldPipeline:
         *,
         feedback_rows: Any = None,
         feedback_output_paths: DeclaredOutputs | None = None,
+        written_files: list[tuple[ImplementTaskRef, dict[str, FileWrite]]] | None = None,
     ) -> dict[str, float]:
         """Re-run ``implement_tasks`` for each given task carrying ``feedback``.
 
@@ -3162,7 +3191,7 @@ class GreenfieldPipeline:
                 feedback_options = {}
             started = time.monotonic()
             try:
-                implement_tasks(
+                results = implement_tasks(
                     project_root,
                     design=task.design_node,
                     output_paths=output_paths,
@@ -3184,6 +3213,12 @@ class GreenfieldPipeline:
                     "rather than aborting the whole rerun."
                 )
                 continue
+            if written_files is not None:
+                paths = collect_task_writes(
+                    project_root, (path for result in results or () if not result.error for path in result.generated_files),
+                )
+                if paths:
+                    written_files.append((task, paths))
             elapsed[task.task_id] = time.monotonic() - started
         if failed_task_ids:
             self.echo(
@@ -3292,6 +3327,7 @@ class GreenfieldPipeline:
         coverage_gate: bool,
         chunk_size: int | None,
         timeout_per_chunk: int,
+        written_files: dict[str, FileWrite] | None = None,
     ) -> str:
         from codd.config import load_project_config
         from codd.implementer import implement_tasks
@@ -3395,6 +3431,10 @@ class GreenfieldPipeline:
         # seam / standalone callers; the greenfield default runner ignores it
         # at task granularity.
         del coverage_gate  # gated once at stage end, never per task
+        if written_files is not None:
+            written_files.update(collect_task_writes(
+                project_root, (path for result in results for path in result.generated_files),
+            ))
         generated = sum(len(result.generated_files) for result in results)
         suffix = f", {approved} step(s) auto-approved" if approved else ""
         return f"{generated} file(s) generated{suffix}"

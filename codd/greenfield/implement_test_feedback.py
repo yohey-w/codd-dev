@@ -29,6 +29,7 @@ from codd.greenfield.pipeline import (
     _declared_output_is_file_path,
     _is_glob_decl,
 )
+from codd.greenfield.written_files import file_write, record_task_writes, recorded_test_writers
 from codd.implementer import COMMENT_PREFIX_BY_SUFFIX, _resolve_design_path
 from codd.languages.builtin_adapters import ensure_builtin_adapters_registered
 from codd.languages.contract import resolve_language_profile
@@ -508,10 +509,11 @@ def _captured_test_output(*streams: str | bytes | None) -> str:
 
 class _Feedback:
     def __init__(self, pipeline, root, tasks, state, options, config, adapter, test_roots, sources,
-                 callable_assertions, *, source_extensions=(), layout_code_roots=()):
+                 callable_assertions, *, source_extensions=(), layout_code_roots=(), implement_record=None):
         self.pipeline = pipeline
         self.root = root
         self.tasks = tasks
+        self.implement_record = implement_record
         self.state = state
         self.pending_unstable = state.setdefault("pending_unstable", {})
         # Older checkpoints did not establish ownership from the failed run.
@@ -542,17 +544,36 @@ class _Feedback:
 
     def round_outputs(self) -> dict[str, DeclaredOutputs]:
         outputs = {task.task_id: DeclaredOutputs(self.root, task.expected_outputs) for task in self.tasks}
-        self.add_provenance_claims(outputs)
+        written_claims = self.add_written_file_claims(outputs)
+        self.add_provenance_claims(outputs, written_claims)
         for owner, scope in outputs.items():
             for other, claims in outputs.items():
                 if other != owner:
                     scope.exclude_claims(claims)
         return outputs
 
-    def add_provenance_claims(self, outputs: dict[str, DeclaredOutputs]) -> None:
+    def add_written_file_claims(self, outputs: dict[str, DeclaredOutputs]) -> set[Path]:
+        claims = {}
+        writers = recorded_test_writers(
+            self.root, self.tasks, self.implement_record or {}, self.config, test_roots=self.test_roots,
+            snapshot={rel: entry.data for rel, entry in self.target.items() if stat.S_ISREG(entry.mode)},
+        )
+        for rel, owner in writers.items():
+            path = Path(rel)
+            if not outputs[owner].excludes(path) and not any(scope.matches(path) for scope in outputs.values()):
+                claims[path] = owner
+        for path, owner in claims.items():
+            outputs[owner].paths[path] = False
+        return set(claims)
+
+    def add_provenance_claims(
+        self, outputs: dict[str, DeclaredOutputs], written_claims: set[Path],
+    ) -> None:
         banners = []
         for rel, entry in sorted(self.target.items()):
             path = Path(rel)
+            if path in written_claims:
+                continue
             if stat.S_ISREG(entry.mode) and (design := _traceability_design(self.root, path, entry.data)):
                 banners.append((path, design))
         if not banners:
@@ -1398,6 +1419,13 @@ class _Feedback:
             round_record["screened"].clear()
             suite = candidate
         self.snapshot.restore(self.target)
+        if attempt["decision"] == "accepted" and self.implement_record is not None:
+            record_task_writes(
+                self.implement_record, task,
+                {rel: file_write(entry.data) for rel, entry in _writes(before, self.target).items()
+                 if entry is not None and stat.S_ISREG(entry.mode)},
+                self.config,
+            )
         for case in unstable:
             self.pending_unstable.pop(case, None)
         summary = (
@@ -1708,6 +1736,16 @@ class _Feedback:
                     _discard_feedback_environment(self.snapshot, self.state)
                     self.emit("test environment changed; discarded before the next run")
             record.update(done=True, stop=stop)
+            if stop and not suite.unavailable:
+                unowned = Counter(
+                    failure["file"] for failure in suite.failures if self.owner(failure) is None
+                )
+                if unowned:
+                    record["unowned_failures"] = dict(sorted(unowned.items()))
+                    self.emit(
+                        f"unowned failures/errors by file: "
+                        f"{json.dumps(record['unowned_failures'], ensure_ascii=False)}"
+                    )
             problem = suite.unavailable or isolation_problem
             if problem:
                 record["skipped"] = _command_output_tail(problem, None)
@@ -1774,4 +1812,5 @@ def run_implement_test_feedback(pipeline, root, tasks, record, options) -> None:
     _Feedback(pipeline, root, tasks, state, options, config, adapter,
               test_roots, source_dirs or [],
               profile.tests.assertion_hints.get("feedback_callable_assertions", ()),
-              source_extensions=profile.identity.file_extensions, layout_code_roots=layout_code_roots).run(rounds)
+              source_extensions=profile.identity.file_extensions, layout_code_roots=layout_code_roots,
+              implement_record=record).run(rounds)
