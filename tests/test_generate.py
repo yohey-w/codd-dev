@@ -485,12 +485,12 @@ def test_unmanaged_generation_prompts_match_legacy_bytes(tmp_path, mock_ai_cli):
     ):
         assert prompts[0].count(added) == 1
         prompts[0] = prompts[0].replace(added, "", 1)
-    # Captured from d943740 with the same project and mocked AI responses.
+    # Matches d943740 with the W43 verification guidance added to each prompt.
     assert [hashlib.sha256(prompt.encode("utf-8")).hexdigest() for prompt in prompts] == [
-        "d21ea2838648c5bf380efa56dd2ec425933fded255899e49b19dc4a24473d973",
-        "1912abf5245f42b134ef03cc1f532274711782e1f4ddc9609ee1df40841a6f55",
-        "4077b16fcbcc7e2047a061f6b836c6ae62e31dbe582d162d27a1654585483a03",
-        "ab9849784d3adda9519520c31d709f33a4eaa7204e67bf298b2cd9dd053cbb42",
+        "494165618ac10f629b42d87859cebe6e9a096f968386d05c90902838fe255e01",
+        "68ca4efe75ac333cf07086d96528c74a4774d22ade796fa63f89ed1116834162",
+        "278b1570dc6a7e9e8930a01e9f3e47236e0d0bcb8538a7023d8ae2ce8aec302f",
+        "54a5785da5dec7a9b0f3bbbcaaceada9d728bf9d62206299664db1492560b423",
     ]
 
 
@@ -508,9 +508,9 @@ def test_explicitly_disabled_generation_prompts_match_legacy_bytes(tmp_path, moc
     generate_wave(project, 1)
     generate_wave(project, 2, force=True)
 
-    # Captured from d943740 with the same project and mocked AI responses.
+    # Matches d943740 with the W43 verification guidance added.
     assert hashlib.sha256(mock_ai_cli[2]["input"].encode("utf-8")).hexdigest() == (
-        "460ff884952052ae7d29c16566970d3e3bde1fd9c031527072bc03466aac816a"
+        "9e1e3fab5c48c99ff92873c21a1c3e9715a124ed31e4d0c6554463dc9ccd44aa"
     )
 
 

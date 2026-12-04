@@ -820,13 +820,23 @@ class _ReconciliationScopeError(ValueError):
         }
 
 
+_VERIFICATION_CONDITION_GUIDANCE = (
+    "Trace each mandatory verification condition to a stated requirement or a previously recorded decision "
+    "(provisional or human-confirmed), keeping incidental setup choices such as how test data is created "
+    "out of the pass criteria.\n"
+    "Cover every required behavior with the smallest sufficient evidence under the stated conditions, "
+    "applying the existing scope, coverage, and boundary guidance within those conditions."
+)
+
+
 _RECONCILIATION_GUIDANCE = (
     "Earlier designs are authoritative, including what they leave undefined.\n"
     "Replace behavior that needs missing support with the simplest behavior using only what earlier designs provide.\n"
     "State provisional decisions in the body when requirements leave a choice open, and align boundary cases.\n"
     "Clear resolved disagreements and do not report the same missing support again.\n"
     "Keep missing support in unresolved only when an explicit requirement needs it.\n"
-    "Preserve that requirement and cite its source and relevant text in the unresolved quote from the body."
+    "Preserve that requirement and cite its source and relevant text in the unresolved quote from the body.\n"
+    + _VERIFICATION_CONDITION_GUIDANCE
 )
 
 
@@ -2483,6 +2493,7 @@ def _build_generation_prompt(
             "Before finalizing, self-check that every capability and constraint mentioned in the depends_on documents is represented in the document body.",
         ])
     lines.extend([
+        _VERIFICATION_CONDITION_GUIDANCE,
         "Use concrete tool names, framework names, services, table names, endpoints, thresholds, counts, and timelines wherever applicable.",
         "Never use vague placeholders such as '推奨なし', '要検討', or 'TBD'.",
         f"Prefer a structure that covers: {preferred_sections}.",
