@@ -49,6 +49,7 @@ import stat
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping
 
+from codd.greenfield.written_files import recorded_test_writers, regular_project_file
 from codd.path_safety import resolve_project_path
 
 
@@ -139,14 +140,16 @@ def blocked_test_paths(outcome: Any) -> list[str]:
     the guard-event (the model tried to patch the test → scope guard blocked it),
     T2 is the legal claim (the model reported the defect without touching the test).
     """
-    paths: list[str] = []
-    seen: set[str] = set()
+    return list(_blocked_path_spellings(outcome))
+
+
+def _blocked_path_spellings(outcome: Any) -> dict[str, str]:
+    paths: dict[str, str] = {}
 
     def _add(raw: Any) -> None:
         text = _norm(raw)
-        if text and text not in seen:
-            seen.add(text)
-            paths.append(text)
+        if text:
+            paths.setdefault(text, str(raw).strip().replace("\\", "/"))
 
     for raw in list(getattr(outcome, "blocked_test_paths", None) or []):
         _add(raw)
@@ -229,7 +232,7 @@ def owning_task_for_path(
     tasks: list[Any],
     *,
     config: Mapping[str, Any] | None,
-    written_files: Mapping[str, list[str]] | None = None,
+    recorded_owner: str | None = None,
 ) -> Any | None:
     """The implement task that AUTHORED the test file at ``rel_path``.
 
@@ -259,16 +262,10 @@ def owning_task_for_path(
     if not candidates:
         return None
 
-    if written_files:
-        authors = {getattr(task, "task_id", None): task for task in candidates}
-        gate_ids = {getattr(task, "task_id", None) for task in tasks} - authors.keys()
-        # Removed tasks cannot be selected, but their writes still count toward ambiguity.
-        writers = [
-            task_id for task_id, paths in written_files.items()
-            if task_id not in gate_ids and isinstance(paths, list) and target in paths
-        ]
-        if len(writers) == 1 and writers[0] in authors:
-            return authors[writers[0]]
+    if recorded_owner is not None:
+        for candidate in candidates:
+            if getattr(candidate, "task_id", None) == recorded_owner:
+                return candidate
 
     prov_path, prov_node = first_generated_from(project_root, rel_path)
     if prov_path or prov_node:
@@ -351,7 +348,7 @@ def _declares_no_authored_artifact(task: Any, config: Mapping[str, Any] | None) 
         return False
 
 
-def _saved_written_files(project_root: Path) -> Mapping[str, list[str]]:
+def _saved_implement_record(project_root: Path) -> Mapping[str, Any]:
     """Read the implementation checkpoint's task writes when available."""
     from codd.greenfield.pipeline import load_session, session_path
 
@@ -362,8 +359,30 @@ def _saved_written_files(project_root: Path) -> Mapping[str, list[str]]:
         return {}
     stages = (session or {}).get("stages")
     implement = stages.get("implement") if isinstance(stages, Mapping) else None
-    written_files = implement.get("written_files") if isinstance(implement, Mapping) else None
-    return written_files if isinstance(written_files, Mapping) else {}
+    return implement if isinstance(implement, Mapping) else {}
+
+
+def _recorded_test_owners(
+    project_root: Path, tasks: list[Any], config: Mapping[str, Any] | None, test_dirs: list[str] | None,
+) -> dict[str, str]:
+    writers = recorded_test_writers(
+        project_root, tasks, _saved_implement_record(project_root), dict(config or {}),
+        test_roots=test_dirs, fallback_test_roots=_configured_test_dirs(config),
+    )
+    if not writers:
+        return {}
+
+    from codd.greenfield.implement_test_feedback import DeclaredOutputs
+
+    root = project_root.resolve()
+    try:
+        declarations = [DeclaredOutputs(root, getattr(task, "expected_outputs", ()) or ()) for task in tasks]
+    except (OSError, ValueError, RuntimeError):
+        return {}
+    return {
+        path: owner for path, owner in writers.items()
+        if not any(scope.matches(Path(path)) for scope in declarations)
+    }
 
 
 # ── the route ────────────────────────────────────────────────────────────────
@@ -408,21 +427,28 @@ def run_test_rederivation(
             reason="test re-derivation disabled (repair.test_rederivation.enabled=false)",
         )
 
-    paths = blocked_test_paths(outcome)
+    paths = _blocked_path_spellings(outcome)
     if not paths:
         return RederivationOutcome(
             STATUS_NOT_APPLICABLE, trigger=trigger,
             reason="no blocked test paths / test_defect_claim on the outcome",
         )
 
-    written_files = _saved_written_files(project_root)
+    recorded_owners = _recorded_test_owners(project_root, tasks, config, test_dirs)
     # Resolve eligible (path, task) pairs, recording why each ineligible path is
     # skipped so the caller can produce an HONEST terminal.
     eligible: list[tuple[str, Any]] = []
     skipped: list[str] = []
     budget_blocked = False
     header_missing = False
-    for path in paths:
+    for path, spelling in paths.items():
+        recorded_owner = None
+        if recorded_owners:
+            canonical = regular_project_file(project_root, spelling)
+            if canonical is not None:
+                recorded_owner = recorded_owners.get(canonical)
+                if recorded_owner is not None:
+                    path = canonical
         if not has_codd_generation_header(project_root, path):
             # PROVENANCE: a human-authored test is NEVER re-derived.
             skipped.append(path)
@@ -430,7 +456,7 @@ def run_test_rederivation(
             echo(f"[greenfield] test re-derivation: '{path}' has no codd generation header — human-authored, never re-derived.")
             continue
         task = owning_task_for_path(
-            project_root, path, tasks, config=config, written_files=written_files,
+            project_root, path, tasks, config=config, recorded_owner=recorded_owner,
         )
         if task is None:
             skipped.append(path)

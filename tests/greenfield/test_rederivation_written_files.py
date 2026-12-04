@@ -10,10 +10,12 @@ from codd.greenfield.test_rederivation import (
     STATUS_RED,
     run_test_rederivation,
 )
+from codd.greenfield.written_files import task_fingerprint
 
 
 TEST_PATH = "tests/x.py"
 DESIGN = "docs/design/shared.md"
+CONFIG = {"scan": {"source_dirs": ["src"], "test_dirs": ["tests"]}}
 
 
 @pytest.fixture
@@ -32,22 +34,33 @@ def rederivation(tmp_path):
     calls = []
     budget = {}
 
-    def run(written_files, *, gate=False):
+    def run(written_files, *, gate=False, claim=TEST_PATH, link=None, declared=False, legacy=False):
         current_tasks = list(tasks)
         if gate:
             current_tasks.insert(
                 0, ImplementTaskRef("gate", DESIGN, ("tests",), expected_outputs=("pytest -q output",)),
             )
+        if declared:
+            current_tasks[1] = ImplementTaskRef("second", DESIGN, ("tests",), expected_outputs=(TEST_PATH,))
+        if link:
+            alias, target = link
+            if target == "subdir":
+                (test_file.parent / target).mkdir()
+            (tmp_path / alias).symlink_to(target)
         session = new_session({})
         record = session["stages"]["implement"]
         record.update(status="done", units={task.task_id: "done" for task in current_tasks})
         if written_files is not None:
             record["written_files"] = written_files
+            if not legacy:
+                record["written_file_fingerprints"] = {
+                    task.task_id: task_fingerprint(task, CONFIG) for task in current_tasks
+                }
         save_session(tmp_path, session)
         return run_test_rederivation(
             tmp_path,
-            outcome=SimpleNamespace(test_defect_claim=[{"file": TEST_PATH}]),
-            config={"scan": {"source_dirs": ["src"], "test_dirs": ["tests"]}},
+            outcome=SimpleNamespace(test_defect_claim=[{"file": claim}]),
+            config=CONFIG,
             tasks=current_tasks,
             implement_runner=lambda task, feedback: calls.append(task.task_id),
             verify=lambda: SimpleNamespace(passed=False),
@@ -102,3 +115,47 @@ def test_y9_gate_task_does_not_count_as_a_writer(rederivation, written_files, ow
 
     assert result.rederived_tasks == calls == [owner]
     assert budget == {owner: 1}
+
+
+@pytest.mark.parametrize("claim", ["tests/../tests/x.py", "tests//x.py"])
+def test_y13_normalizes_the_claim_before_selecting_the_writer(rederivation, claim):
+    run, calls, budget = rederivation
+
+    result = run({"third": [TEST_PATH]}, claim=claim)
+
+    assert result.rederived_tasks == calls == ["third"]
+    assert result.rederived_paths == [TEST_PATH]
+    assert budget == {"third": 1}
+
+
+@pytest.mark.parametrize(("claim", "written"), [
+    ("tests/alias.py", TEST_PATH),
+    (TEST_PATH, "tests/alias.py"),
+    ("tests/overlay/../x.py", TEST_PATH),
+])
+def test_y13_a_symlink_in_the_claim_or_record_leaves_the_legacy_owner(rederivation, claim, written):
+    run, calls, budget = rederivation
+    link = ("tests/overlay", "subdir") if "overlay" in claim else ("tests/alias.py", "x.py")
+
+    result = run({"third": [written]}, claim=claim, link=link)
+
+    assert result.rederived_tasks == calls == ["first"]
+    assert budget == {"first": 1}
+
+
+def test_t2_declared_output_keeps_its_owner(rederivation):
+    run, calls, budget = rederivation
+
+    result = run({"third": [TEST_PATH]}, declared=True)
+
+    assert result.rederived_tasks == calls == ["second"]
+    assert budget == {"second": 1}
+
+
+def test_t2_v2_session_without_a_fingerprint_keeps_its_legacy_owner(rederivation):
+    run, calls, budget = rederivation
+
+    result = run({"third": [TEST_PATH]}, legacy=True)
+
+    assert result.rederived_tasks == calls == ["first"]
+    assert budget == {"first": 1}

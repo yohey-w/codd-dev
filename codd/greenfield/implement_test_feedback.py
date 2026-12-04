@@ -29,6 +29,7 @@ from codd.greenfield.pipeline import (
     _declared_output_is_file_path,
     _is_glob_decl,
 )
+from codd.greenfield.written_files import record_task_writes, recorded_test_writers
 from codd.implementer import COMMENT_PREFIX_BY_SUFFIX, _resolve_design_path
 from codd.languages.builtin_adapters import ensure_builtin_adapters_registered
 from codd.languages.contract import resolve_language_profile
@@ -508,11 +509,11 @@ def _captured_test_output(*streams: str | bytes | None) -> str:
 
 class _Feedback:
     def __init__(self, pipeline, root, tasks, state, options, config, adapter, test_roots, sources,
-                 callable_assertions, *, source_extensions=(), layout_code_roots=(), written_files=None):
+                 callable_assertions, *, source_extensions=(), layout_code_roots=(), implement_record=None):
         self.pipeline = pipeline
         self.root = root
         self.tasks = tasks
-        self.written_files = written_files or {}
+        self.implement_record = implement_record
         self.state = state
         self.pending_unstable = state.setdefault("pending_unstable", {})
         # Older checkpoints did not establish ownership from the failed run.
@@ -552,19 +553,16 @@ class _Feedback:
         return outputs
 
     def add_written_file_claims(self, outputs: dict[str, DeclaredOutputs]) -> set[Path]:
-        writers: dict[Path, set[str]] = defaultdict(set)
-        for task_id, files in self.written_files.items():
-            for rel in files:
-                entry = self.target.get(rel)
-                if entry is not None and stat.S_ISREG(entry.mode):
-                    writers[Path(rel)].add(task_id)
-
         claims = {}
-        for path, owners in writers.items():
-            if len(owners) != 1 or any(scope.matches(path) for scope in outputs.values()):
+        writers = recorded_test_writers(
+            self.root, self.tasks, self.implement_record or {}, self.config, test_roots=self.test_roots,
+        )
+        for rel, owner in writers.items():
+            entry = self.target.get(rel)
+            if entry is None or not stat.S_ISREG(entry.mode):
                 continue
-            owner = next(iter(owners))
-            if owner in outputs and not outputs[owner].excludes(path):
+            path = Path(rel)
+            if not outputs[owner].excludes(path) and not any(scope.matches(path) for scope in outputs.values()):
                 claims[path] = owner
         for path, owner in claims.items():
             outputs[owner].paths[path] = False
@@ -1423,6 +1421,13 @@ class _Feedback:
             round_record["screened"].clear()
             suite = candidate
         self.snapshot.restore(self.target)
+        if attempt["decision"] == "accepted" and self.implement_record is not None:
+            record_task_writes(
+                self.implement_record, task,
+                {rel: True for rel, entry in _writes(before, self.target).items()
+                 if entry is not None and stat.S_ISREG(entry.mode)},
+                self.config,
+            )
         for case in unstable:
             self.pending_unstable.pop(case, None)
         summary = (
@@ -1810,4 +1815,4 @@ def run_implement_test_feedback(pipeline, root, tasks, record, options) -> None:
               test_roots, source_dirs or [],
               profile.tests.assertion_hints.get("feedback_callable_assertions", ()),
               source_extensions=profile.identity.file_extensions, layout_code_roots=layout_code_roots,
-              written_files=record.get("written_files")).run(rounds)
+              implement_record=record).run(rounds)
