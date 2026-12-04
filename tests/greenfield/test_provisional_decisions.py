@@ -67,7 +67,7 @@ APPENDIX = (
 BASELINE = {
     "prompt:elicit": "01e238f4a4d36403d89a6d845de6de58462fff331bcc289abe4d94d89c5a70cf",
     "prompt:plan": "08df635a92f757161394bd294359d5f2e3a3d0dd7311e46644090898eb8fb8af",
-    "prompt:generate": "263b38200e095e3424556acf2973ac3d7faa0c2e3f8fed054f817cff896e2808",
+    "prompt:generate": "e07238a34a31926645d7a0db0b0b9d20dc26603a8bfc20b1f09e658e82852869",
     "codd/codd.yaml": "99e3da4b619e9935dfee0562ab50269b350f299d02c0d219a5ad04401efce8ae",
     "docs/design/reservations.md": "4a34d0c2f68f023ee5f2a4268f84091ee1c93236266de63b9c78951a47ed57c4",
     "docs/requirements/requirements.md": "b6284e2bf91f8758d9ae6ff08182872a9a2a6914e635806fae13d43b11382000",

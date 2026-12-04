@@ -487,10 +487,10 @@ def test_unmanaged_generation_prompts_match_legacy_bytes(tmp_path, mock_ai_cli):
         prompts[0] = prompts[0].replace(added, "", 1)
     # Matches d943740 with the W43 verification guidance added to each prompt.
     assert [hashlib.sha256(prompt.encode("utf-8")).hexdigest() for prompt in prompts] == [
-        "494165618ac10f629b42d87859cebe6e9a096f968386d05c90902838fe255e01",
-        "68ca4efe75ac333cf07086d96528c74a4774d22ade796fa63f89ed1116834162",
-        "278b1570dc6a7e9e8930a01e9f3e47236e0d0bcb8538a7023d8ae2ce8aec302f",
-        "54a5785da5dec7a9b0f3bbbcaaceada9d728bf9d62206299664db1492560b423",
+        "5114a1b4b6b96bdddc6ab99fc9d8a59a910fb3230d406af978ebee2b0403ab8f",
+        "7cab6971bd23163534fc1ddb3abd3b38b9dad2159d36475af6a66842453ebb32",
+        "0b9516fa43b0f55c184535588a6fe13e07cf3c287d7a6270df09a982b229d4e1",
+        "218ef7a057dbc9c377e5e3f6484d5b033fab8a577ad2f5258c3d271b6e5614fc",
     ]
 
 
@@ -510,7 +510,7 @@ def test_explicitly_disabled_generation_prompts_match_legacy_bytes(tmp_path, moc
 
     # Matches d943740 with the W43 verification guidance added.
     assert hashlib.sha256(mock_ai_cli[2]["input"].encode("utf-8")).hexdigest() == (
-        "9e1e3fab5c48c99ff92873c21a1c3e9715a124ed31e4d0c6554463dc9ccd44aa"
+        "eebd22622ad213bd38b69eab2c22e9ddac118560f7844e68454b8432383e5a19"
     )
 
 

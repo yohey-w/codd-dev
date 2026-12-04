@@ -821,11 +821,13 @@ class _ReconciliationScopeError(ValueError):
 
 
 _VERIFICATION_CONDITION_GUIDANCE = (
-    "Trace each mandatory verification condition to a stated requirement or a previously recorded decision "
-    "(provisional or human-confirmed), keeping incidental setup choices such as how test data is created "
-    "out of the pass criteria.\n"
-    "Cover every required behavior with the smallest sufficient evidence under the stated conditions, "
-    "applying the existing scope, coverage, and boundary guidance within those conditions."
+    "Base each mandatory verification condition only on a stated requirement, a recorded decision "
+    "(provisional or human-confirmed, including provisional decisions stated in this document's body), "
+    "or a design document this document depends on, and keep incidental setup choices such as how test data "
+    "is created out of the pass criteria.\n"
+    "Cover every behavior defined by those sources, including boundary cases, using the smallest sufficient "
+    "evidence under the stated conditions and applying the existing scope, coverage, and boundary guidance "
+    "within those conditions."
 )
 
 
