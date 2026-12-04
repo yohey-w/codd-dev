@@ -20,12 +20,10 @@ import pytest
 _UNREPORTED_LAUNCH = pytest.StashKey[Path]()
 _SELECTED_PROBE = pytest.StashKey["_Probe"]()
 _ENVIRONMENT_ERRNOS = {
-    errno.EACCES, errno.EPERM, errno.ECONNREFUSED, errno.ECONNRESET,
-    errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EADDRINUSE,
+    errno.EACCES, errno.EPERM, errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EADDRINUSE,
 }
 _ENVIRONMENT_DIAGNOSTIC = re.compile(
-    r"\b(?:EACCES|EPERM|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|EADDRINUSE|"
-    r"ERR_NETWORK_ACCESS_DENIED|ERR_CONNECTION_REFUSED)\b"
+    r"\b(?:EACCES|EPERM|EHOSTUNREACH|ENETUNREACH|EADDRINUSE|ERR_NETWORK_ACCESS_DENIED)\b"
 )
 _MISSING_IMPORT = re.compile(
     r"^\s*(?:(?:ModuleNotFoundError|ImportError): No module named |"
@@ -293,7 +291,7 @@ class _Probe:
                 outputs.extend((exc.stdout, exc.stderr))
             if isinstance(exc, AssertionError) and (problem := _shell_launch_problem(str(exc))):
                 return problem
-            if isinstance(exc, (PermissionError, ConnectionError)):
+            if isinstance(exc, PermissionError):
                 return f"test environment denied access: {exc}"
             if not isinstance(exc, AssertionError) and _ENVIRONMENT_DIAGNOSTIC.search(str(exc)):
                 return f"test environment denied access: {exc}"

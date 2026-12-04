@@ -375,7 +375,7 @@ def test_candidate_rejection_restores_bytes(project_factory, mode):
 @pytest.mark.parametrize(("change", "reason"), [
     ("missing", "external import"),
     ("permission", "denied access"),
-    ("connection", "denied access"),
+    ("connection", None),
     ("address", "denied access"),
     ("executable", "test executable unavailable"),
     ("provision", "missing fixture asset"),
@@ -399,11 +399,88 @@ def test_environment_failure_skips_feedback(project_factory, change, reason):
     result = pipeline.run(root)
     assert result.status == "success", result.error
     state = feedback(root)
-    skip = state.get("skipped") or state["rounds"][0]["skipped"]
-    assert reason in skip
-    assert "feedback case" not in trace.read_text()
-    assert any("skipped" in line and reason in line for line in stdout)
+    if change == "connection":
+        [round_record] = state["rounds"]
+        assert "skipped" not in round_record
+        [attempt] = round_record["attempts"]
+        assert attempt["owner"] == "case"
+        assert f"{TEST_FILE}::test_environment" in {failure["case"] for failure in attempt["returned_failures"]}
+        assert "feedback case" in trace.read_text().splitlines()
+    else:
+        skip = state.get("skipped") or state["rounds"][0]["skipped"]
+        assert reason in skip
+        assert "feedback case" not in trace.read_text()
+        assert any("skipped" in line and reason in line for line in stdout)
     assert "verify" in trace.read_text().splitlines()
+
+
+@pytest.mark.parametrize(("body", "detail"), [
+    pytest.param(
+        """\
+    import httpx
+
+    def local_server(request):
+        assert request.method == "POST"
+        assert request.url.path == "/form"
+        assert request.read() == b"value=7"
+        error = ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")
+        raise httpx.ReadError(str(error), request=request) from error
+
+    with httpx.Client(transport=httpx.MockTransport(local_server)) as client:
+        client.post("http://localhost/form", data={"value": "7"})
+""",
+        "ConnectionResetError:", id="reset-after-post",
+    ),
+    pytest.param("    raise ConnectionRefusedError('fixture offline')", "ConnectionRefusedError:", id="refused"),
+    pytest.param("    raise BrokenPipeError('peer closed the pipe')", "BrokenPipeError:", id="broken-pipe"),
+    pytest.param("    raise ConnectionAbortedError('peer aborted')", "ConnectionAbortedError:", id="aborted"),
+    pytest.param(
+        "    raise SocketReadError(errno.ECONNRESET, 'fixture socket error')",
+        "SocketReadError:", id="reset-errno",
+    ),
+    pytest.param(
+        "    raise SocketReadError(errno.ECONNREFUSED, 'fixture socket error')",
+        "SocketReadError:", id="refused-errno",
+    ),
+    pytest.param("    raise RuntimeError('ECONNREFUSED')", "RuntimeError: ECONNREFUSED", id="exception-diagnostic"),
+    pytest.param(
+        "    print('ERR_CONNECTION_REFUSED')\n    raise RuntimeError('POST failed')",
+        "RuntimeError: POST failed", id="captured-diagnostic",
+    ),
+])
+def test_connection_failures_reach_owner(project_factory, body, detail):
+    source = TESTS + "\nimport errno\n\nclass SocketReadError(OSError):\n    pass\n\n"
+    source += "def test_connection_failure():\n" + body + "\n"
+    pipeline, root, trace, _ = project_factory(initial={"case": {TEST_FILE: source}}, fixes={})
+    result = pipeline.run(root)
+    assert result.status == "success", result.error
+    [round_record] = feedback(root)["rounds"]
+    assert "skipped" not in round_record, round_record.get("skipped")
+    [attempt] = round_record["attempts"]
+    assert attempt["owner"] == "case"
+    assert {failure["case"] for failure in attempt["returned_failures"]} == {
+        f"{TEST_FILE}::test_connection_failure", f"{TEST_FILE}::test_subject",
+    }
+    assert trace.read_text().splitlines().count("feedback case") == 1
+    assert detail in trace.with_name("prompt-case").read_text()
+
+
+@pytest.mark.parametrize(("body", "reason"), [
+    pytest.param("raise PermissionError('fixture blocked')", "denied access", id="permission"),
+    pytest.param("raise OSError(errno.EHOSTUNREACH, 'host unreachable')", "denied access", id="unreachable"),
+    pytest.param("raise OSError(errno.EADDRINUSE, 'port taken')", "denied access", id="address-in-use"),
+    pytest.param("import no_such_feedback_fixture_dependency", "external import", id="external-import"),
+])
+def test_environment_failures_still_skip_round(project_factory, body, reason):
+    source = TESTS + "\nimport errno\n\ndef test_environment():\n    " + body + "\n"
+    pipeline, root, trace, _ = project_factory(initial={"case": {TEST_FILE: source}})
+    result = pipeline.run(root)
+    assert result.status == "success", result.error
+    [round_record] = feedback(root)["rounds"]
+    assert reason in round_record["skipped"]
+    assert round_record["runs"][0]["failures_and_errors"] == 2
+    assert round_record["attempts"] == []
+    assert "feedback case" not in trace.read_text().splitlines()
 
 
 def test_tls_library_error_code_is_not_an_environment_failure(project_factory):
