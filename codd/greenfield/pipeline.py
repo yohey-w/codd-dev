@@ -64,9 +64,7 @@ truth for ``codd greenfield --resume``. Written after every completed unit::
       implement:                             # unit-tracked stage
         status: pending
         units: {"docs/design/auth.md": pending}
-        written_files: {}                     # task ID -> relative paths
-        written_file_fingerprints: {}         # task ID -> design/output/scope SHA-256
-        written_file_symlink_targets: {}      # task ID -> destinations written only via symlink
+        written_files: {}                     # task ID -> relative path -> write evidence
       verify:    {status: pending}
       propagate: {status: pending}
       check:     {status: pending}
@@ -112,7 +110,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 # Leaf module (stdlib-only imports): safe to import at module load, no cycle.
-from codd.greenfield.written_files import collect_task_writes, record_task_writes
+from codd.greenfield.written_files import FileWrite, collect_task_writes, record_task_writes
 from codd.path_safety import has_plausible_file_extension, is_glob_decl, resolve_project_path
 from codd.requirement_appendix import UnreadableRequirementAppendix
 
@@ -1745,7 +1743,7 @@ class GreenfieldPipeline:
         for task in tasks:
             if record["units"][task.task_id] == STATUS_DONE:
                 continue
-            written_files: dict[str, bool] = {}
+            written_files: dict[str, FileWrite] = {}
             runner = self.implement_task_runner or partial(
                 self._default_implement_task_runner, written_files=written_files,
             )
@@ -3020,7 +3018,7 @@ class GreenfieldPipeline:
             config = {}
 
         record = self._session_ref["stages"]["implement"] if self._session_ref is not None else None
-        writes: list[tuple[ImplementTaskRef, dict[str, bool]]] = []
+        writes: list[tuple[ImplementTaskRef, dict[str, FileWrite]]] = []
         reimplement = partial(self._reimplement_tasks, feedback_rows=feedback_rows)
         if record is not None:
             reimplement = partial(reimplement, written_files=writes)
@@ -3029,7 +3027,7 @@ class GreenfieldPipeline:
             if record is None or not writes:
                 return
             for task, paths in writes:
-                record_task_writes(record, task, {path: direct for path, direct in paths.items() if allowed(path)}, config)
+                record_task_writes(record, task, {path: write for path, write in paths.items() if allowed(path)}, config)
             self._checkpoint(project_root)
 
         # A rerun is FENCED (scoped execution) when the scope carries non-empty
@@ -3090,7 +3088,7 @@ class GreenfieldPipeline:
         *,
         feedback_rows: Any = None,
         feedback_output_paths: DeclaredOutputs | None = None,
-        written_files: list[tuple[ImplementTaskRef, dict[str, bool]]] | None = None,
+        written_files: list[tuple[ImplementTaskRef, dict[str, FileWrite]]] | None = None,
     ) -> dict[str, float]:
         """Re-run ``implement_tasks`` for each given task carrying ``feedback``.
 
@@ -3329,7 +3327,7 @@ class GreenfieldPipeline:
         coverage_gate: bool,
         chunk_size: int | None,
         timeout_per_chunk: int,
-        written_files: dict[str, bool] | None = None,
+        written_files: dict[str, FileWrite] | None = None,
     ) -> str:
         from codd.config import load_project_config
         from codd.implementer import implement_tasks

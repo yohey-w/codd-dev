@@ -8,7 +8,7 @@ import stat
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 from codd.path_safety import project_relative_path
 
@@ -50,56 +50,57 @@ def task_fingerprint(task: Any, config: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
-def collect_task_writes(root: Path, paths: Iterable[Path]) -> dict[str, bool]:
-    """Map written destinations to whether the task wrote them through a direct path."""
-    writes: dict[str, bool] = {}
+class FileWrite(TypedDict):
+    sha256: str
+    via_symlink: bool
+
+
+def file_write(data: bytes, *, via_symlink: bool = False) -> FileWrite:
+    return {"sha256": hashlib.sha256(data).hexdigest(), "via_symlink": via_symlink}
+
+
+def _read_file(root: Path, path: str) -> bytes | None:
+    try:
+        return (root / path).read_bytes()
+    except OSError:
+        return None
+
+
+def _resolved_relative(root: Path, path: str | Path) -> str | None:
+    try:
+        return project_relative_path(root, path)
+    except RuntimeError:  # Older Python raises on a symlink loop.
+        return None
+
+
+def collect_task_writes(root: Path, paths: Iterable[Path]) -> dict[str, FileWrite]:
+    """Capture content at the end of a task, before the next task can overwrite it."""
+    writes: dict[str, FileWrite] = {}
     for path in paths:
         direct = regular_project_file(root, path)
-        if direct is not None:
-            writes[direct] = True
+        resolved = direct or _resolved_relative(root, path)
+        if resolved is None or (direct is None and regular_project_file(root, resolved) is None):
             continue
-        try:
-            resolved = project_relative_path(root, path)
-        except RuntimeError:  # Older Python raises on a symlink loop.
-            continue
-        if resolved is not None and regular_project_file(root, resolved) is not None:
-            # This write can disqualify another writer, but cannot confer ownership.
-            writes.setdefault(resolved, False)
+        if (data := _read_file(root, resolved)) is not None:
+            # Alias writes can disqualify another writer, but confer no ownership.
+            writes[resolved] = file_write(data, via_symlink=direct is None)
     return writes
 
 
 def record_task_writes(
-    record: dict[str, Any], task: Any, paths: Mapping[str, bool], config: dict[str, Any],
+    record: dict[str, Any], task: Any, paths: Mapping[str, FileWrite], config: dict[str, Any],
 ) -> None:
     if not paths:
         return
-    files = set(paths)
-    direct = {path for path, eligible in paths.items() if eligible}
     fingerprint = task_fingerprint(task, config)
     written = record.get("written_files")
     if not isinstance(written, dict):
         written = record["written_files"] = {}
-    fingerprints = record.get("written_file_fingerprints")
-    if not isinstance(fingerprints, dict):
-        fingerprints = record["written_file_fingerprints"] = {}
-    symlink_targets = record.get("written_file_symlink_targets")
-    if not isinstance(symlink_targets, dict):
-        symlink_targets = {}
-    previous = written.get(task.task_id)
-    if fingerprints.get(task.task_id) == fingerprint and isinstance(previous, list):
-        previous_files = {path for path in previous if isinstance(path, str)}
-        files.update(previous_files)
-        previous_aliases = symlink_targets.get(task.task_id, ())
-        if isinstance(previous_aliases, (list, tuple)):
-            direct.update(previous_files.difference(path for path in previous_aliases if isinstance(path, str)))
-    via_symlink = files - direct
-    if via_symlink:
-        symlink_targets[task.task_id] = sorted(via_symlink)
-        record["written_file_symlink_targets"] = symlink_targets
-    else:
-        symlink_targets.pop(task.task_id, None)
-    written[task.task_id] = sorted(files)
-    fingerprints[task.task_id] = fingerprint
+    files = written.get(task.task_id)
+    if not isinstance(files, dict):
+        files = written[task.task_id] = {}
+    # Reusing an ID does not erase evidence about the files its previous task wrote.
+    files.update({path: {**write, "task_fingerprint": fingerprint} for path, write in paths.items()})
 
 
 def _relative_roots(root: Path, paths: Iterable[str | Path]) -> tuple[Path, ...]:
@@ -124,22 +125,20 @@ def recorded_test_writers(
     *,
     test_roots: Iterable[str | Path] | None = None,
     fallback_test_roots: Iterable[str | Path] = (),
+    snapshot: Mapping[str, bytes] | None = None,
 ) -> dict[str, str]:
     """Return candidate test owners backed by a current writer's record.
 
-    Callers check declarations separately. Stale or removed writers cannot own
-    a file, and an additional writer's record leaves ownership ambiguous.
+    Callers check declarations separately. Multiple writers remain ambiguous.
+    A sole writer must match both the current task and the file's current bytes.
     """
     from codd.greenfield.pipeline import _task_declares_no_authored_artifact
     from codd.languages.contract import resolve_language_profile
     from codd.languages.registry import UnknownLanguageError
+    from codd.project_types import _normalize_dirs
 
     written = record.get("written_files")
-    fingerprints = record.get("written_file_fingerprints")
-    if not isinstance(written, Mapping) or not isinstance(fingerprints, Mapping):
-        return {}
-    symlink_targets = record.get("written_file_symlink_targets", {})
-    if not isinstance(symlink_targets, Mapping):
+    if not isinstance(written, Mapping):
         return {}
 
     try:
@@ -156,7 +155,12 @@ def recorded_test_writers(
         source_roots = [source_set.root.partition("/{")[0] for source_set in profile.layout.source_sets]
     root = root.resolve()
     tests = _relative_roots(root, test_roots) if isinstance(test_roots, (list, tuple)) else ()
-    sources = _relative_roots(root, source_roots) if isinstance(source_roots, (list, tuple)) else ()
+    source_spellings = _relative_roots(root, source_roots) if isinstance(source_roots, (list, tuple)) else ()
+    # Placement collapses parent steps before the filesystem follows links.
+    sources = set(source_spellings)
+    for spelling in (*source_spellings, *_normalize_dirs(source_roots)):
+        if (resolved := _resolved_relative(root, spelling)) is not None:
+            sources.add(Path(resolved))
     colocated = {
         Path(test_set.root): test_set.file_globs for test_set in test_sets if test_set.colocated
     }
@@ -174,33 +178,34 @@ def recorded_test_writers(
                 return True
         return False
 
-    current = {task.task_id: task for task in tasks}
-    gate_ids = {
-        task_id for task_id, task in current.items()
-        if task_id in written and _task_declares_no_authored_artifact(task, config)
+    current = {task.task_id: task for task in tasks if isinstance(written.get(task.task_id), Mapping)}
+    fingerprints = {task_id: task_fingerprint(task, config) for task_id, task in current.items()}
+    gates = {
+        task_id for task_id, task in current.items() if _task_declares_no_authored_artifact(task, config)
     }
-    writers: dict[str, set[str]] = defaultdict(set)
+    writers: dict[str, list[tuple[str, Mapping[str, Any]]]] = defaultdict(list)
     for task_id, files in written.items():
-        if task_id in gate_ids or not isinstance(files, list):
+        if not isinstance(files, Mapping):
             continue
-        for raw in files:
-            if not isinstance(raw, str):
+        for path, write in files.items():
+            if not isinstance(path, str) or not isinstance(write, Mapping):
                 continue
-            path = regular_project_file(root, raw)
-            if path == raw and in_test_tree(raw):
-                writers[raw].add(task_id)
+            fingerprint = write.get("task_fingerprint")
+            if task_id in gates and fingerprint == fingerprints[task_id]:
+                continue  # A reused ID may still carry an earlier, authored write.
+            if isinstance(fingerprint, str) and isinstance(write.get("sha256"), str) and in_test_tree(path):
+                writers[path].append((task_id, write))
 
-    matching = {
-        task_id for task_id in (written.keys() & current.keys()) - gate_ids
-        if isinstance(fingerprints.get(task_id), str)
-        and fingerprints[task_id] == task_fingerprint(current[task_id], config)
-    }
     owners = {}
-    for path, ids in writers.items():
-        if len(ids) != 1:
+    for path, entries in writers.items():
+        if len(entries) != 1:
             continue
-        task_id = next(iter(ids))
-        aliases = symlink_targets.get(task_id, ())
-        if task_id in matching and isinstance(aliases, (list, tuple)) and path not in aliases:
+        task_id, write = entries[0]
+        if (write["task_fingerprint"] != fingerprints.get(task_id)
+                or write.get("via_symlink") is not False
+                or regular_project_file(root, path) != path):
+            continue
+        data = snapshot.get(path) if snapshot is not None else _read_file(root, path)
+        if data is not None and write["sha256"] == hashlib.sha256(data).hexdigest():
             owners[path] = task_id
     return owners

@@ -29,7 +29,7 @@ from codd.greenfield.pipeline import (
     _declared_output_is_file_path,
     _is_glob_decl,
 )
-from codd.greenfield.written_files import record_task_writes, recorded_test_writers
+from codd.greenfield.written_files import file_write, record_task_writes, recorded_test_writers
 from codd.implementer import COMMENT_PREFIX_BY_SUFFIX, _resolve_design_path
 from codd.languages.builtin_adapters import ensure_builtin_adapters_registered
 from codd.languages.contract import resolve_language_profile
@@ -556,11 +556,9 @@ class _Feedback:
         claims = {}
         writers = recorded_test_writers(
             self.root, self.tasks, self.implement_record or {}, self.config, test_roots=self.test_roots,
+            snapshot={rel: entry.data for rel, entry in self.target.items() if stat.S_ISREG(entry.mode)},
         )
         for rel, owner in writers.items():
-            entry = self.target.get(rel)
-            if entry is None or not stat.S_ISREG(entry.mode):
-                continue
             path = Path(rel)
             if not outputs[owner].excludes(path) and not any(scope.matches(path) for scope in outputs.values()):
                 claims[path] = owner
@@ -1424,7 +1422,7 @@ class _Feedback:
         if attempt["decision"] == "accepted" and self.implement_record is not None:
             record_task_writes(
                 self.implement_record, task,
-                {rel: True for rel, entry in _writes(before, self.target).items()
+                {rel: file_write(entry.data) for rel, entry in _writes(before, self.target).items()
                  if entry is not None and stat.S_ISREG(entry.mode)},
                 self.config,
             )

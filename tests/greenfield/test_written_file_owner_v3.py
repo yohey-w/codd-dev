@@ -135,8 +135,8 @@ def test_y10_feedback_cannot_rewrite_source_through_recorded_test_alias(project,
     assert (attempt["owner"], attempt["recipient"], attempt["decision"]) == ("a", "test", "rejected")
     assert "write outside declared outputs" in attempt["reason"]
     assert (root / BODY).read_text().endswith("answer = 1\n")
-    assert record["written_files"]["a"] == [BODY, A_TEST]
-    assert record["written_file_symlink_targets"]["a"] == [BODY]
+    assert set(record["written_files"]["a"]) == {BODY, A_TEST}
+    assert record["written_files"]["a"][BODY]["via_symlink"] is True
 
 
 @pytest.mark.parametrize(("scoped", "via_symlink"), [(False, False), (True, False), (False, True)])
@@ -173,9 +173,10 @@ def test_y11_an_oracle_overwrite_makes_the_record_ambiguous(project, monkeypatch
     assert [(phase, task) for phase, task in calls if phase == "feedback"] == []
     assert (root / EXTRA).read_text().endswith(amended)
     assert not (root / NEIGHBOR).exists()
-    assert record["written_files"] == {"a": [A_TEST, EXTRA], "b": [B_TEST, EXTRA]}
-    if via_symlink:
-        assert record["written_file_symlink_targets"]["b"] == [EXTRA]
+    assert {task: set(files) for task, files in record["written_files"].items()} == {
+        "a": {A_TEST, EXTRA}, "b": {B_TEST, EXTRA},
+    }
+    assert record["written_files"]["b"][EXTRA]["via_symlink"] is via_symlink
     [round_record] = record["test_feedback"]["rounds"]
     assert round_record["stop"] and round_record["unowned_failures"] == {EXTRA: 1}
     assert _rederive(root, tasks) == (["b"], {"b": 1})
@@ -209,7 +210,7 @@ def test_y12_a_resumed_task_with_the_same_id_cannot_inherit_the_old_writes(proje
     record = _run(resumed, root, resume=True)
 
     assert calls == [("initial", "b"), ("initial", "c"), ("initial", "a")]
-    assert record["written_files"]["a"] == [A_TEST, EXTRA]
+    assert set(record["written_files"]["a"]) == {A_TEST, EXTRA}
     [round_record] = record["test_feedback"]["rounds"]
     assert round_record["stop"] and round_record["unowned_failures"] == {EXTRA: 1}
     assert _rederive(root, tasks) == (["b"], {"b": 1})

@@ -1,5 +1,6 @@
 """W53: test re-derivation prefers a uniquely recorded author."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -10,7 +11,7 @@ from codd.greenfield.test_rederivation import (
     STATUS_RED,
     run_test_rederivation,
 )
-from codd.greenfield.written_files import task_fingerprint
+from codd.greenfield.written_files import file_write, record_task_writes, task_fingerprint
 
 
 TEST_PATH = "tests/x.py"
@@ -50,12 +51,19 @@ def rederivation(tmp_path):
         session = new_session({})
         record = session["stages"]["implement"]
         record.update(status="done", units={task.task_id: "done" for task in current_tasks})
-        if written_files is not None:
+        if legacy:
             record["written_files"] = written_files
-            if not legacy:
+            if legacy == 3:
                 record["written_file_fingerprints"] = {
                     task.task_id: task_fingerprint(task, CONFIG) for task in current_tasks
                 }
+        else:
+            by_id = {task.task_id: task for task in current_tasks}
+            for task_id, paths in (written_files or {}).items():
+                writer = by_id.get(task_id, replace(tasks[0], task_id=task_id))
+                record_task_writes(
+                    record, writer, {path: file_write(test_file.read_bytes()) for path in paths}, CONFIG,
+                )
         save_session(tmp_path, session)
         return run_test_rederivation(
             tmp_path,
@@ -152,10 +160,11 @@ def test_t2_declared_output_keeps_its_owner(rederivation):
     assert budget == {"second": 1}
 
 
-def test_t2_v2_session_without_a_fingerprint_keeps_its_legacy_owner(rederivation):
+@pytest.mark.parametrize("legacy", [2, 3])
+def test_t2_session_without_content_hashes_keeps_its_legacy_owner(rederivation, legacy):
     run, calls, budget = rederivation
 
-    result = run({"third": [TEST_PATH]}, legacy=True)
+    result = run({"third": [TEST_PATH]}, legacy=legacy)
 
     assert result.rederived_tasks == calls == ["first"]
     assert budget == {"first": 1}

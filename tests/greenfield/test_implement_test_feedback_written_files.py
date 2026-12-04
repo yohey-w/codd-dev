@@ -114,7 +114,9 @@ def test_y1_single_writer_receives_and_repairs_extra_test_after_resume(checkpoin
     assert [f["file"] for f in attempt["returned_failures"]] == [EXTRA]
     assert (attempt["suite_before"], attempt["suite_after"], attempt["isolated_after"]) == (1, 0, 0)
     assert (root / EXTRA).read_text().endswith(FIXED)
-    assert session["stages"]["implement"]["written_files"] == {"a": [A_TEST, EXTRA], "b": [B_TEST]}
+    assert {task: set(files) for task, files in session["stages"]["implement"]["written_files"].items()} == {
+        "a": {A_TEST, EXTRA}, "b": {B_TEST},
+    }
     assert "[greenfield] implement a: 2 file(s) generated" in stdout
 
 
