@@ -153,6 +153,11 @@ class _Probe:
                 continue
             if target == requested or requested.is_dir() and target.is_relative_to(requested):
                 config.args[:] = [f"{target}::{selection}"]
+                # Present the narrowed run as an explicit command-line selection,
+                # as a developer passing the test id would see it.
+                args_source = getattr(pytest.Config, "ArgsSource", None)
+                if args_source is not None:
+                    config.args_source = args_source.ARGS
                 return True
         return False
 

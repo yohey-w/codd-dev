@@ -3713,10 +3713,13 @@ def _test_writing_guidance() -> str:
         "files or tests must pass when the selected tests pass. The verification harness runs tests "
         "that way.\n"
         "- A whole-suite check (for example, that every behavior, operation or requirement has passing "
-        "evidence) applies only to a run of the whole suite without an explicit file or test "
-        "selection. Decide this from the run's explicit selection, as a developer's selection is seen. "
-        "In a selected run, such a check must not change the result; the selected tests' own checks "
-        "still apply.\n\n"
+        "evidence) must run in every run of the whole suite and fail that run when evidence is missing. "
+        "It must not change the result of a run that selects specific files or tests; the selected "
+        "tests' own checks still apply.\n"
+        "- Decide whether a run is selected from the files or tests the runner will actually collect "
+        "(for example, pytest's `config.args` when collection starts), not from how the command line "
+        "was written. A run whose collection arguments name only the configured test roots is a run "
+        "of the whole suite.\n\n"
     )
 
 

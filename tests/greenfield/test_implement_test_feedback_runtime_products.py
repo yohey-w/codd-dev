@@ -459,6 +459,31 @@ def {hook}(config):
     assert result.unavailable is None
 
 
+ARGS_SOURCE_CHECK = """\
+import pytest
+
+
+def pytest_sessionfinish(session, exitstatus):
+    whole_suite = session.config.args_source != pytest.Config.ArgsSource.ARGS
+    if whole_suite and len(session.items) < 2 and exitstatus == pytest.ExitCode.OK:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+"""
+
+
+def test_selected_case_is_an_explicit_command_line_selection(tmp_path):
+    # A project may tell a whole-suite run from a selected one by where the
+    # arguments came from. The narrowed run must look like a developer's selection.
+    _write(tmp_path, TEST_FILE, "def test_subject():\n    assert True\n")
+    _write(tmp_path, str(Path(TEST_FILE).with_name("test_other.py")), "def test_other():\n    assert True\n")
+    _write(tmp_path, "conftest.py", ARGS_SOURCE_CHECK)
+    runner, record, _ = _feedback_runner(tmp_path, _pytest_command(), TEST_FILE, [])
+
+    result = runner.run_tests(record, "isolate", CASE)
+
+    assert result.cases == {CASE: "passed"}
+    assert result.unavailable is None
+
+
 @pytest.mark.parametrize("alias", [".venv", ".pytest_cache"])
 def test_y14_linked_excluded_directory_stays_guarded(project_factory, monkeypatch, alias):
     physical = "support_env"
