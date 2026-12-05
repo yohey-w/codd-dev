@@ -3708,6 +3708,18 @@ def _test_writing_guidance() -> str:
         "- A measurement taken under the design's conditions that violates the design's limit is a "
         "real failure. Do not retry it, discard it, or average it away.\n"
         "- Compare timestamps only on the same clock and only for events whose relative order the design specifies.\n\n"
+        "Selectable tests:\n"
+        "- Any test file or single test must be runnable on its own, and a run that selects specific "
+        "files or tests must pass when the selected tests pass. The verification harness runs tests "
+        "that way.\n"
+        "- A whole-suite check (for example, that every behavior, operation or requirement has passing "
+        "evidence) must run in every run of the whole suite and fail that run when evidence is missing. "
+        "It must not change the result of a run that selects specific files or tests; the selected "
+        "tests' own checks still apply.\n"
+        "- Decide whether a run is selected from the files or tests the runner will actually collect "
+        "(for example, pytest's `config.args` when collection starts), not from how the command line "
+        "was written. A run whose collection arguments name only the configured test roots is a run "
+        "of the whole suite.\n\n"
     )
 
 
