@@ -3708,6 +3708,15 @@ def _test_writing_guidance() -> str:
         "- A measurement taken under the design's conditions that violates the design's limit is a "
         "real failure. Do not retry it, discard it, or average it away.\n"
         "- Compare timestamps only on the same clock and only for events whose relative order the design specifies.\n\n"
+        "Selectable tests:\n"
+        "- Any test file or single test must be runnable on its own, and a run that selects specific "
+        "files or tests must pass when the selected tests pass. The verification harness runs tests "
+        "that way.\n"
+        "- A whole-suite check (for example, that every behavior, operation or requirement has passing "
+        "evidence) applies only to a run of the whole suite without an explicit file or test "
+        "selection. Decide this from the run's explicit selection, as a developer's selection is seen. "
+        "In a selected run, such a check must not change the result; the selected tests' own checks "
+        "still apply.\n\n"
     )
 
 

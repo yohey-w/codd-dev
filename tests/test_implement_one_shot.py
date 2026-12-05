@@ -973,6 +973,11 @@ def test_deterministic_test_guidance_follows_delivery_and_scope(project, role, o
     assert called == role
     assert ("Write the output files to disk." in prompt) == (role == "normal")
     assert prompt.splitlines().count("Deterministic tests:") == int(writes_tests)
+    assert prompt.splitlines().count("Selectable tests:") == int(writes_tests)
+    assert (
+        "applies only to a run of the whole suite without an explicit file or test selection"
+        in " ".join(prompt.split())
+    ) == writes_tests
     for rule in (
         "the test must fail as a setup error; it must never pass, skip, or drop the measurement.",
         "real failure. Do not retry it, discard it, or average it away.",
