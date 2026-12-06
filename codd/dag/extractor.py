@@ -10,7 +10,7 @@ from typing import Any
 
 import yaml
 
-from codd.frontmatter import apply_aliases, as_list as _as_list, parse_frontmatter
+from codd.frontmatter import apply_aliases, as_list as _as_list, parse_frontmatter, with_body_operation_flow
 from codd.path_safety import resolve_project_path
 from codd.requirements_meta import normalize_operation_flow
 
@@ -199,6 +199,8 @@ def extract_design_doc_metadata(
     body = parsed.body
 
     frontmatter = resolve_frontmatter_aliases(frontmatter, frontmatter_alias)
+    if parsed.error is None:
+        frontmatter = with_body_operation_flow(frontmatter, body, path=md_path)
     codd_meta = frontmatter.get("codd", {})
     if not isinstance(codd_meta, dict):
         codd_meta = {}

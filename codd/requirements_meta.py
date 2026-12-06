@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import re
 from typing import Any, Mapping
 import warnings
+
+import yaml
 
 
 ALLOWED_UI_PATTERNS = {
@@ -71,6 +74,42 @@ def normalize_operation_flow(
         kept.append(entry)
     normalized["operations"] = kept
     return normalized
+
+
+def extract_operation_flow_contract(body: str, *, strict: bool = False) -> dict[str, Any] | None:
+    """Find a design-time operation_flow YAML block in a document body."""
+    loader = yaml.SafeLoader
+    if strict:
+        from codd.design_consistency import StrictDesignLoader
+
+        loader = StrictDesignLoader
+    found = None
+    for match in re.finditer(r"```(?:yaml|yml)\s*\n(?P<body>.*?)\n```", body, flags=re.IGNORECASE | re.DOTALL):
+        yaml_body = match.group("body")
+        try:
+            payload = yaml.load(yaml_body, Loader=loader) or {}
+        except (TypeError, yaml.YAMLError) as exc:
+            if strict and re.search(r"(?m)^\s*operation_flow\s*:", yaml_body):
+                raise ValueError(f"Invalid operation_flow YAML: {exc}") from exc
+            continue
+        if not isinstance(payload, dict):
+            continue
+        codd_meta = payload.get("codd")
+        entries = [mapping["operation_flow"] for mapping in (payload, codd_meta)
+                   if isinstance(mapping, dict) and "operation_flow" in mapping]
+        if not entries:
+            continue
+        if strict and (found is not None or len(entries) > 1):
+            raise ValueError("Only one operation_flow body declaration is allowed")
+        flow = next((entry for entry in entries if entry is not None), None)
+        normalized = normalize_operation_flow(flow, source="generated_document.operation_flow", strict=strict)
+        if normalized is not None:
+            if not strict:
+                return normalized
+            found = normalized
+        elif strict:
+            raise ValueError("operation_flow must be a mapping")
+    return found
 
 
 def ui_pattern_choices() -> str:

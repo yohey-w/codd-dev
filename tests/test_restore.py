@@ -300,6 +300,24 @@ def test_restore_wave_generates_docs_from_extracted_facts(tmp_path, mock_restore
     assert "reconstruct" in prompt.lower()
 
 
+def test_restore_wave_keeps_operation_flow_yaml_block_in_body(tmp_path, monkeypatch):
+    from codd.frontmatter import parse_frontmatter
+
+    project = _setup_brownfield_project(tmp_path)
+    body = (
+        "# TaskBoard System Design\n\n## 1. Overview\n\n### Operational Behavior Model\n\n"
+        "```yaml\noperation_flow:\n  operations: [{id: assign-task}]\n```\n"
+    )
+    monkeypatch.setattr("codd.restore._invoke_ai_command", lambda *_: body)
+
+    [result] = restore_wave(project, wave=2)
+
+    document = parse_frontmatter(result.path.read_text(encoding="utf-8"))
+    assert "operation_flow" not in document.mapping
+    assert "operation_flow" not in document.mapping["codd"]
+    assert document.body == "\n" + body
+
+
 def test_restore_prompt_contains_extracted_facts(tmp_path, mock_restore_ai):
     """Restoration prompt includes extracted document content."""
     project = _setup_brownfield_project(tmp_path)

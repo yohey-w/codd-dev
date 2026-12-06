@@ -17,6 +17,7 @@ from codd.config import load_project_config
 from codd.dag import Node
 from codd.deployment.providers.ai_command import SubprocessAiCommand
 from codd.deployment.providers.ai_command_factory import get_ai_command
+from codd.frontmatter import parse_frontmatter, with_body_operation_flow
 from codd.path_safety import resolve_project_path
 from codd.requirements_meta import normalize_operation_flow, operation_flow_operations
 
@@ -751,22 +752,15 @@ def _operations_from_design_docs(design_docs: list[Node], project_root: Path) ->
     operations: list[dict[str, Any]] = []
     for node in design_docs:
         operations.extend(operation_flow_operations(node.attributes.get("operation_flow")))
-        operations.extend(_operations_from_frontmatter(_node_content(node, project_root)))
+        operations.extend(_operations_from_frontmatter(_node_content(node, project_root), path=node.path))
     return operations
 
 
-def _operations_from_frontmatter(content: str) -> list[dict[str, Any]]:
-    if not content.startswith("---"):
+def _operations_from_frontmatter(content: str, *, path: Path | str | None = None) -> list[dict[str, Any]]:
+    parsed = parse_frontmatter(content)
+    if parsed.error is not None:
         return []
-    parts = content.split("---", 2)
-    if len(parts) < 3:
-        return []
-    try:
-        payload = yaml.safe_load(parts[1]) or {}
-    except yaml.YAMLError:
-        return []
-    if not isinstance(payload, Mapping):
-        return []
+    payload = with_body_operation_flow(parsed.mapping, parsed.body, path=path)
     codd_meta = payload.get("codd")
     if not isinstance(codd_meta, Mapping):
         codd_meta = {}

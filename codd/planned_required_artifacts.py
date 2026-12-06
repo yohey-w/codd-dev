@@ -15,7 +15,7 @@ from codd.frontmatter import codd_block, parse_frontmatter
 from codd.generator import _normalize_dependencies
 from codd.lexicon import validate_lexicon
 from codd.path_safety import resolve_project_path
-from codd.requirements_meta import operation_flow_operations
+from codd.requirements_meta import extract_operation_flow_contract, operation_flow_operations
 from codd.required_artifacts_deriver import (
     RequiredArtifactsDeriver,
     accounted_lexicon_path,
@@ -45,8 +45,6 @@ def structured_ownership_requirements(
     config: dict[str, Any], requirements: list[RequirementDocument],
 ) -> dict[str, str]:
     """Collect ownership requirements from structured operation_flow declarations."""
-    from codd.generator import _extract_operation_flow_contract
-
     declarations = [("codd.yaml", config.get("operation_flow"))]
     for doc in requirements:
         parsed = parse_frontmatter(doc.content)
@@ -54,7 +52,7 @@ def structured_ownership_requirements(
         declarations.extend([
             (doc.path, parsed.mapping.get("operation_flow")),
             (doc.path, metadata.get("operation_flow")),
-            (doc.path, _extract_operation_flow_contract(parsed.body)),
+            (doc.path, extract_operation_flow_contract(parsed.body)),
         ])
 
     owners: dict[str, str] = {}

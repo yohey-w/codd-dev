@@ -466,6 +466,14 @@ def test_generate_uses_dependency_documents_as_ai_context(tmp_path, mock_ai_cli)
     assert "do not trust mutable shared seed state" in prompt
 
 
+def _with_legacy_operation_flow_instruction(prompt):
+    updated = "CoDD reads this block as the authoritative operation flow for this document."
+    legacy = "CoDD will lift this block into document metadata so downstream implementation and E2E generation share the same source of truth."
+    assert prompt.count(updated) == 1
+    assert legacy not in prompt
+    return prompt.replace(updated, legacy, 1)
+
+
 def test_unmanaged_generation_prompts_match_legacy_bytes(tmp_path, mock_ai_cli):
     project = _setup_project(tmp_path)
     for wave in (1, 2, 3):
@@ -485,6 +493,7 @@ def test_unmanaged_generation_prompts_match_legacy_bytes(tmp_path, mock_ai_cli):
     ):
         assert prompts[0].count(added) == 1
         prompts[0] = prompts[0].replace(added, "", 1)
+    prompts[2] = _with_legacy_operation_flow_instruction(prompts[2])
     # Matches d943740 with the W43 verification guidance added to each prompt.
     assert [hashlib.sha256(prompt.encode("utf-8")).hexdigest() for prompt in prompts] == [
         "5114a1b4b6b96bdddc6ab99fc9d8a59a910fb3230d406af978ebee2b0403ab8f",
@@ -509,7 +518,8 @@ def test_explicitly_disabled_generation_prompts_match_legacy_bytes(tmp_path, moc
     generate_wave(project, 2, force=True)
 
     # Matches d943740 with the W43 verification guidance added.
-    assert hashlib.sha256(mock_ai_cli[2]["input"].encode("utf-8")).hexdigest() == (
+    prompt = _with_legacy_operation_flow_instruction(mock_ai_cli[2]["input"])
+    assert hashlib.sha256(prompt.encode("utf-8")).hexdigest() == (
         "eebd22622ad213bd38b69eab2c22e9ddac118560f7844e68454b8432383e5a19"
     )
 
@@ -1246,7 +1256,9 @@ def test_render_document_strips_markdown_fences_from_test_code():
     assert "import" in result
 
 
-def test_render_document_lifts_operation_flow_yaml_block_into_frontmatter():
+def test_render_document_keeps_operation_flow_yaml_block_in_body():
+    from codd.frontmatter import parse_frontmatter
+
     artifact = generator_module.WaveArtifact(
         wave=2,
         node_id="design:operations",
@@ -1275,12 +1287,10 @@ operation_flow:
 """
 
     result = generator_module._render_document(artifact, [], [], body)
-    frontmatter = yaml.safe_load(result.split("---", 2)[1])
-
-    operation = frontmatter["codd"]["operation_flow"]["operations"][0]
-    assert operation["id"] == "assign_item"
-    assert operation["actor"] == "operator"
-    assert operation["expected_outcomes"] == ["assignment persists"]
+    document = parse_frontmatter(result)
+    assert "operation_flow" not in document.mapping
+    assert "operation_flow" not in document.mapping["codd"]
+    assert document.body == "\n" + body
 
 
 @pytest.mark.parametrize(

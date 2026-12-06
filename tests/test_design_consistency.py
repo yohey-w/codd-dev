@@ -7,7 +7,13 @@ from click.testing import CliRunner
 
 from codd.cli import main
 from codd.config import load_project_config
-from codd.design_consistency import DesignConsistencyError, enforce_design_consistency, without_behavior_contract
+from codd.design_consistency import (
+    DesignConsistencyError,
+    enforce_design_consistency,
+    validate_document_role,
+    without_behavior_contract,
+)
+from codd.frontmatter import parse_frontmatter
 from codd.generator import WaveArtifact, _apply_reconciliation_scope, _DesignRewrite, generate_wave, regenerate_artifact
 from codd.greenfield.pipeline import GreenfieldPipeline, StageError
 from codd.planner import plan_init
@@ -308,6 +314,27 @@ def test_conflicting_duplicate_operation_flow_in_frontmatter_is_rejected(tmp_pat
 
     with pytest.raises(ValueError, match="duplicate key 'operation_flow'"):
         enforce_design_consistency(project, load_project_config(project), complete=True)
+
+
+@pytest.mark.parametrize(
+    ("flow_yaml", "error"),
+    [
+        ("operations: [{id: a-different-operation}]", "operation_flow in frontmatter differs from the body"),
+        ("operations: [{id: import-file, id: duplicate}]", "Invalid operation_flow YAML: duplicate key 'id'"),
+    ],
+    ids=["mismatched-mirror", "duplicate-body-key"],
+)
+def test_strict_operation_flow_validation_rejects_ambiguous_declarations(flow_yaml, error):
+    artifact = WaveArtifact(wave=1, node_id="design:import", output=OWNER, title="Import", depends_on=[], conventions=[])
+    metadata = "---\ncodd:\n  operation_flow:\n    operations: [{id: import-file}]\n---\n"
+    body = _document(ALLOW, _block(ALLOW, "accept", owner=True))
+    body += f"\n```yaml\noperation_flow:\n  {flow_yaml}\n```\n"
+
+    with pytest.raises(ValueError) as failure:
+        validate_document_role(artifact, metadata + body, required=True)
+
+    first_line = str(failure.value).splitlines()[0]
+    assert first_line == f"{OWNER}: {error}"
 
 
 def test_sample_inside_long_fence_does_not_activate_legacy_checks_or_regeneration(tmp_path, monkeypatch):
@@ -1756,9 +1783,7 @@ def test_mixed_reports_rewrite_in_wave_order(tmp_path, monkeypatch):
     assert [(entry["rewritten"], entry["quote"]) for entry in entries] == [(PEER, DISPUTE), (CONSUMER, self_dispute)]
 
 
-def test_reconciliation_updates_the_operation_flow_mirror(tmp_path, monkeypatch):
-    from codd.frontmatter import parse_frontmatter
-
+def test_reconciliation_updates_operation_flow_in_body(tmp_path, monkeypatch):
     project = _project(tmp_path)
     output = "docs/design/operations.md"
     config = load_project_config(project)
@@ -1802,9 +1827,52 @@ def test_reconciliation_updates_the_operation_flow_mirror(tmp_path, monkeypatch)
     assert calls == ["generate", "scope", "rewrite"]
     enforce_design_consistency(project, config, complete=True)
     document = parse_frontmatter((project / output).read_text(encoding="utf-8"))
-    assert document.mapping["codd"]["operation_flow"]["operations"][0]["expected_outcomes"] == ["generic rejection"]
+    assert "operation_flow" not in document.mapping["codd"]
+    assert "operation_flow" not in document.mapping
+    assert document.body.lstrip("\n") == after
     assert decision in document.body
     assert not (project / RECONCILIATION_FAILURES).exists()
+
+
+@pytest.mark.parametrize("body_has_flow", [True, False], ids=["legacy-mirror", "legacy-frontmatter-only"])
+def test_rewrite_migrates_legacy_operation_flow(tmp_path, monkeypatch, body_has_flow):
+    artifact = WaveArtifact(wave=1, node_id="design:import", output=OWNER, title="Import", depends_on=[], conventions=[])
+    flow = {"operations": [{"id": "import-file", "expected_outcomes": ["file is imported"]}]}
+    metadata = {"codd": {"node_id": artifact.node_id, "operation_flow": flow}}
+    source = _document(ALLOW, "```codd-behavior\nowns: {}\ncases: []\n```\n")
+    section = (
+        "\n### Operational Behavior Model\n\n"
+        f"```yaml\n{yaml.safe_dump({'operation_flow': flow})}```\n"
+    )
+    if not body_has_flow:
+        source += "\n\n"
+    before = f"---\n{yaml.safe_dump(metadata)}---\n\n{source}"
+    if body_has_flow:
+        before += section
+    edited = source.replace(ALLOW, "A file with just a header is accepted.")
+    monkeypatch.setattr("codd.generator._invoke_ai_command", lambda *_: edited + (section if body_has_flow else ""))
+
+    updated = _DesignRewrite(before, "Update the wording", scope=({5}, set())).draft(
+        artifact, [], "fake-ai", None, tmp_path,
+    )
+
+    document = parse_frontmatter(updated)
+    assert document.mapping == {"codd": {"node_id": artifact.node_id}}
+    assert document.body == "\n" + edited + (section if body_has_flow else section.lstrip("\n"))
+    assert validate_document_role(artifact, updated, required=True).operations == {"import-file": OWNER}
+
+
+def test_legacy_frontmatter_migration_cannot_make_a_rewrite_look_edited(tmp_path, monkeypatch):
+    artifact = WaveArtifact(wave=1, node_id="design:import", output=OWNER, title="Import", depends_on=[], conventions=[])
+    frontmatter = "---\ncodd:\n  operation_flow:\n    operations: [{id: import-file}]\n---\n\n"
+    body = _document(ALLOW, "```codd-behavior\nowns: {}\ncases: []\n```\n")
+    monkeypatch.setattr("codd.generator._invoke_ai_command", lambda *_: body)
+
+    updated = _DesignRewrite(frontmatter + body, "Update the wording", scope=({5}, set())).draft(
+        artifact, [], "fake-ai", None, tmp_path,
+    )
+
+    assert updated == frontmatter + body
 
 
 @pytest.mark.parametrize("saved", [False, True], ids=["rejected-draft", "saved-and-rejected"])

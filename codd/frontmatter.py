@@ -28,6 +28,8 @@ from typing import Any, Mapping
 
 import yaml
 
+from codd.requirements_meta import extract_operation_flow_contract
+
 __all__ = [
     "FrontmatterError",
     "ParsedFrontmatter",
@@ -38,6 +40,7 @@ __all__ = [
     "parse_frontmatter",
     "read_frontmatter",
     "split_frontmatter",
+    "with_body_operation_flow",
 ]
 
 _BOM = "\ufeff"
@@ -221,11 +224,42 @@ def codd_block(
     return None
 
 
-def frontmatter_or_yaml_payload(path: Path | str) -> dict[str, Any] | None:
+def with_body_operation_flow(
+    frontmatter: dict[str, Any], body: str, *, path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Supply the design body's flow where neither frontmatter key is present.
+
+    Match the shape of the historical mirror under ``codd:`` (or flat
+    metadata for a legacy document). Leave the physical mapping untouched.
+    """
+    nested = codd_block(frontmatter)
+    metadata = frontmatter if nested is None else nested
+    if "operation_flow" in frontmatter or "operation_flow" in metadata:
+        return frontmatter
+    if metadata.get("type") in ("requirement", "requirements"):
+        return frontmatter
+    if path is not None:
+        doc_path = Path(path)
+        if any(
+            parent.name == "requirements" and parent.parent.name == "docs" for parent in doc_path.parents
+        ):
+            return frontmatter
+    flow = extract_operation_flow_contract(body)
+    if flow is None:
+        return frontmatter
+    if nested is None:
+        return {**frontmatter, "operation_flow": flow}
+    return {**frontmatter, "codd": {**nested, "operation_flow": flow}}
+
+
+def frontmatter_or_yaml_payload(
+    path: Path | str, *, include_body_operation_flow: bool = False,
+) -> dict[str, Any] | None:
     """Return a document's YAML payload: frontmatter for ``.md``, else whole file.
 
-    Markdown files must carry a complete, valid frontmatter mapping; any
-    other file is parsed as a whole-file YAML mapping (empty file → ``{}``).
+    Markdown files must carry a complete, valid frontmatter mapping or an
+    operation_flow body declaration when the caller opts into reading it.
+    Other files are parsed as whole-file YAML mappings (empty file → ``{}``).
     Returns ``None`` when the file is unreadable or the payload is not a
     mapping. Never raises.
     """
@@ -240,9 +274,12 @@ def frontmatter_or_yaml_payload(path: Path | str) -> dict[str, Any] | None:
 
     if path.suffix == ".md":
         result = parse_frontmatter(text)
-        if not result.has_block or result.error is not None:
+        if result.error is not None:
             return None
-        return dict(result.mapping)
+        mapping = result.mapping
+        if include_body_operation_flow:
+            mapping = with_body_operation_flow(mapping, result.body, path=path)
+        return dict(mapping) if result.has_block or mapping else None
 
     try:
         payload = yaml.safe_load(text) or {}
