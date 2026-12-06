@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -50,20 +51,34 @@ def requirement_documents(
         for doc in _load_requirement_documents(project_root, config)
     }
     if use_required_artifacts:
+        from codd.lexicon import ProjectLexicon
+        from codd.required_artifact_requirements import read_requirement_snapshot
         from codd.required_artifacts_deriver import (
             RequiredArtifactsDeriver,
             _optional_file_bytes,
+            _saved_accounted_artifact_report,
             accounted_lexicon_path,
             lexicon_data_from_yaml,
             requirement_docs_from_lexicon,
         )
 
-        lexicon = lexicon_data_from_yaml((_optional_file_bytes(accounted_lexicon_path(project_root)) or b"").decode("utf-8"))
-        deriver = RequiredArtifactsDeriver(project_root, warn=lambda _: None)
-        for path in deriver._accounted_requirement_paths(requirement_docs_from_lexicon(lexicon)):
-            relative = path.resolve().relative_to(project_root).as_posix()
-            if relative not in documents:
-                documents[relative] = path.read_text(encoding="utf-8-sig")
+        lexicon_path = accounted_lexicon_path(project_root)
+        data = lexicon_data_from_yaml((_optional_file_bytes(lexicon_path) or b"").decode("utf-8"))
+        saved = _saved_accounted_artifact_report(data, ProjectLexicon(data), select_if_unaccounted_empty=True)
+        if saved is None:
+            deriver = RequiredArtifactsDeriver(project_root, warn=lambda _: None)
+            try:
+                paths = deriver._accounted_requirement_paths(requirement_docs_from_lexicon(data))
+            except FileNotFoundError:
+                paths = []
+            for path in paths:
+                relative = path.resolve().relative_to(project_root).as_posix()
+                if relative not in documents:
+                    try:
+                        content, _ = read_requirement_snapshot(path)
+                    except (OSError, UnicodeDecodeError):
+                        continue
+                    documents[relative] = content
 
     appendix_path = PROVISIONAL_DECISIONS_PATH.as_posix()
     if appendix_path not in documents and (appendix := read_requirement_appendix(project_root)) is not None:
@@ -71,8 +86,8 @@ def requirement_documents(
     return documents
 
 
-def design_documents(project_root: Path, *, use_required_artifacts: bool = False) -> dict[str, str]:
-    """Read wave outputs only, excluding any paths also used as requirements."""
+def design_documents(project_root: Path) -> dict[str, str]:
+    """Read the design outputs declared in wave_config."""
     from codd.config import load_project_config
     from codd.generator import _load_wave_artifacts
 
@@ -80,14 +95,13 @@ def design_documents(project_root: Path, *, use_required_artifacts: bool = False
     config = load_project_config(project_root)
     if not config.get("wave_config"):
         return {}
-    requirements = requirement_documents(project_root, config, use_required_artifacts=use_required_artifacts)
     documents = {}
     for artifact in _load_wave_artifacts(config):
         confined = resolve_project_path(project_root, artifact.output)
         if confined is None:
             raise ValueError(f"Design document is outside the project: {artifact.output}")
         relative = confined.relative_to(project_root).as_posix()
-        if relative not in requirements and relative not in documents:
+        if relative not in documents:
             documents[relative] = confined.read_text(encoding="utf-8")
     return documents
 
@@ -109,6 +123,9 @@ def account_record_origins(
             raw = engine.invoke(request, project_root)
         except AiCommandError as exc:
             feedback = _ai_failure_message("AI command could not return record origins", exc)
+            continue
+        except UnicodeError:
+            feedback = "Record origins reply could not be read as UTF-8 text."
             continue
         try:
             records, missing_quotes = _validate_origins(raw, normalized, design=design)
@@ -133,30 +150,38 @@ def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"Record origins reply is not valid JSON: {token} is not a JSON value.")
+
+
 def _validate_origins(
     raw: str, documents: list[str], *, design: bool,
 ) -> tuple[list[RecordOrigin], list[str]]:
-    fenced = re.fullmatch(r"\s*```(?:json)?\s*(.*?)\s*```\s*", raw, flags=re.DOTALL | re.IGNORECASE)
     try:
-        payload = json.loads(fenced.group(1) if fenced else raw, object_pairs_hook=_unique_json_object)
+        payload = json.loads(raw, object_pairs_hook=_unique_json_object, parse_constant=_reject_json_constant)
     except (json.JSONDecodeError, RecursionError):
         raise ValueError("Record origins reply is not valid JSON.") from None
     rows = payload.get("records") if isinstance(payload, dict) else None
     if not isinstance(rows, list):
         raise ValueError("Expected a JSON object with a 'records' array.")
+    if payload.keys() != {"records"}:
+        raise ValueError("Record origins reply must contain only the 'records' key.")
 
     positive = "designed" if design else "stated"
     fields = ("record", "origin", "quote", "note", "document") if design else ("record", "origin", "quote", "note")
+    allowed_fields = set(fields)
     records = []
     missing_quotes = []
     seen = set()
     for number, row in enumerate(rows, 1):
-        if not isinstance(row, dict) or any(not isinstance(row.get(key), str) for key in fields):
-            raise ValueError(f"Record row {number} must provide text fields {', '.join(fields)}.")
-        item = RecordOrigin(**{key: row[key] for key in fields})
-        for key in fields:
+        if not isinstance(row, dict) or row.keys() != allowed_fields or any(
+            not isinstance(value, str) for value in row.values()
+        ):
+            raise ValueError(f"Record row {number} must provide text fields {', '.join(fields)} and no other keys.")
+        item = RecordOrigin(**row)
+        for value in row.values():
             try:
-                row[key].encode("utf-8")
+                value.encode("utf-8")
             except UnicodeEncodeError:
                 raise ValueError(f"Record row {number} must contain valid UTF-8 text.") from None
         name = " ".join(item.record.split())
@@ -198,3 +223,13 @@ def missing_producer_finding(item: RecordOrigin) -> Finding:
         details={"record": name, "closest_text": item.quote, "note": item.note},
         rationale="Operations rely on these records, and the requirements name no way for them to come to exist.",
     )
+
+
+def missing_producer_findings(items: list[RecordOrigin]) -> list[Finding]:
+    findings = [missing_producer_finding(item) for item in items]
+    counts = Counter(finding.id for finding in findings)
+    for finding, item in zip(findings, items):
+        if counts[finding.id] > 1:
+            suffix = hashlib.sha256(item.record.encode("utf-8")).hexdigest()[:16]
+            finding.id = f"{finding.id}_{suffix}"
+    return findings

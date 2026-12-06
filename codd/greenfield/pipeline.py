@@ -1136,7 +1136,7 @@ class GreenfieldPipeline:
         from codd.elicit.record_origin import (
             account_record_origins,
             document_context,
-            missing_producer_finding,
+            missing_producer_findings,
             origin_prompt,
             requirement_documents,
         )
@@ -1147,6 +1147,9 @@ class GreenfieldPipeline:
             documents = requirement_documents(
                 project_root, load_project_config(project_root), use_required_artifacts=use_required_artifacts,
             )
+            if not documents:
+                self.echo("[greenfield] Record origins: skipped (no readable requirement documents).")
+                return
             context = "Human requirements take precedence over provisional decisions.\n\n" + document_context(documents)
             origins = account_record_origins(
                 project_root, engine, origin_prompt(context, design=False), documents, design=False,
@@ -1155,11 +1158,11 @@ class GreenfieldPipeline:
             raise StageError(f"elicit record origins: {exc}") from exc
 
         gaps = [item for item in origins if item.origin == "unspecified"]
-        findings = {finding.id: finding for finding in map(missing_producer_finding, gaps)}
+        findings = missing_producer_findings(gaps)
         added = []
         if findings:
             decisions = resolve_provisional_decisions(
-                project_root, findings.values(), invoke=lambda prompt: engine.invoke(prompt, project_root),
+                project_root, findings, invoke=lambda prompt: engine.invoke(prompt, project_root),
                 requirements_context=context,
             )
             added = decisions.added_ids
@@ -1170,6 +1173,11 @@ class GreenfieldPipeline:
             f"[greenfield] Record origins: {count}, {len(gaps)} unspecified, "
             f"added decisions: {', '.join(added) or '(none)'}"
         )
+        if added:
+            self.echo(
+                "[greenfield] If an artifact selection is already saved, re-create it with "
+                f"'{_SELECT_ARTIFACTS_COMMAND} --rederive'."
+            )
 
     # ── stage: plan ─────────────────────────────────────────
 
@@ -1442,7 +1450,7 @@ class GreenfieldPipeline:
                 plan_record = self._session_ref["stages"].get("plan", {})
                 if plan_record.get("waves") == 0:
                     if options.get("provisional_decisions"):
-                        self._enforce_generate_record_origin_gate(project_root, use_required_artifacts=True)
+                        self._enforce_generate_record_origin_gate(project_root)
                     record["detail"] = "0 waves generated"
                     return
             raise StageError("wave_config is empty; run codd plan --init")
@@ -1510,17 +1518,15 @@ class GreenfieldPipeline:
             except StageError as registry_error:
                 raise _DesignConsistencyStageError(str(registry_error)) from registry_error
         if options.get("provisional_decisions"):
-            self._enforce_generate_record_origin_gate(
-                project_root, use_required_artifacts=bool(options.get("use_required_artifacts")),
-            )
+            self._enforce_generate_record_origin_gate(project_root)
         record["detail"] = f"{len(waves)} wave(s) generated"
 
-    def _enforce_generate_record_origin_gate(self, project_root: Path, *, use_required_artifacts: bool = False) -> None:
+    def _enforce_generate_record_origin_gate(self, project_root: Path) -> None:
         from codd.elicit.engine import ElicitEngine
         from codd.elicit.record_origin import account_record_origins, design_documents, document_context, origin_prompt
 
         try:
-            documents = design_documents(project_root, use_required_artifacts=use_required_artifacts)
+            documents = design_documents(project_root)
             origins = account_record_origins(
                 project_root, ElicitEngine(ai_command=self.ai_command),
                 origin_prompt(document_context(documents), design=True), documents, design=True,

@@ -70,6 +70,24 @@ def accounted_lexicon_path(project_root: Path) -> Path:
     return path
 
 
+def _saved_accounted_artifact_report(
+    data: dict[str, Any], lexicon: ProjectLexicon, *, select_if_unaccounted_empty: bool,
+) -> dict[str, Any] | None:
+    if "required_artifacts" not in data:
+        return None
+    validate_lexicon(data)
+    artifacts = lexicon.required_artifacts
+    report = {"required_artifacts": artifacts, "saved": True}
+    decisions = data.get("required_artifact_decisions")
+    if isinstance(decisions, dict) and decisions.get("artifacts_sha256") == artifact_fingerprint(artifacts):
+        report = {**decisions, **report}
+        del report["artifacts_sha256"]
+        return report
+    if artifacts or not select_if_unaccounted_empty:
+        return report
+    return None
+
+
 def plan_accounted_artifacts(
     project_root: Path, ai_cmd: str | None, rederive: bool = False, *,
     warn: Callable[[str], None] = print, select_if_unaccounted_empty: bool = False,
@@ -79,17 +97,12 @@ def plan_accounted_artifacts(
     original = _optional_file_bytes(path)
     data = lexicon_data_from_yaml((original or b"").decode("utf-8"))
     lexicon = ProjectLexicon(data)
-    if "required_artifacts" in data and not rederive:
-        validate_lexicon(data)
-        artifacts = lexicon.required_artifacts
-        report = {"required_artifacts": artifacts, "saved": True}
-        decisions = data.get("required_artifact_decisions")
-        if isinstance(decisions, dict) and decisions.get("artifacts_sha256") == artifact_fingerprint(artifacts):
-            report = {**decisions, **report}
-            del report["artifacts_sha256"]
-            return report
-        if artifacts or not select_if_unaccounted_empty:
-            return report
+    if not rederive:
+        saved = _saved_accounted_artifact_report(
+            data, lexicon, select_if_unaccounted_empty=select_if_unaccounted_empty,
+        )
+        if saved is not None:
+            return saved
 
     command = resolve_ai_command(load_project_config(project_root), ai_cmd, command_name="plan_derive")
     deriver = RequiredArtifactsDeriver(project_root, ai_command=command, warn=warn)

@@ -1,6 +1,8 @@
 """Exercise record origin accounting through greenfield with synthetic inputs."""
 
 import json
+import subprocess
+import sys
 
 import pytest
 import yaml
@@ -25,6 +27,13 @@ from tests.greenfield.test_provisional_decisions import (
     quiet_later_stages,
     run_greenfield,
     script_design,
+)
+from tests.test_plan_required_artifacts import PRIMARY, REQUIREMENT, _catalog_row, _entry, _project, _replies, _saved_plan, _select
+
+
+RESELECT = (
+    "If an artifact selection is already saved, re-create it with "
+    "'codd plan --derive --account-decisions --rederive'."
 )
 
 
@@ -113,6 +122,7 @@ def test_inventory_uses_final_decisions_and_only_asks_once_for_each_gap(
     assert set(read_provisional_decisions(project)) == ids | {"duration"}
     assert "4 record(s), 2 unspecified" in first.output
     assert all(item in first.output for item in ids)
+    assert first.output.count(RESELECT) == 1
 
     saved = (project / DECISIONS).read_bytes()
     prompts.clear()
@@ -121,6 +131,42 @@ def test_inventory_uses_final_decisions_and_only_asks_once_for_each_gap(
     assert second.exit_code == 0, second.output
     assert [stage for stage, _ in prompts] == ["discover", "requirements", "classify", "design"]
     assert (project / DECISIONS).read_bytes() == saved
+    assert RESELECT not in second.output
+
+
+def test_distinct_gaps_with_the_same_normalized_id_get_stable_decisions(
+    tmp_path, monkeypatch, quiet_later_stages,
+):
+    project = make_project(tmp_path)
+    script_design(monkeypatch)
+    names = ["C++ build logs", "C# build logs"]
+    requested = []
+
+    def choose(prompt):
+        requested.extend(requested_findings(prompt))
+        return decisions(*(decision_row(item["id"], "The build command creates the log.") for item in requested))
+
+    calls = record_engine(
+        monkeypatch, requirements=lambda _: records(*(row(name, "unspecified") for name in names)),
+        design=records(), choose=choose,
+    )
+    first = run_greenfield(project, PROVISIONAL)
+
+    assert first.exit_code == 0, first.output
+    assert [item["details"]["record"] for item in requested] == names
+    ids = [item["id"] for item in requested]
+    assert ids[0].rsplit("_", 1)[0] == ids[1].rsplit("_", 1)[0]
+    assert len(set(ids)) == 2
+    assert set(read_provisional_decisions(project)) == set(ids)
+    assert "2 unspecified" in first.output
+
+    names.reverse()
+    calls.clear()
+    second = run_greenfield(project, PROVISIONAL)
+
+    assert second.exit_code == 0, second.output
+    assert [stage for stage, _ in calls] == ["discover", "requirements", "classify", "design"]
+    assert set(read_provisional_decisions(project)) == set(ids)
 
 
 def test_missing_stated_quote_becomes_an_open_finding(tmp_path, monkeypatch, quiet_later_stages):
@@ -323,7 +369,7 @@ def test_resume_rechecks_failed_gate_with_identical_design(tmp_path, monkeypatch
     assert not calls
 
 
-def test_plan_and_selection_requirement_paths_are_never_design_evidence(tmp_path, monkeypatch):
+def test_wave_outputs_are_design_evidence_even_when_configured_as_requirements(tmp_path, monkeypatch):
     from codd.config import load_project_config
     from codd.elicit.record_origin import requirement_documents
 
@@ -337,9 +383,10 @@ def test_plan_and_selection_requirement_paths_are_never_design_evidence(tmp_path
     selection_only = project / "request.txt"
     selection_quote = "The operator supplies a catalog through a planned upload."
     selection_only.write_text(selection_quote, encoding="utf-8")
+    (project / "unreadable.txt").write_bytes(b"\xff")
     lexicon = project / "project_lexicon.yaml"
     with lexicon.open("a", encoding="utf-8") as stream:
-        stream.write("requirement_docs_path: request.txt\n")
+        stream.write("requirement_docs_path: [missing.txt, unreadable.txt, request.txt]\n")
     config_path = project / "codd/codd.yaml"
     config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     config["scan"]["doc_dirs"].append("docs/brief")
@@ -369,13 +416,111 @@ def test_plan_and_selection_requirement_paths_are_never_design_evidence(tmp_path
     )
     runner = pipeline.GreenfieldPipeline(ai_command="scripted-ai")
     runner._account_requirement_record_origins(project, use_required_artifacts=True)
-    with pytest.raises(pipeline.StageError, match=r"FAILED \(2 unspecified\)") as error:
-        runner._enforce_generate_record_origin_gate(project, use_required_artifacts=True)
-    assert "docs/brief/storage.md" in str(error.value) and "request.txt" in str(error.value)
-    design_calls = [prompt for stage, prompt in calls if stage == "design"]
-    assert len(design_calls) == 3
-    assert all(MISSING_QUOTE in prompt for prompt in design_calls)
-    assert all(requirement_quote not in prompt and selection_quote not in prompt for prompt in design_calls)
+    runner._enforce_generate_record_origin_gate(project)
+    [prompt] = [prompt for stage, prompt in calls if stage == "design"]
+    assert all(quote in prompt for quote in (requirement_quote, selection_quote, MISSING_QUOTE))
+    assert f'<document path="{provisional.REQUIREMENTS.as_posix()}">' not in prompt
+
+
+@pytest.mark.parametrize("contents", [None, b"\xff", b"This note is for a future selection."],
+                         ids=["missing", "invalid-utf8", "readable"])
+def test_accounting_uses_plan_documents_when_selection_is_saved(tmp_path, monkeypatch, contents):
+    catalog = [_catalog_row(PRIMARY, "Normalize records.")]
+    _project(tmp_path, catalog)
+    _select(tmp_path, monkeypatch, catalog, {PRIMARY})
+    lexicon = tmp_path / "project_lexicon.yaml"
+    with lexicon.open("a", encoding="utf-8") as stream:
+        stream.write("requirement_docs_path: old-request.txt\n")
+    if contents is not None:
+        (tmp_path / "old-request.txt").write_bytes(contents)
+    plan_calls = _replies(monkeypatch, _saved_plan({"1": [_entry()]}))
+    calls = record_engine(monkeypatch, requirements=records(), design=None)
+    runner = pipeline.GreenfieldPipeline(ai_command="mock-ai")
+    options = {"provisional_decisions": True, "use_required_artifacts": True}
+
+    runner._stage_elicit(tmp_path, {}, options)
+    result = {}
+    runner._stage_plan(tmp_path, result, options)
+
+    assert result["waves"] == 2
+    assert len(plan_calls) == 1
+    [prompt] = [prompt for stage, prompt in calls if stage == "requirements"]
+    assert f'<document path="{REQUIREMENT}">' in prompt
+    assert "old-request.txt" not in prompt
+
+
+def test_accounting_skips_when_no_requirement_document_is_readable(tmp_path, monkeypatch):
+    project = make_project(tmp_path)
+    (project / provisional.REQUIREMENTS).unlink()
+    (project / "unreadable.txt").write_bytes(b"\xff")
+    lexicon = project / "project_lexicon.yaml"
+    with lexicon.open("a", encoding="utf-8") as stream:
+        stream.write("requirement_docs_path: [missing.txt, unreadable.txt]\n")
+    calls = record_engine(monkeypatch, requirements=None, design=None)
+    output = []
+    runner = pipeline.GreenfieldPipeline(ai_command="scripted-ai", echo=output.append)
+
+    runner._account_requirement_record_origins(project, use_required_artifacts=True)
+
+    assert not calls
+    assert output == ["[greenfield] Record origins: skipped (no readable requirement documents)."]
+
+
+@pytest.mark.parametrize("design", [False, True], ids=["requirements", "design"])
+@pytest.mark.parametrize("problem", ["NaN", "Infinity", "-Infinity", "top-key", "row-key", "fenced"])
+def test_record_inventory_retries_nonstandard_json_and_extra_keys(tmp_path, design, problem):
+    from codd.elicit.engine import ElicitEngine
+    from codd.elicit.record_origin import account_record_origins
+
+    if problem == "top-key":
+        bad_reply = '{"records":[],"extra":null}'
+        feedback = "only the 'records' key"
+    elif problem == "row-key":
+        fields = {"document": "design.md", "extra": ""} if design else {"document": "requirements.md"}
+        bad_reply = records(row("ledger", "unspecified", **fields))
+        feedback = "and no other keys"
+    elif problem == "fenced":
+        bad_reply = '```json\n{"records":[]}\n```'
+        feedback = "not valid JSON"
+    else:
+        bad_reply = '{"records":[],"extra":' + problem + '}'
+        feedback = f"{problem} is not a JSON value"
+    replies = iter([bad_reply, records()])
+    calls = []
+
+    def answer(prompt):
+        calls.append(prompt)
+        return next(replies)
+
+    assert account_record_origins(tmp_path, ElicitEngine(answer), "Review records.", {}, design=design) == []
+    assert len(calls) == 2
+    assert feedback in calls[1]
+
+
+@pytest.mark.parametrize("design", [False, True], ids=["requirements", "design"])
+@pytest.mark.parametrize("recovers", [True, False], ids=["recovers", "exhausted"])
+def test_record_inventory_retries_undecodable_subprocess_output(tmp_path, design, recovers):
+    from codd.elicit.engine import ElicitEngine
+    from codd.elicit.record_origin import account_record_origins
+
+    calls = []
+
+    def run(_, **kwargs):
+        calls.append(kwargs["input"])
+        reply = b'{"records":[]}' if recovers and len(calls) == 2 else b"\xff"
+        return subprocess.run(
+            [sys.executable, "-c", f"import sys; sys.stdout.buffer.write({reply!r})"], **kwargs,
+        )
+
+    command = SubprocessAiCommand(command="scripted-ai", project_root=tmp_path, runner=run)
+    engine = ElicitEngine(command)
+    if recovers:
+        assert account_record_origins(tmp_path, engine, "Review records.", {}, design=design) == []
+    else:
+        with pytest.raises(ValueError, match=r"after 3 attempts.*could not be read as UTF-8 text"):
+            account_record_origins(tmp_path, engine, "Review records.", {}, design=design)
+    assert len(calls) == (2 if recovers else 3)
+    assert all("could not be read as UTF-8 text" in prompt for prompt in calls[1:])
 
 
 def test_generate_retries_bad_shape_and_quote_before_accepting(tmp_path, monkeypatch, quiet_later_stages):
@@ -437,3 +582,12 @@ def test_design_prompt_classifies_self_initialized_internal_state_as_derived():
         "or if they are internal state that the application initializes by itself "
         "without any actor's input (single-row counters, clocks, schema bookkeeping)."
     ) in origin_prompt("", design=True)
+
+
+def test_design_prompt_requires_a_supply_mechanism_exercisable_through_the_app():
+    from codd.elicit.record_origin import origin_prompt
+
+    assert (
+        "concretely enough to implement it and to exercise it through the application's own interfaces"
+        in origin_prompt("", design=True)
+    )

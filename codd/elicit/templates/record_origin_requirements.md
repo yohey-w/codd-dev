@@ -12,4 +12,3 @@ Rules:
 
 Output only JSON, no prose:
 {"records":[{"record":"...","origin":"stated|derived|unspecified","quote":"...","note":"one short sentence"}]}
-
