@@ -47,7 +47,7 @@ default_artifacts:
     depends_on: ["design:screen_flow_design"]
     ordered_after: ["design:api_design"]
     scope: "Concrete transition edges with from/to/trigger/guard metadata for validation and E2E generation"
-    condition: "requirements mention navigation transitions, redirects, or multi-step user flows"
+    condition: "requirements mention navigation transitions, redirects, or multi-step user flows, and describe no actors, permissions, mutable commands or lifecycle states. Omit it when they do: the operation flow in the design documents then defines every transition's trigger, guard and destination, and this artifact would only restate it"
   - id: "design:non_functional_requirements"
     title: "Non-Functional Requirements"
     depends_on: ["design:requirements"]
