@@ -381,7 +381,7 @@ def test_vb_contract_explains_blocked_without_weakening_the_rules(tmp_path):
         "Outside that exception, a declared id left with no credible covering test is an incomplete test task, "
         "not a passing one."
     ) in rule
-    assert "Within the instructions above for this file, do not substitute a check at a lower layer" in contract
+    assert "lower layer" not in contract.lower()
     _assert_blocked_authoring_rules(contract)
 
 
@@ -457,4 +457,5 @@ def test_generation_does_not_forbid_lower_layer_tests(capabilities, language, ou
     )
     assert branch_text in prompt
     assert "lower layer" not in prompt.lower()
+    assert "Record a declared behavior that the project's test run cannot observe" in prompt
     _assert_blocked_authoring_rules(prompt)

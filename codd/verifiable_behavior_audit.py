@@ -935,8 +935,6 @@ def render_vb_contract(
             "a declared id left with no credible covering test is an incomplete test task, "
             "not a passing one.",
             VB_TEST_EXECUTION_GUIDANCE,
-            "Within the instructions above for this file, do not substitute a check "
-            "at a lower layer for the verification method specified by the test strategy.",
             VB_BLOCKER_SCOPE_GUIDANCE,
         ]
     )
