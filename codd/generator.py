@@ -44,8 +44,15 @@ from codd.design_consistency import (
     without_behavior_contract,
 )
 from codd.e2e_harness import resolve_e2e_harness
-from codd.frontmatter import codd_block, parse_frontmatter
+from codd.frontmatter import parse_frontmatter
 from codd.languages import resolve_test_framework_guidance
+from codd.operation_flow import (
+    OPERATION_FLOW_FENCE,
+    body_with_operation_flow,
+    compact_operation_flow_document,
+    operation_flow_blocks,
+    operation_flow_metadata,
+)
 from codd.path_safety import resolve_project_path
 from codd.project_types import (
     ProjectCapabilities,
@@ -865,10 +872,10 @@ class _DesignRewrite:
         test_environment_guidance: tuple[str, ...] = (),
     ) -> str:
         original = parse_frontmatter(self.before, yaml_loader=StrictDesignLoader)
-        body = original.body
+        body = body_with_operation_flow(original.body, original.mapping)
         start = len(body) - len(body.lstrip("\r\n"))
         end = max(start, len(body.rstrip("\r\n")))
-        prefix = self.before.removesuffix(body) + body[:start]
+        prefix = self.before.removesuffix(original.body) + body[:start]
         source = body[start:end]
         lines = source.splitlines()
         # The first trailing separator belongs to the last numbered line.
@@ -926,9 +933,7 @@ class _DesignRewrite:
         _validate_generated_body(artifact.title, updated, output_path=artifact.output)
         if not original.error:
             metadata = original.mapping if original.has_block else {"codd": {}}
-            codd_meta = codd_block(metadata, fallback_top_level=True)
-            assert codd_meta is not None
-            if _lift_operation_flow(codd_meta, updated, previous_body=body):
+            if _lift_operation_flow(operation_flow_metadata(metadata), updated, previous_body=body):
                 frontmatter = yaml.safe_dump(metadata, allow_unicode=True, sort_keys=False)
                 prefix = f"---\n{frontmatter}---\n" + body[:start]
         return prefix + updated
@@ -1247,45 +1252,52 @@ def _generate_one_artifact(
             test_environment_guidance=environment_guidance,
         )
         enforce_design_consistency(project_root, config, candidate=(artifact.output, text), drafts=drafts)
+        saved = _compact_design_candidate(artifact, text)
+        if saved != text:
+            enforce_design_consistency(project_root, config, candidate=(artifact.output, saved), drafts=drafts)
         try:
-            check_environment(text)
+            check_environment(saved)
         except MissingTestEnvironment as exc:
             _warn_missing_test_environment(exc)
-        drafts[artifact.output] = text
+        drafts[artifact.output] = saved
         return GenerationResult(node_id=artifact.node_id, path=output_path, status="generated")
     if not managed and drafts is None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
     combined_conventions = deepcopy(global_conventions) + deepcopy(artifact.conventions)
 
-    def render(body: str) -> str:
-        return _render_document(
-            artifact=artifact,
-            global_conventions=global_conventions,
-            depended_by=depended_by_map.get(artifact.node_id, []),
-            body=body,
-        )
-
     validate_contract = managed
+    saved_text = ""
 
     def check_candidate(body: str) -> None:
-        nonlocal validate_contract
+        nonlocal validate_contract, saved_text
         if managed or check_emitted_contract:
             validate_contract = validate_contract or has_behavior_contract(body)
-        if not validate_contract and role is None:
-            return
-        text = render(body)
+        text = _render_document(
+            artifact, global_conventions, depended_by_map.get(artifact.node_id, []), body,
+            keep_operation_flow_block=True,
+        )
+        disagreement = None
         if validate_contract:
             try:
                 enforce_design_consistency(project_root, config, candidate=(artifact.output, text), drafts=drafts)
             except DesignConsistencyError as exc:
-                if rejected is not None and any(
-                    artifact.output == issue.reporter or artifact.output in issue.documents for issue in exc.disagreements
-                ):
-                    rejected[artifact.output] = text
-                raise
-        check_environment(text)
+                disagreement = exc
+        saved_text = _compact_design_candidate(artifact, text)
+        try:
+            if validate_contract and saved_text != text:
+                enforce_design_consistency(project_root, config, candidate=(artifact.output, saved_text), drafts=drafts)
+            if disagreement is not None:
+                raise disagreement
+        except DesignConsistencyError as exc:
+            if rejected is not None and any(
+                artifact.output == issue.reporter or artifact.output in issue.documents for issue in exc.disagreements
+            ):
+                # Keep the original draft for scoped edits with the original YAML spelling.
+                rejected[artifact.output] = text
+            raise
+        check_environment(saved_text)
 
-    body = _generate_document_body(
+    _generate_document_body(
         artifact=artifact,
         dependency_documents=dependency_documents,
         conventions=combined_conventions,
@@ -1297,17 +1309,17 @@ def _generate_one_artifact(
         project_language=project_language,
         layout_placement=layout_placement,
         behavior_contract=managed, contract_is_required=lambda: validate_contract,
-        validate_body=check_candidate if managed or check_emitted_contract or role is not None else None,
+        validate_body=check_candidate,
         operation_flow_owner_elsewhere=operation_flow_owner_elsewhere,
         test_environment_guidance=environment_guidance,
     )
     if drafts is not None:
-        drafts[artifact.output] = render(body)
+        drafts[artifact.output] = saved_text
     else:
         protect_requirement_appendix(project_root, [Path(artifact.output)])
         if managed:
             output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(render(body), encoding="utf-8")
+        output_path.write_text(saved_text, encoding="utf-8")
     return GenerationResult(node_id=artifact.node_id, path=output_path, status="generated")
 
 
@@ -1558,8 +1570,13 @@ def _reconcile_upstream_design(
     except (OSError, ValueError) as exc:
         return skip(f"Could not read requirement documents: {exc}")
 
-    def body(text: str) -> str:
-        return without_behavior_contract(parse_frontmatter(text).body).strip()
+    def body_and_flow(text: str) -> tuple[str, dict[str, Any] | None]:
+        document = parse_frontmatter(text)
+        body = without_behavior_contract(body_with_operation_flow(document.body, document.mapping))
+        flow = _extract_operation_flow_contract(body)
+        for match, _, _ in reversed(list(operation_flow_blocks(body))):
+            body = body[:match.start()] + body[match.end():]
+        return body.strip(), flow
 
     def context(outputs: set[str]) -> tuple[WaveArtifact, ...]:
         return tuple(by_output[output] for output in sorted(outputs, key=rank.__getitem__))
@@ -1597,7 +1614,7 @@ def _reconcile_upstream_design(
                     feedback=f"Latest validation:\n{last_error}",
                 )
                 after = drafts[output]
-                if after is None or body(before) == body(after):
+                if after is None or body_and_flow(before) == body_and_flow(after):
                     raise ValueError(f"{output}: reconciliation did not change the document body")
 
             # Check rewritten documents first. Only third-party reporters still
@@ -2078,6 +2095,8 @@ def _render_document(
     depended_by: list[dict[str, Any]],
     body: str,
     restoration_meta: dict[str, Any] | None = None,
+    *,
+    keep_operation_flow_block: bool = False,
 ) -> str:
     # For test code files, use comment-style headers instead of YAML frontmatter
     if _is_test_code_output(artifact.output):
@@ -2119,7 +2138,19 @@ def _render_document(
         allow_unicode=True,
         sort_keys=False,
     )
-    return f"---\n{frontmatter}---\n\n{body.rstrip()}\n"
+    text = f"---\n{frontmatter}---\n\n{body.rstrip()}\n"
+    return text if keep_operation_flow_block else _compact_design_candidate(artifact, text)
+
+
+def _compact_design_candidate(artifact: WaveArtifact, text: str) -> str:
+    output = PurePosixPath(artifact.output).as_posix()
+    if (_is_test_code_output(output) or _infer_doc_type(output) == "requirement"
+            or output.lower() in {"requirements.md", "docs/requirements.md", ".codd/requirements.md"}):
+        return text
+    saved = compact_operation_flow_document(text)
+    if saved != text:
+        parse_behavior_contract(saved, artifact.output)
+    return saved
 
 
 def _lift_operation_flow(metadata: dict[str, Any], body: str, *, previous_body: str | None = None) -> bool:
@@ -2139,7 +2170,7 @@ def _lift_operation_flow(metadata: dict[str, Any], body: str, *, previous_body: 
 def _extract_operation_flow_contract(body: str, *, strict: bool = False) -> dict[str, Any] | None:
     """Find a design-time operation_flow YAML block in a generated document body."""
     found = None
-    for match in re.finditer(r"```(?:yaml|yml)\s*\n(?P<body>.*?)\n```", body, flags=re.IGNORECASE | re.DOTALL):
+    for match in OPERATION_FLOW_FENCE.finditer(body):
         yaml_body = match.group("body")
         try:
             loader = StrictDesignLoader if strict else yaml.SafeLoader

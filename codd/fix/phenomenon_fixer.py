@@ -52,6 +52,8 @@ from codd.fix.phenomenon_parser import (
     parse_phenomenon,
 )
 from codd.fix.risk_classifier import RiskAssessment, classify_risk
+from codd.frontmatter import parse_frontmatter
+from codd.operation_flow import body_with_operation_flow
 from codd.ai_invoke import (
     force_claude_print,
     is_codex_exec_command,
@@ -943,7 +945,9 @@ def _build_design_summaries(dag, project_root: Path) -> dict[str, str]:
             if path.exists():
                 try:
                     text = path.read_text(encoding="utf-8")
-                    description = _first_meaningful_line(text)
+                    parsed = parse_frontmatter(text)
+                    body = body_with_operation_flow(parsed.body, parsed.mapping)
+                    description = _first_meaningful_line(text.removesuffix(parsed.body) + body)
                 except (UnicodeDecodeError, OSError):
                     pass
         if description:

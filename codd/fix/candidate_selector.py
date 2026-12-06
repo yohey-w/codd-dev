@@ -11,6 +11,8 @@ from typing import Any, Callable, Iterable
 from codd.dag import DAG, Node
 from codd.fix.phenomenon_parser import PhenomenonAnalysis
 from codd.fix.templates_loader import load_template
+from codd.frontmatter import parse_frontmatter
+from codd.operation_flow import body_with_operation_flow
 from codd.path_safety import resolve_project_path
 
 AiInvoke = Callable[[str], str]
@@ -263,6 +265,7 @@ def _summarize_doc(text: str, *, max_len: int = 360) -> str:
             description = desc_match.group(1).strip().strip('"').strip("'")
             if description:
                 return description[:max_len]
+        body = body_with_operation_flow(body, parse_frontmatter(text).mapping)
     else:
         body = text
 

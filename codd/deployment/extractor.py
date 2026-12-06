@@ -28,6 +28,7 @@ from codd.frontmatter import (
     codd_block,
     split_frontmatter as _split_frontmatter,
 )
+from codd.operation_flow import body_with_operation_flow
 
 
 MARKDOWN_H2_RE = re.compile(r"(?m)^##\s+(.+?)\s*$")
@@ -1176,9 +1177,11 @@ def _iter_design_docs(design_docs: list | dict) -> Iterable[dict[str, str]]:
             frontmatter = design_doc.get("frontmatter")
             if isinstance(frontmatter, dict):
                 criteria = _criteria_text(_frontmatter_value(frontmatter, "acceptance_criteria", "criteria"))
-            criteria = criteria or _criteria_text(
-                design_doc.get("acceptance_criteria") or design_doc.get("criteria") or design_doc.get("body") or design_doc
-            )
+            explicit = design_doc.get("acceptance_criteria") or design_doc.get("criteria")
+            body = design_doc.get("body")
+            if not criteria and not explicit and isinstance(body, str) and body and isinstance(frontmatter, dict):
+                body = body_with_operation_flow(body, frontmatter)
+            criteria = criteria or _criteria_text(explicit or body or design_doc)
         else:
             attributes = getattr(design_doc, "attributes", {})
             if isinstance(attributes, dict):

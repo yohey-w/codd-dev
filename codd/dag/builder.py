@@ -18,6 +18,7 @@ import yaml
 
 from codd.config import load_project_config
 from codd.discovery import scan_exclude_patterns as shared_scan_exclude_patterns
+from codd.operation_flow import body_with_operation_flow
 from codd.parsing._shared import (
     CPP_INCLUDE_RE as _SHARED_CPP_INCLUDE_RE,
     CSHARP_NAMESPACE_RE as _SHARED_CSHARP_NAMESPACE_RE,
@@ -373,7 +374,7 @@ def _add_design_edges(
             if target_id:
                 dag.add_edge(Edge(from_id=node_id, to_id=target_id, kind="depends_on"))
 
-        body = str(metadata.get("body", ""))
+        body = body_with_operation_flow(str(metadata.get("body", "")), metadata.get("frontmatter") or {})
         for impl_id in impl_nodes:
             if impl_id in body:
                 dag.add_edge(Edge(from_id=node_id, to_id=impl_id, kind="expects"))

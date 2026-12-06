@@ -42,7 +42,9 @@ from codd.generator import (
     TYPE_SECTIONS,
     GenerationResult,
     WaveArtifact,
+    _body_max_retries,
     _build_depended_by_map,
+    _combine_retry_feedback,
     _invoke_ai_command,
     _is_detailed_design_output,
     _load_wave_artifacts,
@@ -180,6 +182,7 @@ def restore_wave(
     bands = _load_bands_config(config)
     # Deterministic, all-source evidence bundle (best-effort; degrades to empty).
     evidence = _assemble_evidence_bundle(project_root, config)
+    retries = _body_max_retries(config)
 
     results: list[GenerationResult] = []
     for artifact in selected:
@@ -189,24 +192,32 @@ def restore_wave(
             continue
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        prompt = _build_restoration_prompt(
-            artifact,
-            extracted_documents,
-            feedback=feedback,
-            evidence=evidence,
-            capabilities=capabilities,
-            bands=bands,
-        )
-        raw_body = _invoke_ai_command(resolved_ai_command, prompt)
-        restoration_meta = extract_restoration_meta(raw_body)
-        body = _sanitize_generated_body(artifact.title, raw_body, output_path=artifact.output)
-        content = _render_document(
-            artifact=artifact,
-            global_conventions=[],
-            depended_by=depended_by_map.get(artifact.node_id, []),
-            body=body,
-            restoration_meta=restoration_meta,
-        )
+        current_feedback = feedback
+        for attempt in range(retries + 1):
+            prompt = _build_restoration_prompt(
+                artifact,
+                extracted_documents,
+                feedback=current_feedback,
+                evidence=evidence,
+                capabilities=capabilities,
+                bands=bands,
+            )
+            raw_body = _invoke_ai_command(resolved_ai_command, prompt)
+            restoration_meta = extract_restoration_meta(raw_body)
+            body = _sanitize_generated_body(artifact.title, raw_body, output_path=artifact.output)
+            try:
+                content = _render_document(
+                    artifact=artifact,
+                    global_conventions=[],
+                    depended_by=depended_by_map.get(artifact.node_id, []),
+                    body=body,
+                    restoration_meta=restoration_meta,
+                )
+                break
+            except ValueError as exc:
+                if attempt == retries:
+                    raise
+                current_feedback = _combine_retry_feedback(feedback, exc)
         output_path.write_text(content, encoding="utf-8")
         results.append(GenerationResult(node_id=artifact.node_id, path=output_path, status="restored"))
 

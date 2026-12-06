@@ -10,6 +10,8 @@ from typing import Any, Mapping
 from codd.dag import DAG, Node
 from codd.dag.checks import DagCheck, register_dag_check
 from codd.dag.checks._one_to_many_detection import detect_one_to_many_relations
+from codd.frontmatter import parse_frontmatter
+from codd.operation_flow import body_with_operation_flow
 from codd.path_safety import PathEscapeError, resolve_project_path
 from codd.requirements_meta import operation_flow_operations
 
@@ -270,7 +272,8 @@ def _node_text(node: Node, project_root: Path | None) -> str:
     parts: list[str] = []
     content = attributes.get("content")
     if content is not None:
-        parts.append(_without_frontmatter(str(content)))
+        text = str(content)
+        parts.append(_operation_flow_prose(text, attributes.get("frontmatter")))
     if node.path and project_root is not None:
         # ``node.path`` is user-controllable design-doc DAG data. An out-of-root
         # absolute path, a ``../`` traversal, or an in-root symlink that escapes the
@@ -281,10 +284,16 @@ def _node_text(node: Node, project_root: Path | None) -> str:
         resolved = resolve_project_path(project_root, node.path)
         if resolved is not None and resolved.is_file():
             try:
-                parts.append(_without_frontmatter(resolved.read_text(encoding="utf-8")))
+                parts.append(_operation_flow_prose(resolved.read_text(encoding="utf-8")))
             except OSError:
                 pass
     return "\n\n".join(parts)
+
+
+def _operation_flow_prose(text: str, metadata: Any = None) -> str:
+    parsed = parse_frontmatter(text)
+    frontmatter = parsed.mapping if parsed.has_block else metadata
+    return body_with_operation_flow(_without_frontmatter(text), frontmatter if isinstance(frontmatter, dict) else {})
 
 
 def _text_has_relation_ui(text: str, relation: Mapping[str, Any]) -> bool:

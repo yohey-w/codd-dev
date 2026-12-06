@@ -16,6 +16,7 @@ import yaml
 
 from codd.dag import Node
 from codd.deployment.providers.ai_command import AiCommandError, SubprocessAiCommand
+from codd.operation_flow import body_with_operation_flow
 
 
 VModelLayer = Literal["requirement", "basic", "detailed"]
@@ -669,6 +670,9 @@ def _node_content(node: Node, project_root: Path) -> str:
     for key in ("content", "body", "text"):
         value = attributes.get(key)
         if isinstance(value, str) and value.strip():
+            frontmatter = attributes.get("frontmatter")
+            if key == "body" and isinstance(frontmatter, dict):
+                return body_with_operation_flow(value, frontmatter)
             return value
     candidate = Path(node.path or node.id)
     if not candidate.is_absolute():

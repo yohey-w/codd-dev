@@ -20,6 +20,7 @@ from codd.ai_invoke import resolve_ai_command as _shared_resolve_ai_command
 from codd.claude_cli import with_default_claude_permission_bypass
 from codd.dag import Node
 from codd.dag.extractor import extract_design_doc_metadata
+from codd.operation_flow import body_with_operation_flow
 
 
 ExpectedNodeKind = Literal["impl_file", "test_file", "config_file"]
@@ -208,7 +209,11 @@ class SubprocessAiCommandDesignDocExtractor(DesignDocExtractor):
 
     def _build_prompt(self, design_doc: Node, project_context: dict[str, Any]) -> str:
         body = str(project_context.get("design_doc_body") or "")
-        if not body:
+        if body:
+            frontmatter = (design_doc.attributes or {}).get("frontmatter")
+            if isinstance(frontmatter, dict):
+                body = body_with_operation_flow(body, frontmatter)
+        else:
             body = _read_design_body(design_doc, _optional_path(project_context.get("project_root")))
         tree_summary = str(project_context.get("project_structure_summary") or "")
         if not tree_summary:
@@ -262,7 +267,7 @@ def extract_expected_artifacts_for_file(
         {
             "project_root": root,
             "config": dict(config or {}),
-            "design_doc_body": metadata.get("body") or "",
+            "design_doc_body": body_with_operation_flow(metadata["body"], metadata["frontmatter"]),
             "project_structure_summary": build_project_structure_summary(root),
         },
     )
@@ -390,7 +395,8 @@ def _read_design_body(design_doc: Node, project_root: Path | None) -> str:
     path = (project_root / design_doc.path).resolve()
     if not path.is_file():
         return ""
-    return str(extract_design_doc_metadata(path).get("body") or "")
+    metadata = extract_design_doc_metadata(path)
+    return body_with_operation_flow(metadata["body"], metadata["frontmatter"])
 
 
 def _path_safe_id(design_doc_path: Path, project_root: Path) -> str:

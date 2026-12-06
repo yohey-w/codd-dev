@@ -10,7 +10,9 @@ import warnings
 
 import codd.generator as generator_module
 from codd.generator import _load_project_config, _normalize_conventions
+from codd.frontmatter import parse_frontmatter
 from codd.implementer import get_valid_task_slugs
+from codd.operation_flow import body_with_operation_flow
 from codd.scanner import _extract_frontmatter, build_document_node_path_map
 
 
@@ -73,7 +75,7 @@ def _collect_design_documents(project_root: Path, config: dict[str, Any]) -> lis
         full_path = project_root / rel_path
         if full_path.exists():
             content = full_path.read_text(encoding="utf-8")
-            stripped = _strip_frontmatter(content)
+            stripped = body_with_operation_flow(_strip_frontmatter(content), parse_frontmatter(content.lstrip()).mapping)
             docs.append({
                 "node_id": node_id,
                 "path": str(rel_path),
