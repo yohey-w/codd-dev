@@ -65,7 +65,7 @@ from codd.test_environment import (
     parse_generated_test_environment,
     resolve_test_environment_documents,
 )
-from codd.verifiable_behavior_audit import VB_BLOCKER_SCOPE_GUIDANCE
+from codd.verifiable_behavior_audit import VB_BLOCKER_SCOPE_GUIDANCE, VB_TEST_EXECUTION_GUIDANCE
 
 if TYPE_CHECKING:
     from codd.lexicon import ProjectLexicon
@@ -2767,7 +2767,8 @@ def _build_test_code_prompt(
     lines.extend([
         "Verifiable-behavior traceability markers:",
         "- If a dependency test document declares verifiable-behavior ids (a traceability table whose first column is `VB-<id>`), annotate each test with a comment marker `codd: covers vb=<id>` for every behavior that test proves (`codd test audit` reconciles these markers).",
-        "- If a declared behavior cannot be tested yet, add an explicit `codd: blocked vb=<id> reason=<short_reason>` comment marker instead of leaving it silently uncovered.",
+        "- Record an unverified behavior that the project's test run cannot observe with an explicit `codd: blocked vb=<id> reason=<short_reason>` comment marker.",
+        f"- {VB_TEST_EXECUTION_GUIDANCE}",
         f"- {VB_BLOCKER_SCOPE_GUIDANCE}",
         "",
     ])
