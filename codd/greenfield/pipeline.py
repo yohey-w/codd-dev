@@ -99,7 +99,6 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
-import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -333,10 +332,9 @@ def save_session(project_root: Path, session: dict[str, Any]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     body = yaml.safe_dump(session, sort_keys=False, allow_unicode=True)
     implement = (session.get("stages") or {}).get("implement", {})
-    options = session.get("options")
-    provisional = isinstance(options, dict) and options.get("provisional_decisions") is True
-    if provisional or implement.get("test_feedback") or implement.get("written_files"):
-        # Keep completed AI work and its evidence together across interrupted saves.
+    if implement.get("test_feedback") or implement.get("written_files"):
+        # Keep task completion and its written files together across interrupted saves.
+        # Feedback also relies on this to checkpoint started attempts.
         from tempfile import NamedTemporaryFile
 
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
@@ -1112,29 +1110,9 @@ class GreenfieldPipeline:
             record["status"] = STATUS_SKIPPED
             record["detail"] = "disabled (--no-elicit / greenfield.elicit: false)"
             return
-        provisional = bool(options.get("provisional_decisions"))
-        if not provisional:
-            self._run_elicit_discovery(project_root, record, provisional=False)
-            return
-
-        discovery = record.get("provisional_discovery")
-        if discovery is None:
-            self._run_elicit_discovery(project_root, record, provisional=True)
-            discovery = {"status": record.get("status", STATUS_PENDING), "detail": record["detail"]}
-            # A discovery warning completes only discovery, not the origin check.
-            record.update(provisional_discovery=discovery, status=STATUS_PENDING)
-            self._checkpoint(project_root)
-
-        summary = self._account_requirement_record_origins(project_root, record)
-        record.update(status=discovery["status"], detail=f"{discovery['detail']}. {summary}")
-        record.pop("provisional_discovery")
-
-    def _run_elicit_discovery(
-        self, project_root: Path, record: dict[str, Any], *, provisional: bool,
-    ) -> None:
         try:
             runner = self.elicit_runner or _default_elicit_runner
-            if self.elicit_runner is None and provisional:
+            if self.elicit_runner is None and options.get("provisional_decisions"):
                 record["detail"] = _default_elicit_runner(
                     project_root, ai_command=self.ai_command, provisional_decisions=True, echo=self.echo
                 )
@@ -1146,55 +1124,52 @@ class GreenfieldPipeline:
             record["status"] = STATUS_WARNING
             record["detail"] = f"elicit skipped (non-blocking): {exc}"
 
-    def _account_requirement_record_origins(self, project_root: Path, record: dict[str, Any]) -> str:
-        from codd.elicit.engine import ElicitEngine, _provisional_requirements_snapshot
-        from codd.elicit.finding import ElicitResult, Finding
-        from codd.elicit.record_origin import account_record_origins, missing_producer_finding, origin_prompt
-        from codd.elicit.workflow import provisional_detail_lines, resolve_findings_for_review
+        if options.get("provisional_decisions"):
+            self._account_requirement_record_origins(
+                project_root, use_required_artifacts=bool(options.get("use_required_artifacts")),
+            )
+
+    def _account_requirement_record_origins(self, project_root: Path, *, use_required_artifacts: bool) -> None:
+        from codd.config import load_project_config
+        from codd.elicit.decisions import resolve_provisional_decisions
+        from codd.elicit.engine import ElicitEngine
+        from codd.elicit.record_origin import (
+            account_record_origins,
+            document_context,
+            missing_producer_finding,
+            origin_prompt,
+            requirement_documents,
+        )
+        from codd.elicit.workflow import provisional_detail_lines
 
         engine = ElicitEngine(ai_command=self.ai_command)
-        inventory = record.get("record_origin_inventory")
         try:
-            context, documents = _provisional_requirements_snapshot(project_root)
-            if inventory is None:
-                origins = account_record_origins(
-                    project_root, engine, origin_prompt(context, design=False), documents, design=False,
-                )
-                inventory = {
-                    "records": len(origins),
-                    "findings": [
-                        missing_producer_finding(item).to_dict()
-                        for item in origins if item.origin == "unspecified"
-                    ],
-                }
-                record["record_origin_inventory"] = inventory
-                self._checkpoint(project_root)
+            documents = requirement_documents(
+                project_root, load_project_config(project_root), use_required_artifacts=use_required_artifacts,
+            )
+            context = "Human requirements take precedence over provisional decisions.\n\n" + document_context(documents)
+            origins = account_record_origins(
+                project_root, engine, origin_prompt(context, design=False), documents, design=False,
+            )
         except (OSError, ValueError) as exc:
             raise StageError(f"elicit record origins: {exc}") from exc
 
-        findings = [Finding.from_dict(item) for item in inventory["findings"]]
+        gaps = [item for item in origins if item.origin == "unspecified"]
+        findings = {finding.id: finding for finding in map(missing_producer_finding, gaps)}
         added = []
-        unresolved = []
         if findings:
-            decisions = resolve_findings_for_review(
-                project_root, engine, ElicitResult(findings=findings), context, retry_pending=False,
+            decisions = resolve_provisional_decisions(
+                project_root, findings.values(), invoke=lambda prompt: engine.invoke(prompt, project_root),
+                requirements_context=context,
             )
             added = decisions.added_ids
-            unresolved = list(decisions.unresolved)
             for line in provisional_detail_lines(decisions)[len(added):]:
                 self.echo(f"[greenfield] elicit record origins: {line.lstrip()}")
-        record["record_origin_inventory"] = {
-            "records": inventory["records"], "unspecified": len(findings),
-            "added_decisions": added, "unresolved": unresolved,
-        }
-        count = f"{inventory['records']} record(s)" if inventory["records"] else "0 records"
-        summary = (
-            f"Record origins: {count}, {len(findings)} unspecified, "
+        count = f"{len(origins)} record(s)" if origins else "0 records"
+        self.echo(
+            f"[greenfield] Record origins: {count}, {len(gaps)} unspecified, "
             f"added decisions: {', '.join(added) or '(none)'}"
         )
-        if unresolved:
-            summary += f", {len(unresolved)} unresolved (review=findings.md)"
-        return summary
 
     # ── stage: plan ─────────────────────────────────────────
 
@@ -1467,7 +1442,7 @@ class GreenfieldPipeline:
                 plan_record = self._session_ref["stages"].get("plan", {})
                 if plan_record.get("waves") == 0:
                     if options.get("provisional_decisions"):
-                        self._enforce_generate_record_origin_gate(project_root, record)
+                        self._enforce_generate_record_origin_gate(project_root, use_required_artifacts=True)
                     record["detail"] = "0 waves generated"
                     return
             raise StageError("wave_config is empty; run codd plan --init")
@@ -1535,49 +1510,39 @@ class GreenfieldPipeline:
             except StageError as registry_error:
                 raise _DesignConsistencyStageError(str(registry_error)) from registry_error
         if options.get("provisional_decisions"):
-            self._enforce_generate_record_origin_gate(project_root, record)
+            self._enforce_generate_record_origin_gate(
+                project_root, use_required_artifacts=bool(options.get("use_required_artifacts")),
+            )
         record["detail"] = f"{len(waves)} wave(s) generated"
 
-    def _enforce_generate_record_origin_gate(self, project_root: Path, record: dict[str, Any]) -> None:
+    def _enforce_generate_record_origin_gate(self, project_root: Path, *, use_required_artifacts: bool = False) -> None:
         from codd.elicit.engine import ElicitEngine
-        from codd.elicit.record_origin import account_record_origins, design_documents, origin_prompt
+        from codd.elicit.record_origin import account_record_origins, design_documents, document_context, origin_prompt
 
         try:
-            documents = design_documents(project_root)
-            context = "\n\n".join(f'<document path="{path}">\n{text}\n</document>' for path, text in documents.items())
-            prompt = origin_prompt(context, design=True)
-            fingerprint = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-            outcome = record.get("record_origin_gate", {})
-            if outcome.get("input_sha256") != fingerprint:
-                origins = account_record_origins(
-                    project_root, ElicitEngine(ai_command=self.ai_command), prompt, documents, design=True,
-                )
-                gaps = [item for item in origins if item.origin == "unspecified"]
-                outcome = {
-                    "input_sha256": fingerprint,
-                    "records": len(origins),
-                    "gaps": [
-                        f"  - {item.record} ({item.document or 'no document named'})\n"
-                        f"    Closest quote: {item.quote!r}\n"
-                        f"    Reason: {item.note or 'No source mechanism was specified.'}"
-                        for item in gaps
-                    ],
-                }
-                record["record_origin_gate"] = outcome
+            documents = design_documents(project_root, use_required_artifacts=use_required_artifacts)
+            origins = account_record_origins(
+                project_root, ElicitEngine(ai_command=self.ai_command),
+                origin_prompt(document_context(documents), design=True), documents, design=True,
+            )
         except (OSError, ValueError) as exc:
             raise StageError(f"generate record-origin gate: {exc}") from exc
 
-        if outcome["gaps"]:
-            gaps = "\n".join(outcome["gaps"])
+        gaps = [item for item in origins if item.origin == "unspecified"]
+        if gaps:
+            details = "\n".join(
+                f"  - {item.record} ({item.document or 'no document named'})\n"
+                f"    Closest quote: {item.quote!r}\n"
+                f"    Reason: {item.note or 'No source mechanism was specified.'}"
+                for item in gaps
+            )
             raise StageError(
-                f"generate record-origin gate FAILED ({len(outcome['gaps'])} unspecified):\n{gaps}\n"
+                f"generate record-origin gate FAILED ({len(gaps)} unspecified):\n{details}\n"
                 "For each record, decide who creates or supplies it and specify the delivered operation or "
                 "supply mechanism in the design. Then resume greenfield."
             )
-        if outcome["records"]:
-            self.echo(f"[greenfield] generate record-origin gate: {outcome['records']} record(s), 0 unspecified")
-        else:
-            self.echo("[greenfield] generate record-origin gate: 0 records")
+        count = f"{len(origins)} record(s), 0 unspecified" if origins else "0 records"
+        self.echo(f"[greenfield] generate record-origin gate: {count}. Completed generate stages are skipped on resume.")
 
     def _check_design_consistency(self, project_root: Path) -> None:
         from codd.config import load_project_config

@@ -3,12 +3,14 @@
 import json
 
 import pytest
+import yaml
 
 from codd.deployment.providers.ai_command import AiCommandError, SubprocessAiCommand
-from codd.elicit import workflow
+from codd.elicit import decisions as decision_module
 from codd.elicit.decisions import read_provisional_decisions
 from codd.elicit.persistence import ElicitPersistence
 from codd.greenfield import pipeline
+from tests.greenfield import test_provisional_decisions as provisional
 from tests.greenfield.test_provisional_decisions import (
     DECISIONS,
     DESIGN,
@@ -69,14 +71,19 @@ def test_inventory_uses_final_decisions_and_only_asks_once_for_each_gap(
 ):
     project = make_project(tmp_path)
     long_requirement = "x" * 26000 + "\nThe operator imports a ledger."
-    (project / "docs/requirements/import.md").write_text(long_requirement, encoding="utf-8")
-    script_design(monkeypatch)
-    inventory = records(
-        row("ledger-a", "unspecified"),
-        row("ledger a", "unspecified"),
-        row("use history", "derived", DESK_LIMIT),
-        row("ledger", "stated", "The operator\n  imports a ledger."),
+    (project / "docs/requirements/import.md").write_text(
+        "---\ncodd:\n  type: requirement\n  node_id: req:import\n---\n" + long_requirement, encoding="utf-8",
     )
+    script_design(monkeypatch)
+    names = ["operator account (first instance)", "catalog entry"]
+
+    def inventory(_):
+        return records(
+            *(row(name, "unspecified") for name in names),
+            row("use history", "derived", note="Reserving a desk writes its use history."),
+            row("ledger", "stated", "The operator\n  imports a ledger."),
+        )
+
     batches = []
 
     def choose(prompt):
@@ -99,7 +106,7 @@ def test_inventory_uses_final_decisions_and_only_asks_once_for_each_gap(
     assert DESK_LIMIT in prompts[2][1] and long_requirement in prompts[2][1]
     origin_findings = batches[1]
     assert [item["kind"] for item in origin_findings] == ["missing_producer"] * 2
-    assert [item["details"]["record"] for item in origin_findings] == ["ledger-a", "ledger a"]
+    assert [item["details"]["record"] for item in origin_findings] == names
     assert all("who creates or supplies them" in item["question"] for item in origin_findings)
     ids = {item["id"] for item in origin_findings}
     assert len(ids) == 2
@@ -109,6 +116,7 @@ def test_inventory_uses_final_decisions_and_only_asks_once_for_each_gap(
 
     saved = (project / DECISIONS).read_bytes()
     prompts.clear()
+    names[:] = ["Operator accounts (FIRST instance)", "Catalog-entry"]
     second = run_greenfield(project, PROVISIONAL)
     assert second.exit_code == 0, second.output
     assert [stage for stage, _ in prompts] == ["discover", "requirements", "classify", "design"]
@@ -133,9 +141,10 @@ def test_missing_stated_quote_becomes_an_open_finding(tmp_path, monkeypatch, qui
 
     assert result.exit_code == 0, result.output
     assert [stage for stage, _ in calls].count("decide") == 3
-    [pending] = ElicitPersistence(project).load_pending()
-    assert pending.details["record"] == "棚卸し記録"
-    assert "Operator is unknown." in (project / "findings.md").read_text(encoding="utf-8")
+    assert not ElicitPersistence(project).load_pending()
+    assert "Operator is unknown." in result.output
+    assert "(unresolved)" in result.output and "棚卸し記録" in result.output
+    assert not (project / "findings.md").exists()
     assert "1 record(s), 1 unspecified" in result.output
 
 
@@ -143,7 +152,8 @@ def test_missing_stated_quote_becomes_an_open_finding(tmp_path, monkeypatch, qui
     ("{", "not valid JSON"),
     ('{"records": false}', "'records' array"),
     (records(row("ledger", "designed")), "origin must be stated, derived, or unspecified"),
-    (records(row("ledger", "derived", "Unwritten operation.")), "derived quote absent"),
+    (records(row("ledger", "derived", note="  ")), "must name the deriving operation in note"),
+    ('{"records":[{}],"records":[]}', "duplicate JSON key"),
     (AiCommandError("untrusted diagnostic detail"), "AI command could not return record origins"),
 ])
 def test_bad_requirements_inventory_stops_elicit(tmp_path, monkeypatch, reply, reason):
@@ -158,57 +168,118 @@ def test_bad_requirements_inventory_stops_elicit(tmp_path, monkeypatch, reply, r
     assert reason in calls[2][1]
 
 
-def test_resume_elicit_reuses_inventory_after_decision_write_error(tmp_path, monkeypatch, quiet_later_stages):
+@pytest.mark.parametrize("append_first", [False, True], ids=["before-append", "after-append"])
+def test_resume_elicit_recounts_without_adding_a_duplicate_or_stale_decision(
+    tmp_path, monkeypatch, quiet_later_stages, append_first,
+):
     project = make_project(tmp_path)
+    requirement = project / provisional.REQUIREMENTS
+    with requirement.open("a", encoding="utf-8") as stream:
+        stream.write("\nThe application stores a ledger.\n")
     script_design(monkeypatch)
+
+    def inventory(prompt):
+        return records(row("ledger", "unspecified")) if "stores a ledger" in prompt else records()
+
     calls = record_engine(
-        monkeypatch, requirements=records(row("ledger", "unspecified")), design=records(),
+        monkeypatch, requirements=inventory, design=records(),
         choose=lambda prompt: decisions(decision_row(requested_findings(prompt)[0]["id"], "The operator imports it.")),
     )
-    resolve = workflow.resolve_findings_for_review
+    resolve = decision_module.resolve_provisional_decisions
 
-    def interrupt_after_append(*args, **kwargs):
-        result = resolve(*args, **kwargs)
-        if result.added_ids:
-            raise OSError("interrupted after decision append")
-        return result
+    def interrupt(*args, **kwargs):
+        if append_first:
+            resolve(*args, **kwargs)
+        raise OSError("interrupted while resolving record origins")
 
     with monkeypatch.context() as interrupted:
-        interrupted.setattr(workflow, "resolve_findings_for_review", interrupt_after_append)
+        interrupted.setattr(decision_module, "resolve_provisional_decisions", interrupt)
         first = run_greenfield(project, PROVISIONAL)
     assert first.exit_code == 1 and "Failed stage: elicit" in first.output
-    before = (project / DECISIONS).read_bytes()
-    assert [stage for stage, _ in calls] == ["discover", "requirements", "decide"]
+    assert [stage for stage, _ in calls] == ["discover", "requirements"] + (["decide"] if append_first else [])
+    if append_first:
+        before = (project / DECISIONS).read_bytes()
+    else:
+        requirement.write_text(
+            requirement.read_text(encoding="utf-8").replace("stores a ledger", "stores no records"),
+            encoding="utf-8",
+        )
+    session = pipeline.load_session(project)["stages"]["elicit"]
+    assert not {"record_origin_inventory", "provisional_discovery"} & session.keys()
 
     calls.clear()
     resumed = run_greenfield(project, "--resume")
     assert resumed.exit_code == 0, resumed.output
-    assert [stage for stage, _ in calls] == ["classify", "design"]
-    assert (project / DECISIONS).read_bytes() == before
+    assert [stage for stage, _ in calls] == ["discover", "requirements", "classify", "design"]
+    if append_first:
+        assert (project / DECISIONS).read_bytes() == before
+    else:
+        assert "stores no records" in calls[1][1]
+        assert not (project / DECISIONS).exists()
 
 
-DETAIL_DESIGN = "docs/detailed_design/storage.md"
+def test_unresolved_origins_leave_existing_lexicon_coverage_and_pending_intact(
+    tmp_path, monkeypatch, quiet_later_stages,
+):
+    project = make_project(tmp_path)
+    script_design(monkeypatch)
+    existing = json.dumps({
+        "findings": [finding("ordinary-gap")], "lexicon_coverage_report": {"accessibility": "gap"},
+    })
+    paths = [project / "findings.md", project / ".codd/elicit/pending_findings.yaml"]
+    before = []
+
+    def inventory(_):
+        before.extend(path.read_bytes() for path in paths)
+        return records(row("ledger", "unspecified"))
+
+    def choose(prompt):
+        return decisions(*(decision_row(item["id"], "", status="undecided", reason="Needs an operator.")
+                           for item in requested_findings(prompt)))
+
+    record_engine(monkeypatch, requirements=inventory, design=records(), discover=existing, choose=choose)
+    first = run_greenfield(project, PROVISIONAL)
+    assert first.exit_code == 0, first.output
+    assert "## Lexicon coverage" in before[0].decode()
+    assert [path.read_bytes() for path in paths] == before
+    assert "ledger" in first.output and "Needs an operator." in first.output
+    assert [item.id for item in ElicitPersistence(project).load_pending()] == ["ordinary-gap"]
+
+    record_engine(monkeypatch, requirements=records(), design=records(), discover=existing, choose=choose)
+    repeated = run_greenfield(project, PROVISIONAL)
+    assert repeated.exit_code == 0, repeated.output
+    assert "ledger" not in repeated.output
+    assert set(read_provisional_decisions(project)) == set()
+
+
+DETAIL_DESIGN = "docs/design/storage.txt"
 DESIGN_QUOTE = "The import operation writes the ledger."
 MISSING_QUOTE = "The ledger is preconfigured."
 
 
 @pytest.mark.parametrize(("reply", "passed", "attempts", "expected"), [
-    (records(row("ledger", "designed", "The import\n operation writes the ledger.", document=DETAIL_DESIGN)),
+    (records(row("ledger", "designed", "The import\n operation writes the ledger.", document=f"./{DETAIL_DESIGN.upper()}")),
      True, 1, ("1 record(s), 0 unspecified",)),
-    (records(row("ledger", "designed", DESIGN_QUOTE, document=DESIGN.as_posix())),
-     False, 1, ("FAILED (1 unspecified)", "ledger", DESIGN.as_posix(), "Quoted text was not found")),
+    (records(row("history", "derived", note="Import creates it.", document=DETAIL_DESIGN)),
+     True, 1, ("1 record(s), 0 unspecified",)),
+    (records(row("ledger", "designed", "An unplanned document says how.", document="docs/design/reference.md")),
+     False, 3, ("FAILED (1 unspecified)", "ledger", "docs/design/reference.md", "Quoted text was not found")),
     (records(row("ledger", "unspecified", MISSING_QUOTE, "No importer is defined.", document=DETAIL_DESIGN)),
      False, 1, ("FAILED (1 unspecified)", "ledger", DETAIL_DESIGN, MISSING_QUOTE, "No importer is defined.", "Then resume")),
     (records(), True, 1, ("generate record-origin gate: 0 records",)),
     ('{"records":[{}]}', False, 3, ("Could not verify design record origins after 3 attempts", "provide text fields")),
+    ('{"records":[{"record":"ledger","record":"other"}]}', False, 3, ("duplicate JSON key",)),
+    (records(row("history", "derived", note="", document=DETAIL_DESIGN)), False, 3, ("deriving operation in note",)),
 ])
 def test_generate_gate_reports_its_verdict(
     tmp_path, monkeypatch, quiet_later_stages, reply, passed, attempts, expected,
 ):
     project = make_project(tmp_path)
-    detail = project / DETAIL_DESIGN
-    detail.parent.mkdir()
-    detail.write_text(f"{DESIGN_QUOTE}\n{MISSING_QUOTE}\n", encoding="utf-8")
+    reference = project / "docs/design/reference.md"
+    reference.parent.mkdir()
+    reference.write_text("An unplanned document says how.", encoding="utf-8")
+    monkeypatch.setattr(provisional, "WAVE", provisional.WAVE.replace(DESIGN.as_posix(), DETAIL_DESIGN))
+    monkeypatch.setattr(provisional, "DESIGN_BODY", provisional.DESIGN_BODY + f"\n{DESIGN_QUOTE}\n{MISSING_QUOTE}\n")
     designs = script_design(monkeypatch)
     calls = record_engine(monkeypatch, requirements=records(), design=reply)
 
@@ -221,12 +292,13 @@ def test_generate_gate_reports_its_verdict(
     assert len(design_checks) == attempts
     assert DESIGN_QUOTE in design_checks[0] and DETAIL_DESIGN in design_checks[0]
     assert "docs/requirements/" not in design_checks[0]
+    assert "An unplanned document says how." not in design_checks[0]
     if not passed:
         assert "Failed stage: generate" in result.output
         assert pipeline.load_session(project)["stages"]["implement"]["status"] == "pending"
 
 
-def test_resume_rechecks_only_when_the_design_input_changes(tmp_path, monkeypatch, quiet_later_stages):
+def test_resume_rechecks_failed_gate_with_identical_design(tmp_path, monkeypatch, quiet_later_stages):
     project = make_project(tmp_path)
     scripts = script_design(monkeypatch)
     design_reply = records(row("ledger", "unspecified", document=DESIGN.as_posix()))
@@ -235,17 +307,92 @@ def test_resume_rechecks_only_when_the_design_input_changes(tmp_path, monkeypatc
     assert first.exit_code == 1 and "FAILED (1 unspecified)" in first.output
     calls.clear()
 
+    assert "record_origin_gate" not in pipeline.load_session(project)["stages"]["generate"]
+    design_reply = records(row("desk reservation", "designed", "Visitors can reserve a desk.", document=DESIGN.as_posix()))
     second = run_greenfield(project, "--resume")
-    assert second.exit_code == 1 and "FAILED (1 unspecified)" in second.output
-    assert not calls
-
-    design = project / DESIGN
-    design.write_text(design.read_text(encoding="utf-8") + f"\n{DESIGN_QUOTE}\n", encoding="utf-8")
-    design_reply = records(row("ledger", "designed", DESIGN_QUOTE, document=DESIGN.as_posix()))
-    third = run_greenfield(project, "--resume")
-    assert third.exit_code == 0, third.output
+    assert second.exit_code == 0, second.output
     assert [stage for stage, _ in calls] == ["design"]
     assert len(scripts["generate"]) == 1
+    assert "Completed generate stages are skipped on resume." in second.output
+
+    calls.clear()
+    with (project / DESIGN).open("a", encoding="utf-8") as stream:
+        stream.write("\nThe design was changed after completion.\n")
+    third = run_greenfield(project, "--resume")
+    assert third.exit_code == 0, third.output
+    assert not calls
+
+
+def test_plan_and_selection_requirement_paths_are_never_design_evidence(tmp_path, monkeypatch):
+    from codd.config import load_project_config
+    from codd.elicit.record_origin import requirement_documents
+
+    project = make_project(tmp_path)
+    brief = project / "docs/brief/storage.md"
+    brief.parent.mkdir()
+    requirement_quote = "The operator supplies a record through a planned import."
+    brief.write_text(
+        "---\ncodd:\n  node_id: req:storage\n  type: requirement\n---\n" + requirement_quote, encoding="utf-8",
+    )
+    selection_only = project / "request.txt"
+    selection_quote = "The operator supplies a catalog through a planned upload."
+    selection_only.write_text(selection_quote, encoding="utf-8")
+    lexicon = project / "project_lexicon.yaml"
+    with lexicon.open("a", encoding="utf-8") as stream:
+        stream.write("requirement_docs_path: request.txt\n")
+    config_path = project / "codd/codd.yaml"
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    config["scan"]["doc_dirs"].append("docs/brief")
+    design = project / "docs/design/storage.txt"
+    design.parent.mkdir()
+    design.write_text(MISSING_QUOTE, encoding="utf-8")
+    outputs = [brief, selection_only, design]
+    config["wave_config"] = {
+        "1": [
+            {"node_id": f"design:output-{i}", "title": "Storage", "output": path.relative_to(project).as_posix()}
+            for i, path in enumerate(outputs)
+        ],
+    }
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    docs = requirement_documents(project, load_project_config(project), use_required_artifacts=True)
+    assert set(docs) == {provisional.REQUIREMENTS.as_posix(), "docs/brief/storage.md", "request.txt"}
+
+    calls = record_engine(
+        monkeypatch,
+        requirements=lambda prompt: records(
+            row("record", "stated", requirement_quote), row("catalog", "stated", selection_quote),
+        ) if requirement_quote in prompt and selection_quote in prompt else pytest.fail("Missing requirements"),
+        design=records(
+            row("record", "designed", requirement_quote, document="docs/brief/storage.md"),
+            row("catalog", "designed", selection_quote, document="request.txt"),
+        ),
+    )
+    runner = pipeline.GreenfieldPipeline(ai_command="scripted-ai")
+    runner._account_requirement_record_origins(project, use_required_artifacts=True)
+    with pytest.raises(pipeline.StageError, match=r"FAILED \(2 unspecified\)") as error:
+        runner._enforce_generate_record_origin_gate(project, use_required_artifacts=True)
+    assert "docs/brief/storage.md" in str(error.value) and "request.txt" in str(error.value)
+    design_calls = [prompt for stage, prompt in calls if stage == "design"]
+    assert len(design_calls) == 3
+    assert all(MISSING_QUOTE in prompt for prompt in design_calls)
+    assert all(requirement_quote not in prompt and selection_quote not in prompt for prompt in design_calls)
+
+
+def test_generate_retries_bad_shape_and_quote_before_accepting(tmp_path, monkeypatch, quiet_later_stages):
+    project = make_project(tmp_path)
+    script_design(monkeypatch)
+    replies = iter([
+        "{",
+        records(row("desk reservation", "designed", "Absent quote.", document=DESIGN.as_posix())),
+        records(row("desk reservation", "designed", "Visitors can reserve a desk.", document=DESIGN.as_posix())),
+    ])
+    calls = record_engine(monkeypatch, requirements=records(), design=lambda _: next(replies))
+    result = run_greenfield(project, PROVISIONAL)
+    assert result.exit_code == 0, result.output
+    checks = [prompt for stage, prompt in calls if stage == "design"]
+    assert len(checks) == 3
+    assert "not valid JSON" in checks[1]
+    assert "Quoted text was not found" in checks[2]
 
 
 def test_without_flag_neither_origin_prompt_runs(tmp_path, monkeypatch, quiet_later_stages):
@@ -281,3 +428,12 @@ def test_origin_prompt_keeps_each_review_rule(design, rule):
         "quote": "Every `quote` must be copied character for character from the documents. Do not paraphrase.",
     }
     assert expected[rule] in origin_prompt("", design=design)
+
+
+def test_design_prompt_classifies_self_initialized_internal_state_as_derived():
+    from codd.elicit.record_origin import origin_prompt
+
+    assert (
+        "or if they are internal state that the application initializes by itself "
+        "without any actor's input (single-row counters, clocks, schema bookkeeping)."
+    ) in origin_prompt("", design=True)

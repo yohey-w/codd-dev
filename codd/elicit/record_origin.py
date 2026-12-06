@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 from codd.deployment.providers.ai_command import AiCommandError
-from codd.elicit.decisions import MAX_PROVISIONAL_ATTEMPTS, _ai_failure_message, _load_json_reply
+from codd.elicit.decisions import _MAX_ATTEMPTS, _ai_failure_message
 from codd.elicit.engine import ElicitEngine
 from codd.elicit.finding import Finding
 from codd.path_safety import resolve_project_path
-from codd.requirement_appendix import PROVISIONAL_DECISIONS_PATH
+from codd.requirement_appendix import PROVISIONAL_DECISIONS_PATH, read_requirement_appendix
 
 
 _TEMPLATES = Path(__file__).parent / "templates"
@@ -32,34 +34,61 @@ def origin_prompt(context: str, *, design: bool) -> str:
     return (_TEMPLATES / template).read_text(encoding="utf-8") + "\n" + context
 
 
-def design_documents(project_root: Path) -> dict[str, str]:
-    """Read the full design bundle, including planned Markdown outside docs/."""
+def document_context(documents: dict[str, str]) -> str:
+    return "\n\n".join(f'<document path="{path}">\n{text}\n</document>' for path, text in documents.items())
+
+
+def requirement_documents(
+    project_root: Path, config: dict[str, Any], *, use_required_artifacts: bool,
+) -> dict[str, str]:
+    """Read the requirements consumed by plan and, when enabled, artifact selection."""
+    from codd.planner import _load_requirement_documents
+
+    project_root = project_root.resolve()
+    documents = {
+        (project_root / doc.path).resolve().relative_to(project_root).as_posix(): doc.content
+        for doc in _load_requirement_documents(project_root, config)
+    }
+    if use_required_artifacts:
+        from codd.required_artifacts_deriver import (
+            RequiredArtifactsDeriver,
+            _optional_file_bytes,
+            accounted_lexicon_path,
+            lexicon_data_from_yaml,
+            requirement_docs_from_lexicon,
+        )
+
+        lexicon = lexicon_data_from_yaml((_optional_file_bytes(accounted_lexicon_path(project_root)) or b"").decode("utf-8"))
+        deriver = RequiredArtifactsDeriver(project_root, warn=lambda _: None)
+        for path in deriver._accounted_requirement_paths(requirement_docs_from_lexicon(lexicon)):
+            relative = path.resolve().relative_to(project_root).as_posix()
+            if relative not in documents:
+                documents[relative] = path.read_text(encoding="utf-8-sig")
+
+    appendix_path = PROVISIONAL_DECISIONS_PATH.as_posix()
+    if appendix_path not in documents and (appendix := read_requirement_appendix(project_root)) is not None:
+        documents[appendix_path] = appendix
+    return documents
+
+
+def design_documents(project_root: Path, *, use_required_artifacts: bool = False) -> dict[str, str]:
+    """Read wave outputs only, excluding any paths also used as requirements."""
     from codd.config import load_project_config
     from codd.generator import _load_wave_artifacts
 
     project_root = project_root.resolve()
-    try:
-        config = load_project_config(project_root)
-    except FileNotFoundError:
-        config = {}
-    paths = set((project_root / "docs").rglob("*.md"))
-    paths.update(project_root / name for name in ("design.md", "DESIGN.md") if (project_root / name).is_file())
-    if config.get("wave_config"):
-        paths.update(
-            project_root / artifact.output
-            for artifact in _load_wave_artifacts(config)
-            if artifact.output.endswith(".md")
-        )
-    requirement_files = {Path("docs/requirements.md"), Path("requirements.md"), Path("REQUIREMENTS.md")}
+    config = load_project_config(project_root)
+    if not config.get("wave_config"):
+        return {}
+    requirements = requirement_documents(project_root, config, use_required_artifacts=use_required_artifacts)
     documents = {}
-    for path in sorted(paths):
-        confined = resolve_project_path(project_root, path)
+    for artifact in _load_wave_artifacts(config):
+        confined = resolve_project_path(project_root, artifact.output)
         if confined is None:
-            raise ValueError(f"Design document is outside the project: {path}")
-        relative = confined.relative_to(project_root)
-        if PROVISIONAL_DECISIONS_PATH.parent in relative.parents or relative in requirement_files:
-            continue
-        documents[relative.as_posix()] = confined.read_text(encoding="utf-8")
+            raise ValueError(f"Design document is outside the project: {artifact.output}")
+        relative = confined.relative_to(project_root).as_posix()
+        if relative not in requirements and relative not in documents:
+            documents[relative] = confined.read_text(encoding="utf-8")
     return documents
 
 
@@ -72,9 +101,9 @@ def account_record_origins(
     design: bool,
 ) -> list[RecordOrigin]:
     """Use elicit's invocation and validation retry budget for an inventory."""
-    normalized = {path: " ".join(text.split()) for path, text in documents.items()}
+    normalized = [" ".join(text.split()) for text in documents.values()]
     feedback = ""
-    for _ in range(MAX_PROVISIONAL_ATTEMPTS):
+    for attempt in range(1, _MAX_ATTEMPTS + 1):
         request = prompt + (f"\n\nValidation feedback from the previous attempt:\n{feedback}" if feedback else "")
         try:
             raw = engine.invoke(request, project_root)
@@ -82,19 +111,35 @@ def account_record_origins(
             feedback = _ai_failure_message("AI command could not return record origins", exc)
             continue
         try:
-            return _validate_origins(raw, normalized, design=design)
+            records, missing_quotes = _validate_origins(raw, normalized, design=design)
         except ValueError as exc:
             feedback = str(exc)
+            continue
+        if not design or not missing_quotes or attempt == _MAX_ATTEMPTS:
+            return records
+        feedback = "Quoted text was not found in the design documents for: " + ", ".join(missing_quotes)
     location = "design" if design else "requirements"
     raise ValueError(
-        f"Could not verify {location} record origins after {MAX_PROVISIONAL_ATTEMPTS} attempts. {feedback}"
+        f"Could not verify {location} record origins after {_MAX_ATTEMPTS} attempts. {feedback}"
     )
 
 
-def _validate_origins(raw: str, documents: dict[str, str], *, design: bool) -> list[RecordOrigin]:
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Record origins reply contains a duplicate JSON key.")
+        result[key] = value
+    return result
+
+
+def _validate_origins(
+    raw: str, documents: list[str], *, design: bool,
+) -> tuple[list[RecordOrigin], list[str]]:
+    fenced = re.fullmatch(r"\s*```(?:json)?\s*(.*?)\s*```\s*", raw, flags=re.DOTALL | re.IGNORECASE)
     try:
-        payload = _load_json_reply(raw)
-    except (ValueError, RecursionError):
+        payload = json.loads(fenced.group(1) if fenced else raw, object_pairs_hook=_unique_json_object)
+    except (json.JSONDecodeError, RecursionError):
         raise ValueError("Record origins reply is not valid JSON.") from None
     rows = payload.get("records") if isinstance(payload, dict) else None
     if not isinstance(rows, list):
@@ -103,6 +148,7 @@ def _validate_origins(raw: str, documents: dict[str, str], *, design: bool) -> l
     positive = "designed" if design else "stated"
     fields = ("record", "origin", "quote", "note", "document") if design else ("record", "origin", "quote", "note")
     records = []
+    missing_quotes = []
     seen = set()
     for number, row in enumerate(rows, 1):
         if not isinstance(row, dict) or any(not isinstance(row.get(key), str) for key in fields):
@@ -119,24 +165,26 @@ def _validate_origins(raw: str, documents: dict[str, str], *, design: bool) -> l
         seen.add(name)
         if item.origin not in {positive, "derived", "unspecified"}:
             raise ValueError(f"Record row {number} origin must be {positive}, derived, or unspecified.")
-        if item.origin != "unspecified":
+        if item.origin == "derived" and not item.note.strip():
+            raise ValueError(f"Record row {number} must name the deriving operation in note.")
+        if item.origin == positive:
             quote = " ".join(item.quote.split())
-            sources = (documents.get(item.document, ""),) if design else documents.values()
-            if not quote or not any(quote in text for text in sources):
-                if not design and item.origin == "derived":
-                    raise ValueError(f"Record row {number} has a derived quote absent from the requirements.")
-                reason = "Quoted text was not found in the named design document." if design else (
+            if not quote or not any(quote in text for text in documents):
+                missing_quotes.append(name)
+                reason = "Quoted text was not found in the design documents." if design else (
                     "Quoted text was not found in the requirements or provisional decisions."
                 )
                 item = replace(item, origin="unspecified", note=f"{reason} {item.note}".rstrip())
         records.append(replace(item, record=name))
-    return records
+    return records, missing_quotes
 
 
 def missing_producer_finding(item: RecordOrigin) -> Finding:
     name = item.record
-    slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")[:48]
-    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]
+    words = re.findall(r"[^\W_]+", name.lower())
+    canonical = "_".join(word.removesuffix("s") for word in words).strip("_")
+    slug = canonical[:48]
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
     return Finding(
         id=f"record_origin_{slug or 'record'}_{digest}",
         kind="missing_producer",

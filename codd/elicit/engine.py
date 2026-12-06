@@ -252,12 +252,6 @@ def _collect_requirements(project_root: Path, max_chars: int) -> str:
 
 def _collect_provisional_requirements(project_root: Path) -> str:
     """Give discovery and resolution the same complete requirements snapshot."""
-    context, _ = _provisional_requirements_snapshot(project_root)
-    return context
-
-
-def _provisional_requirements_snapshot(project_root: Path) -> tuple[str, dict[str, str]]:
-    """Return the prompt context and the original texts that can support quotes."""
     canonical = _document_paths(project_root, explicit_names=(), directory_names=("requirements",))
     legacy = _document_paths(
         project_root,
@@ -267,28 +261,23 @@ def _provisional_requirements_snapshot(project_root: Path) -> tuple[str, dict[st
     appendix = read_requirement_appendix(project_root)
     appendix_path = project_root / PROVISIONAL_DECISIONS_PATH
     paths = _unique_paths([*canonical, *legacy])
-    texts = {}
-    for path in paths:
-        if appendix is not None and path.resolve() == appendix_path.resolve():
-            continue
-        text = path.read_text(encoding="utf-8", errors="replace").strip()
-        if text:
-            texts[_relative_path(path, project_root)] = text
-    documents = "\n".join(f"### {path}\n{text}\n" for path, text in texts.items()) or "(none provided)"
+    documents = _read_documents(
+        [path for path in paths if appendix is None or path.resolve() != appendix_path.resolve()],
+        project_root,
+        max_chars=None,
+    )
     guidelines = (
         "Prefer the primary requirements under docs/requirements/ when they conflict with legacy files. "
         "Human requirements take precedence over provisional decisions."
     )
     if appendix is None:
-        return f"{guidelines}\n\n{documents}", texts
-    context = (
+        return f"{guidelines}\n\n{documents}"
+    return (
         f"{guidelines}\n\n{documents}\n\n"
         "## Existing provisional decisions\n\n"
         "These choices already address their original findings. Do not report the same questions again.\n\n"
         f"### {PROVISIONAL_DECISIONS_PATH.as_posix()}\n{appendix.rstrip()}\n"
     )
-    texts[PROVISIONAL_DECISIONS_PATH.as_posix()] = appendix
-    return context, texts
 
 
 def _collect_design_docs(project_root: Path, max_chars: int) -> str:
