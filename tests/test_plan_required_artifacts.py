@@ -710,11 +710,11 @@ def _ordering_entry(artifact_id, *dependencies):
 
 @pytest.mark.parametrize(("case", "expected"), [
     ("no_rule", "84d84012fd4c2eadb5468f502998411b9aa8e3c83b4048b386e1b8bd798835be"),
-    ("api_only", "ac94ec501ad8df97cea8b7b533f5bc6ce72b302891dacd6d08990f949cf9c681"),
-    ("flow_only", "faa66bc6fcc2bb626b00ec1e4678c6e6768883d34ac3b96de2717bba134420aa"),
-    ("plain_init", "615a116a05a0047fa415303effa0d551b82b9bad64e1ec9eadf3d19c78dedcea"),
+    ("api_only", "bc0ef81abae5848ea4cf87bafb3cda5e673686d625d228930e20e2c7811322ad"),
+    ("flow_only", "6d436583ffded6676881d3492a94d85e91cfab10869fa07140413a2effb1bb7d"),
+    ("plain_init", "c6114a2d6db5bf673fde4d5d88381af08c5bbbd239c3658ed7b9259ecf5b3ed4"),
 ])
-def test_ordering_unaffected_plans_match_badf2db(tmp_path, monkeypatch, case, expected):
+def test_ordering_unaffected_plans_match_snapshot(tmp_path, monkeypatch, case, expected):
     config_path, catalog = _ordering_project(tmp_path, web=case != "no_rule")
     # A complete fixture lexicon keeps draft timestamps out of the captured prompt.
     lexicon = {
@@ -740,16 +740,17 @@ def test_ordering_unaffected_plans_match_badf2db(tmp_path, monkeypatch, case, ex
     assert result.exit_code == 0, result.output
     assert len(prompts) == 1
     wave_bytes = config_path.read_bytes().split(b"\nwave_config:\n", 1)[1].split(b"\ntest_coverage:", 1)[0]
-    # Captured on badf2db with these fixture inputs. No checkout, remote or Git config is needed.
+    # The generic trace remains byte-identical to badf2db. The web traces include the
+    # revised scope descriptions for UX and screen flow.
     trace = [selection_prompt.encode(), selection_output.encode(), prompts[0].encode(), result.output.encode()]
     trace.append(wave_bytes)
     assert sha256(b"\0".join(trace)).hexdigest() == expected
 
 
-def test_ordering_legacy_selection_prompt_matches_badf2db(tmp_path, monkeypatch):
+def test_ordering_legacy_selection_prompt_matches_snapshot(tmp_path, monkeypatch):
     _, catalog = _ordering_project(tmp_path, web=True)
     _, _, prompt = _ordering_selection(tmp_path, monkeypatch, catalog, {API_ROW}, accounted=False)
-    assert sha256(prompt.encode()).hexdigest() == "1ed9c183ad500327769d72c7ef3be3f566718b801f32a76f2f536ce360d8f615"
+    assert sha256(prompt.encode()).hexdigest() == "e1693b67b65cbf693674b761e680987f90cfc5004a38c441237937c07e5fdb0b"
 
 
 @pytest.mark.parametrize("dependency_already_planned", [False, True])
@@ -781,11 +782,13 @@ def test_web_ordering_moves_only_required_waves(tmp_path, monkeypatch, dependenc
     api_entry, = waves["5"]
     assert api_entry["node_id"] == API_NODE
     assert [dep["id"] for dep in api_entry["depends_on"]].count(FLOW_NODE) == 1
-    assert [entry["node_id"] for entry in waves["6"]] == [transitions]
-    assert [entry["node_id"] for entry in waves["7"]] == [consumer]
-    assert [entry["node_id"] for entry in waves["8"]] == [later]
+    assert "6" not in waves
+    for wave, node in (("7", consumer), ("8", later)):
+        entry, = waves[wave]
+        assert entry["node_id"] == node
+        assert [dep["id"] for dep in entry["depends_on"]] == [API_NODE, FLOW_NODE]
     reports = [line for line in result.output.splitlines() if "ordered_after" in line]
-    # The web catalog chains screen flow -> API -> screen transitions; both rules report.
+    # The web catalog still orders the selected drafts before the plan drops the transition entry.
     assert len(reports) == 2
     assert API_ROW in reports[0] and FLOW_ROW in reports[0]
     assert transitions in reports[1] and API_ROW in reports[1]

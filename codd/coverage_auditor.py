@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 from typing import Any, Literal
 
+import yaml
+
 from codd.config import load_project_config
 from codd.path_safety import resolve_project_path as _resolve_project_path
 
@@ -515,10 +517,13 @@ class CoverageAuditor:
         discovery_config = _load_artifact_discovery_config(root)
         existing = self._discover_existing_artifacts(root)
         gaps: list[ArtifactGap] = []
+        omitted = _planned_omission_ids(root) if required_artifacts else set()
 
         for artifact in required_artifacts:
             artifact_id = str(artifact.get("id", "")).strip()
             if not artifact_id:
+                continue
+            if artifact_id in omitted:
                 continue
             if _artifact_exists(artifact_id, root, existing, discovery_config):
                 continue
@@ -888,6 +893,41 @@ def _artifact_exists(
         and resolved.exists()
         for candidate in _candidate_artifact_paths(artifact_id, config)
     )
+
+
+def _planned_omission_ids(project_root: Path) -> set[str]:
+    """Exempt only recorded omissions from the current plan."""
+    from codd.planned_required_artifacts import (
+        PLAN_OMISSIONS_FIELD,
+        explicitly_required_candidate_ids,
+        operation_flow_owner,
+    )
+    from codd.required_artifacts_deriver import (
+        accounted_lexicon_path,
+        artifact_fingerprint,
+        lexicon_data_from_yaml,
+    )
+
+    try:
+        config = load_project_config(project_root)
+        lexicon = lexicon_data_from_yaml(accounted_lexicon_path(project_root).read_text(encoding="utf-8"))
+        required_ids = explicitly_required_candidate_ids(config)
+    except (OSError, ValueError, yaml.YAMLError):
+        return set()
+    waves, record = config.get("wave_config"), lexicon.get(PLAN_OMISSIONS_FIELD)
+    if not isinstance(waves, dict) or not isinstance(record, dict):
+        return set()
+    ids = record.get("ids")
+    if not isinstance(ids, list) or record.get("wave_config_sha256") != artifact_fingerprint([waves]):
+        return set()
+    entries = [
+        entry for group in waves.values() if isinstance(group, list)
+        for entry in group if isinstance(entry, dict)
+    ]
+    owner = operation_flow_owner(entries)
+    if owner is None or _resolve_project_path(project_root, owner["output"]) is None:
+        return set()
+    return {artifact_id for artifact_id in ids if isinstance(artifact_id, str)} - required_ids
 
 
 def _candidate_artifact_paths(artifact_id: str, config: dict[str, Any]) -> list[str]:

@@ -17,6 +17,7 @@ import yaml
 
 import codd.generator as generator_module
 from codd.design_consistency import (
+    _depends_on,
     design_consistency_disabled,
     is_behavior_document,
     is_behavior_owner_document,
@@ -29,7 +30,12 @@ from codd.generator import (
 )
 from codd.path_safety import is_glob_decl, resolve_project_path
 from codd.planned_required_artifacts import (
+    PLAN_OMISSIONS_FIELD,
+    candidate_id_for_entry,
+    explicitly_required_candidate_ids,
     load_required_artifact_lineup,
+    omittable_candidate_ids,
+    operation_flow_owner,
     structured_ownership_requirements,
 )
 from codd.project_types import ProjectCapabilities
@@ -40,6 +46,7 @@ from codd.requirement_appendix import (
 )
 from codd.required_artifact_requirements import read_requirement_snapshot
 from codd.validator import _iter_doc_files, _parse_codd_frontmatter, validate_project
+from codd.verifiable_behavior_audit import is_canonical_vb_doc
 
 
 STATUS_DONE = "DONE"
@@ -425,6 +432,16 @@ def plan_init(
     use_required_artifacts: bool = False,
 ) -> PlanInitResult:
     """Initialize wave_config from requirement or extracted documents."""
+    from codd.lexicon import ProjectLexicon
+    from codd.required_artifacts_deriver import (
+        RequiredArtifactsDeriver,
+        _optional_file_bytes,
+        _write_accounted_lexicon,
+        accounted_lexicon_path,
+        artifact_fingerprint,
+        lexicon_data_from_yaml,
+    )
+
     project_root = project_root.resolve()
     config = _load_project_config(project_root)
 
@@ -445,21 +462,22 @@ def plan_init(
     draft_lexicon = None
     not_applicable: dict[str, str] = {}
     ordering_changes: list[str] = []
+    plan_omissions: dict[str, str] = {}
+    lexicon_path = accounted_lexicon_path(project_root)
+    original_lexicon = _optional_file_bytes(lexicon_path)
     if use_required_artifacts:
-        from codd.lexicon import ProjectLexicon
-        from codd.required_artifacts_deriver import (
-            _write_accounted_lexicon,
-            accounted_lexicon_path,
-            lexicon_data_from_yaml,
-        )
-
         lineup = load_required_artifact_lineup(project_root, requirement_documents)
         if not requirement_documents:
             raise ValueError("Planning from a saved selection requires requirement documents with CoDD frontmatter.")
         required_owners = structured_ownership_requirements(config, requirement_documents)
-        lexicon_path = accounted_lexicon_path(project_root)
-        original_lexicon = lexicon_path.read_bytes()
-        saved_lexicon = lexicon_data_from_yaml(original_lexicon.decode("utf-8"))
+        candidates = lineup.candidates
+    elif include_behavior_ownership:
+        deriver = RequiredArtifactsDeriver(project_root, warn=lambda _message: None)
+        candidates = {row["id"].strip(): row for row in deriver._load_defaults(deriver.project_type)}
+    else:
+        candidates = {}
+    saved_lexicon = lexicon_data_from_yaml((original_lexicon or b"").decode("utf-8"))
+    if lineup is not None:
         draft_lexicon = _fill_empty_lexicon_sections(project_root, saved_lexicon)
 
     if requirement_documents:
@@ -492,13 +510,32 @@ def plan_init(
             f"Use the existing {source} node IDs shown above for source dependencies.\n"
         )
 
+    omittable_ids = omittable_candidate_ids(candidates, explicitly_required_candidate_ids(config))
+    validate_plan = lineup is not None or assign_behavior_ownership
+    coverage_config = config.get("test_coverage")
+    coverage_docs = coverage_config.get("docs") if isinstance(coverage_config, dict) else None
+    pinned_coverage_paths = set()
+    if isinstance(coverage_docs, list) and omittable_ids:
+        pinned_coverage_paths = {
+            path for doc in coverage_docs
+            if isinstance(doc, str) and (path := resolve_project_path(project_root, doc)) is not None
+        }
+
     def validate(waves: dict[str, list[dict[str, Any]]], ownership_reasons: Any) -> None:
-        nonlocal not_applicable, ordering_changes
+        nonlocal not_applicable, ordering_changes, plan_omissions
         if lineup is not None:
             lineup.validate(waves, not_applicable=ownership_reasons, required_owners=required_owners)
             ordering_changes = lineup.apply_ordering(waves)
-        if lineup is None or waves:
+        if validate_plan and waves:
             _validate_behavior_wave_config(waves, requirement_documents, warn_missing_flow_owner=lineup is None)
+        if validate_plan and has_appendix:
+            _reject_appendix_graph_references(waves, project_root)
+        if omittable_ids:
+            plan_omissions = _omit_operation_flow_owned_artifacts(
+                waves, candidates, omittable_ids, project_root, pinned_coverage_paths,
+            )
+            if plan_omissions:
+                _validate_behavior_wave_config(waves, requirement_documents)
         not_applicable = ownership_reasons
 
     if lineup is not None:
@@ -512,9 +549,11 @@ def plan_init(
         resolved_ai_command, prompt, max_retries=_plan_init_max_retries(config),
         include_behavior_ownership=include_behavior_ownership,
         include_required_artifact_mapping=use_required_artifacts,
-        validate=validate if lineup is not None or assign_behavior_ownership else None,
-        appendix_root=project_root if has_appendix else None,
+        validate=validate if validate_plan else None,
+        appendix_root=project_root if has_appendix and not validate_plan else None,
     )
+    if not validate_plan and omittable_ids:
+        validate(wave_config, {})
     if requirement_documents:
         # Greenfield: GUARANTEE the canonical VB registry doc is planned so the VB
         # coverage/authenticity SSOT is never silently absent (false-GREEN: 0/0 pass).
@@ -542,14 +581,26 @@ def plan_init(
                 "Retry 'codd plan --init --use-required-artifacts'."
             )
         required_artifact_report = "\n".join([
-            lineup.annotate_and_report(wave_config, not_applicable=not_applicable),
+            lineup.annotate_and_report(
+                wave_config, not_applicable=not_applicable, plan_omissions=list(plan_omissions.values()),
+            ),
             *ordering_changes,
         ])
-        if wave_config and draft_lexicon is not None:
-            _write_accounted_lexicon(
-                lexicon_path, original_lexicon, yaml.safe_dump(draft_lexicon, sort_keys=False, allow_unicode=True),
-                operation="planning",
-            )
+    filled_draft = bool(wave_config) and draft_lexicon is not None
+    if filled_draft or plan_omissions or PLAN_OMISSIONS_FIELD in saved_lexicon:
+        updated_lexicon = draft_lexicon if filled_draft else saved_lexicon
+        if plan_omissions:
+            updated_lexicon[PLAN_OMISSIONS_FIELD] = {
+                "wave_config_sha256": artifact_fingerprint([wave_config]),
+                "ids": list(plan_omissions),
+            }
+        else:
+            updated_lexicon.pop(PLAN_OMISSIONS_FIELD, None)
+        _write_accounted_lexicon(
+            lexicon_path, original_lexicon, yaml.safe_dump(updated_lexicon, sort_keys=False, allow_unicode=True),
+            operation="planning",
+        )
+        if filled_draft:
             print(f"Filled empty sections in {lexicon_path.name} with an inferred draft. Please review and update.")
 
     from codd.config import find_codd_dir
@@ -565,6 +616,8 @@ def plan_init(
         yaml.safe_dump(config, sort_keys=False, allow_unicode=True),
         encoding="utf-8",
     )
+    if plan_omissions and lineup is None:
+        print("\n".join(plan_omissions.values()), file=sys.stderr, flush=True)
 
     return PlanInitResult(
         project_root=str(project_root),
@@ -573,6 +626,120 @@ def plan_init(
         wave_config=wave_config,
         required_artifact_report=required_artifact_report,
     )
+
+
+def _omit_operation_flow_owned_artifacts(
+    waves: dict[str, list[dict[str, Any]]],
+    candidates: dict[str, dict[str, Any]],
+    omittable_ids: set[str],
+    project_root: Path,
+    pinned_coverage_paths: set[Path],
+) -> dict[str, str]:
+    entries = [entry for group in waves.values() for entry in group]
+    owner = operation_flow_owner(entries)
+    if owner is None:
+        return {}
+    omitted = {}
+    messages = {}
+    for entry in entries:
+        artifact_id = candidate_id_for_entry(entry, candidates)
+        if artifact_id is None or artifact_id not in omittable_ids:
+            continue
+        if artifact_id in messages:
+            raise ValueError(f"Plan only one entry for {artifact_id}")
+        output = resolve_project_path(project_root, entry["output"])
+        if output is None:
+            raise ValueError(f"{entry['output']}: expected an output inside the project")
+        if is_canonical_vb_doc(node_id=entry["node_id"], output_path=entry["output"]) or any(
+            output.is_relative_to(path) for path in pinned_coverage_paths
+        ):
+            raise ValueError(f"{artifact_id}: a verifiable-behavior registry cannot be omitted")
+        if entry is owner or entry.get("owns_actor_facing") or entry.get("behavior_owners"):
+            raise ValueError(
+                f"Move the design responsibilities of {entry['output']} to surviving design entries. "
+                f"CoDD omits {artifact_id} when the plan has an operation_flow owner."
+            )
+        omitted[entry["node_id"]] = entry
+        messages[artifact_id] = (
+            f"Omitted {entry['output']} [{artifact_id}] — operation_flow is owned by {owner['output']}."
+        )
+    if not omitted:
+        return {}
+
+    positions = {entry["node_id"]: int(wave) for wave, group in waves.items() for entry in group}
+    if len(positions) != len(entries):
+        raise ValueError("Duplicate node ids in wave_config")
+    order = _topological_order(_load_wave_artifacts({"wave_config": waves}))
+    owner_node = owner["node_id"]
+    dependencies = {
+        entry["node_id"]: [dep["id"] for dep in entry.get("depends_on", [])]
+        for entry in entries
+    }
+    # Resolve chains of omitted documents to their surviving prerequisites.
+    prerequisites = {}
+    for node in order:
+        if node in omitted:
+            prerequisites[node] = list(dict.fromkeys(
+                prerequisite for dependency in dependencies[node]
+                for prerequisite in prerequisites.get(dependency, [dependency])
+            ))
+
+    remaining = [entry for entry in entries if entry["node_id"] not in omitted]
+    rewired = set()
+    for entry in remaining:
+        node = entry["node_id"]
+        if not omitted.keys() & set(dependencies[node]):
+            continue
+        old_deps = entry["depends_on"]
+        retained = [dep for dep in old_deps if dep["id"] not in omitted]
+        known = {dep["id"] for dep in retained}
+        # Supply the operational model unless doing so would introduce a cycle.
+        include_owner = node != owner_node and not _depends_on(owner_node, node, dependencies)
+        for replaced in old_deps:
+            if replaced["id"] not in omitted:
+                continue
+            replacement_ids = prerequisites[replaced["id"]] + ([owner_node] if include_owner else [])
+            for dep in replacement_ids:
+                if dep not in known:
+                    retained.append({"id": dep, "relation": replaced["relation"], "semantic": replaced["semantic"]})
+                    known.add(dep)
+        entry["depends_on"] = retained
+        rewired.add(node)
+
+    # Conventions are release-blocking constraints. Keep their content and
+    # redirect references to the surviving owner.
+    for entry in omitted.values():
+        for field in ("conventions", "modules"):
+            if entry.get(field):
+                values = owner.setdefault(field, [])
+                values.extend(value for value in entry[field] if value not in values)
+    for entry in remaining:
+        for convention in entry.get("conventions", []):
+            if omitted.keys() & set(convention["targets"]):
+                convention["targets"] = list(dict.fromkeys(
+                    owner_node if target in omitted else target for target in convention["targets"]
+                ))
+
+    remaining_waves: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for entry in remaining:
+        remaining_waves[str(positions[entry["node_id"]])].append(entry)
+    artifacts = _load_wave_artifacts({"wave_config": remaining_waves})
+    by_node = {artifact.node_id: artifact for artifact in artifacts}
+    moved = set()
+    for node in _topological_order(artifacts):
+        earliest = max((
+            positions[dep] + 1 for dep in _dependency_ids(by_node[node])
+            if dep in by_node and (node in rewired or dep in moved)
+        ), default=positions[node])
+        if earliest > positions[node]:
+            positions[node] = earliest
+            moved.add(node)
+    regrouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for entry in remaining:
+        regrouped[str(positions[entry["node_id"]])].append(entry)
+    waves.clear()
+    waves.update((wave, regrouped[wave]) for wave in sorted(regrouped, key=int))
+    return messages
 
 
 def _validate_behavior_wave_config(

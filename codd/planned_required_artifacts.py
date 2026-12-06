@@ -17,11 +17,13 @@ from codd.lexicon import validate_lexicon
 from codd.path_safety import resolve_project_path
 from codd.requirements_meta import operation_flow_operations
 from codd.required_artifacts_deriver import (
+    OMIT_WHEN_OPERATION_FLOW_OWNED,
     RequiredArtifactsDeriver,
     accounted_lexicon_path,
     artifact_fingerprint,
     lexicon_data_from_yaml,
     validate_catalog_ordering,
+    validate_operation_flow_omission,
 )
 from codd.verifiable_behavior_audit import (
     _CANONICAL_VB_NODE_ID,
@@ -34,11 +36,64 @@ if TYPE_CHECKING:
 
 
 _REDERIVE = "Run 'codd plan --derive --account-decisions --rederive' before planning."
+PLAN_OMISSIONS_FIELD = "planned_artifact_omissions"
 
 _DESIGN_ROLES = {
     "owns_operation_flow": "Operational model",
     "owns_actor_facing": "Actor-facing surfaces and copy",
 }
+
+
+def candidate_id_for_entry(entry: dict[str, Any], candidates: dict[str, dict[str, Any]]) -> str | None:
+    """Use the selected ID, or match a plain plan entry against the catalog."""
+    if artifact_id := entry.get("required_artifact_id"):
+        return artifact_id
+    node_id = entry["node_id"].replace("-", "_")
+    for artifact_id in candidates:
+        if artifact_id.replace("-", "_") == node_id:
+            return artifact_id
+    output = entry["output"]
+    matches = [artifact_id for artifact_id, row in candidates.items() if row.get("output") == output]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches and is_behavior_owner_document(output):
+        stem = PurePosixPath(output).stem.replace("-", "_")
+        matches = [artifact_id for artifact_id in candidates if artifact_id.replace("-", "_") == f"design:{stem}"]
+        if len(matches) == 1:
+            return matches[0]
+    return None
+
+
+def operation_flow_owner(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return the single eligible owner in a plan."""
+    owners = [entry for entry in entries if entry.get("owns_operation_flow") is True]
+    if len(owners) == 1 and is_behavior_owner_document(str(owners[0].get("output", ""))):
+        return owners[0]
+    return None
+
+
+def explicitly_required_candidate_ids(config: dict[str, Any]) -> set[str]:
+    section = config.get("required_artifacts")
+    candidates = section.get("default_artifacts") if isinstance(section, dict) else None
+    required = set()
+    if isinstance(candidates, list):
+        for row in candidates:
+            if isinstance(row, dict):
+                artifact_id = str(row.get("id", "")).strip()
+                validate_operation_flow_omission(row, artifact_id=artifact_id)
+                if row.get("always_required"):
+                    required.add(artifact_id)
+    return required
+
+
+def omittable_candidate_ids(
+    candidates: dict[str, dict[str, Any]], explicitly_required: set[str],
+) -> set[str]:
+    return {
+        artifact_id for artifact_id, candidate in candidates.items()
+        if candidate.get(OMIT_WHEN_OPERATION_FLOW_OWNED) is True
+        and not candidate.get("always_required") and artifact_id not in explicitly_required
+    }
 
 
 def structured_ownership_requirements(
@@ -292,6 +347,7 @@ class RequiredArtifactLineup:
 
     def annotate_and_report(
         self, waves: dict[str, list[dict[str, Any]]], *, not_applicable: dict[str, str],
+        plan_omissions: list[str],
     ) -> str:
         outputs = {}
         outside = []
@@ -316,7 +372,7 @@ class RequiredArtifactLineup:
             ]),
             ("Documents omitted (reason)", [
                 f"{row['title']} [{row['id']}] — {row['rationale']}" for row in self.omissions
-            ]),
+            ] + plan_omissions),
             ("CoDD-required outside the selection", outside),
             ("Existing requirements", [
                 f"{row_id} — {', '.join(self.requirements.values())} — {self.rows[row_id]['rationale']}"
@@ -394,6 +450,10 @@ def load_required_artifact_lineup(
     omissions = decisions.get("omitted_artifacts")
     if not isinstance(fingerprints, dict) or not isinstance(candidates, dict) or not isinstance(omissions, list):
         raise ValueError(f"The saved artifact selection has an invalid derivation snapshot. {_REDERIVE}")
+    for artifact_id, candidate in candidates.items():
+        if not isinstance(candidate, dict):
+            raise ValueError(f"The saved candidate {artifact_id!r} must be a mapping. {_REDERIVE}")
+        validate_operation_flow_omission(candidate, artifact_id=artifact_id)
 
     current = {}
     for doc in requirements:

@@ -34,6 +34,7 @@ from codd.required_artifact_requirements import number_requirements, read_requir
 
 
 DEFAULTS_DIR = Path(__file__).parent / "required_artifacts" / "defaults"
+OMIT_WHEN_OPERATION_FLOW_OWNED = "omit_when_operation_flow_owned"
 VALID_ARTIFACT_SOURCES = {"ai_derived", "user_override", "default_template"}
 _ARTIFACT_TEXT_FIELDS = ("id", "title", "scope", "rationale", "source")
 _ACCOUNTED_ATTEMPTS = 3
@@ -492,9 +493,13 @@ class RequiredArtifactsDeriver:
 
 
 def _candidate_prompt_yaml(candidates: list[dict[str, Any]]) -> str:
-    """Keep planner-only ordering rules out of artifact selection prompts."""
+    """Keep planner-only rules out of artifact selection prompts."""
     return yaml.safe_dump(
-        [{key: value for key, value in row.items() if key != "ordered_after"} for row in candidates],
+        [
+            {key: value for key, value in row.items()
+             if key not in {"ordered_after", OMIT_WHEN_OPERATION_FLOW_OWNED}}
+            for row in candidates
+        ],
         sort_keys=False, allow_unicode=True,
     )
 
@@ -788,7 +793,13 @@ def _normalize_default_artifact(raw: dict[str, Any]) -> dict[str, Any]:
     if "condition" in artifact:
         artifact["condition"] = str(artifact["condition"])
     artifact["always_required"] = bool(artifact.get("always_required", False))
+    validate_operation_flow_omission(artifact, artifact_id=artifact["id"])
     return artifact
+
+
+def validate_operation_flow_omission(candidate: dict[str, Any], *, artifact_id: str) -> None:
+    if not isinstance(candidate.get(OMIT_WHEN_OPERATION_FLOW_OWNED, False), bool):
+        raise ValueError(f"default artifact {artifact_id!r}: {OMIT_WHEN_OPERATION_FLOW_OWNED} must be a boolean")
 
 
 def _string_list(value: Any, field_name: str) -> list[str]:
