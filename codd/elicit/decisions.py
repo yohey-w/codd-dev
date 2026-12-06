@@ -29,7 +29,7 @@ from codd.requirement_appendix import (
 )
 
 
-_MAX_ATTEMPTS = 3
+MAX_PROVISIONAL_ATTEMPTS = 3
 _MAX_DIAGNOSTIC_CHARS = 300
 _ENTRY_START = re.compile(
     rb"^(?:(?P<marker><!-- codd:provisional-decision [^\r\n]* -->)"
@@ -180,7 +180,7 @@ def _request_choices(
     accepted: dict[str, _Choice] = {}
     errors: dict[str, str] = {}
     issues: list[str] = []
-    for _ in range(_MAX_ATTEMPTS):
+    for _ in range(MAX_PROVISIONAL_ATTEMPTS):
         outstanding = {key: item for key, item in findings.items() if key not in accepted}
         requested = outstanding or findings
         feedback = [*issues, *(f"{key}: {reason}" for key, reason in errors.items())]
@@ -249,12 +249,16 @@ def _decision_prompt(
     )
 
 
+def _load_json_reply(raw: str):
+    fenced = re.fullmatch(r"\s*```(?:json)?\s*(.*?)\s*```\s*", raw, flags=re.DOTALL | re.IGNORECASE)
+    return json.loads(fenced.group(1) if fenced else raw)
+
+
 def _validate_choices(
     raw: str, requested: Mapping[str, Finding], findings: Mapping[str, Finding]
 ) -> tuple[dict[str, _Choice], dict[str, str], list[str]]:
-    fenced = re.fullmatch(r"\s*```(?:json)?\s*(.*?)\s*```\s*", raw, flags=re.DOTALL | re.IGNORECASE)
     try:
-        payload = json.loads(fenced.group(1) if fenced else raw)
+        payload = _load_json_reply(raw)
     except ValueError as exc:
         return {}, dict.fromkeys(requested, _bounded_diagnostic(f"Invalid decision JSON: {exc}")), []
     rows = payload.get("decisions") if isinstance(payload, dict) else None

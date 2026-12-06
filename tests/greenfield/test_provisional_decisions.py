@@ -54,6 +54,7 @@ DESIGN_BODY = (
     "```codd-behavior\nowns: {}\ncases: []\n```\n"
 )
 SURFACE_CLASSIFICATION = '{"runnable_entrypoint":{"excluded":false,"evidence":""}}'
+EMPTY_RECORD_INVENTORY = '{"records":[]}'
 APPENDIX = (
     "<!-- codd:provisional-decisions -->\n# Provisional decisions\n\n"
     "## desk-duration\n\n"
@@ -167,7 +168,7 @@ def test_provisional_decision_reaches_downstream_prompts(tmp_path, monkeypatch, 
     prompts = script_design(monkeypatch)
     responses = [discovery(finding("desk-duration")), decisions(decision_row("desk-duration", DESK_LIMIT))]
     if entrypoint == "greenfield":
-        responses.append(SURFACE_CLASSIFICATION)
+        responses.extend([EMPTY_RECORD_INVENTORY, SURFACE_CLASSIFICATION, EMPTY_RECORD_INVENTORY])
     script_elicit(monkeypatch, *responses)
 
     if entrypoint == "individual":
@@ -216,7 +217,9 @@ def test_greenfield_resumes_after_partial_decisions(tmp_path, monkeypatch, quiet
         decisions(decision_row("desk-duration", DESK_LIMIT), undecided),
         decisions(undecided),
         decisions(undecided),
+        EMPTY_RECORD_INVENTORY,
         SURFACE_CLASSIFICATION,
+        EMPTY_RECORD_INVENTORY,
     )
     design_prompts = script_design(monkeypatch)
     verify_attempts = []
@@ -233,7 +236,7 @@ def test_greenfield_resumes_after_partial_decisions(tmp_path, monkeypatch, quiet
     assert "Failed stage: verify" in result.output
     assert DECISIONS.as_posix() in result.output
     assert unresolved in result.output and reason in result.output
-    assert len(elicit_prompts) == 5
+    assert len(elicit_prompts) == 7
     for prompts in design_prompts.values():
         assert len(prompts) == 1
         assert DESK_LIMIT in prompts[0]
@@ -246,7 +249,7 @@ def test_greenfield_resumes_after_partial_decisions(tmp_path, monkeypatch, quiet
 
     assert resumed.exit_code == 0, resumed.output + repr(resumed.exception)
     assert DECISIONS.as_posix() in resumed.output
-    assert len(elicit_prompts) == 5
+    assert len(elicit_prompts) == 7
     assert all(len(prompts) == 1 for prompts in design_prompts.values())
     assert (project / DECISIONS).read_bytes() == decisions_before
     assert (project / ".codd/elicit/pending_findings.yaml").read_bytes() == pending_before
@@ -364,8 +367,10 @@ def test_resume_before_discovery_uses_saved_flag_and_lists_accepted_decision(tmp
     assert session["stages"]["elicit"]["status"] == "failed"
     assert not (project / DECISIONS).exists()
 
-    script_elicit(monkeypatch, discovery(finding("desk-duration")),
-                  decisions(decision_row("desk-duration", DESK_LIMIT)), SURFACE_CLASSIFICATION)
+    script_elicit(
+        monkeypatch, discovery(finding("desk-duration")), decisions(decision_row("desk-duration", DESK_LIMIT)),
+        EMPTY_RECORD_INVENTORY, SURFACE_CLASSIFICATION, EMPTY_RECORD_INVENTORY,
+    )
     script_design(monkeypatch)
     resumed = run_greenfield(project, "--resume")
 
@@ -389,7 +394,7 @@ def test_review_write_failure_keeps_prior_pending_and_reports_appendix(
         decisions(decision_row("F", DESK_LIMIT), *open_rows), decisions(*open_rows), decisions(*open_rows),
     ]
     if entrypoint == "greenfield":
-        responses.append(SURFACE_CLASSIFICATION)
+        responses.extend([EMPTY_RECORD_INVENTORY, SURFACE_CLASSIFICATION, EMPTY_RECORD_INVENTORY])
         script_design(monkeypatch)
     prompts = script_elicit(monkeypatch, *responses)
     write_text, write_bytes = Path.write_text, Path.write_bytes
@@ -469,7 +474,8 @@ def test_unknown_decision_id_warning_stays_in_greenfield_summary_and_resume(
     unknown = "unrequested-lockers"
     response = decisions(decision_row("desk-duration", DESK_LIMIT), decision_row(unknown, "Lockers are free."))
     prompts = script_elicit(
-        monkeypatch, discovery(finding("desk-duration")), response, response, response, SURFACE_CLASSIFICATION,
+        monkeypatch, discovery(finding("desk-duration")), response, response, response,
+        EMPTY_RECORD_INVENTORY, SURFACE_CLASSIFICATION, EMPTY_RECORD_INVENTORY,
     )
     script_design(monkeypatch)
 
@@ -477,7 +483,7 @@ def test_unknown_decision_id_warning_stays_in_greenfield_summary_and_resume(
     resumed = run_greenfield(project, "--resume")
 
     warning = f"Unknown finding ID: {unknown!r}"
-    assert len(prompts) == 5
+    assert len(prompts) == 7
     assert warning in first.output.split("Greenfield autopilot:", 1)[0]
     for run in (first, resumed):
         assert run.exit_code == 0, run.output + repr(run.exception)

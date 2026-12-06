@@ -43,20 +43,50 @@ def run_provisional_elicit(
     write_markdown: bool = False,
 ) -> tuple[ElicitResult, ProvisionalDecisionResult]:
     """Resolve discovered and pending gaps, leaving unresolved items in review."""
-    persistence = ElicitPersistence(project_root)
     requirements = _collect_provisional_requirements(project_root)
     try:
         discovery = engine.run(project_root, lexicon_config=lexicon_config, requirements_context=requirements)
     except AiCommandError as exc:
         raise ValueError(_ai_failure_message("AI command failed while discovering findings", exc)) from None
 
+    decisions = resolve_findings_for_review(
+        project_root, engine, discovery, requirements, write_markdown=write_markdown,
+    )
+    discovery.metadata["provisional_decisions"] = {
+        "path": PROVISIONAL_DECISIONS_PATH.as_posix() if decisions.path.is_file() else None,
+        "review_path": "findings.md" if decisions.unresolved and (project_root / "findings.md").is_file() else None,
+        "decided_count": len(decisions.added_ids),
+        "already_decided_count": len(decisions.already_decided_ids),
+        "unresolved_count": len(decisions.unresolved),
+        "decisions": decisions.added_decisions,
+        "issues": decisions.issues,
+        "unresolved": {
+            finding_id: {"question": decisions.unresolved_question(finding_id), "reason": reason}
+            for finding_id, reason in decisions.unresolved.items()
+        },
+    }
+    return discovery, decisions
+
+
+def resolve_findings_for_review(
+    project_root: Path,
+    engine: ElicitEngine,
+    discovery: ElicitResult,
+    requirements: str,
+    *,
+    write_markdown: bool = False,
+    retry_pending: bool = True,
+) -> ProvisionalDecisionResult:
+    """Resolve a batch and merge its outstanding questions into the existing review."""
+    persistence = ElicitPersistence(project_root)
     review_path = project_root / "findings.md"
     _, prior_review, approval_states = _read_review(review_path)
     human_ids = _human_review_ids(persistence, approval_states)
     candidates = [finding for finding in discovery.findings if finding.id not in human_ids]
-    prior_findings = [
-        finding for finding in [*persistence.load_pending(), *prior_review] if finding.id not in human_ids
-    ]
+    prior_findings = (
+        [finding for finding in [*persistence.load_pending(), *prior_review] if finding.id not in human_ids]
+        if retry_pending else []
+    )
 
     def current_reviewed_ids() -> set[str]:
         return _human_review_ids(persistence, _approval_states_from_markdown(_read_review_text(review_path)))
@@ -81,20 +111,7 @@ def run_provisional_elicit(
             report.append(f"Provisional decisions: {PROVISIONAL_DECISIONS_PATH.as_posix()}")
         raise OSError("\n".join(report)) from exc
 
-    discovery.metadata["provisional_decisions"] = {
-        "path": PROVISIONAL_DECISIONS_PATH.as_posix() if decisions.path.is_file() else None,
-        "review_path": review_path.name if decisions.unresolved and review_path.is_file() else None,
-        "decided_count": len(decisions.added_ids),
-        "already_decided_count": len(decisions.already_decided_ids),
-        "unresolved_count": len(decisions.unresolved),
-        "decisions": decisions.added_decisions,
-        "issues": decisions.issues,
-        "unresolved": {
-            finding_id: {"question": decisions.unresolved_question(finding_id), "reason": reason}
-            for finding_id, reason in decisions.unresolved.items()
-        },
-    }
-    return discovery, decisions
+    return decisions
 
 
 def _reconcile_review(
