@@ -23,6 +23,8 @@ COVERING_TEST = (
     "def test_read_status():\n"
     "    assert read_status() == 'ready'\n"
 )
+EMPTY_TEST = f"# codd: covers vb={VB}\ndef test_read_status():\n    pass\n"
+NEW_REASON = "needs_manual_confirmation_at_deploy"
 DESIGN = "docs/test/test_strategy.md"
 TEST = "tests/test_status.py"
 SUMMARY = f"1 blocked verifiable behavior(s) at the coverage gate — {DETAIL}"
@@ -51,15 +53,17 @@ def _project(root, *, declare_vb=True):
 def greenfield(tmp_path, monkeypatch):
     requests, notifications = [], []
 
-    def fake_engine(command, prompt, **kwargs):
-        requests.append(prompt)
-        raise AssertionError("the already-written tests should not be sent back to the engine")
-
-    monkeypatch.setattr(generator, "_invoke_ai_command", fake_engine)
     task = pipeline.ImplementTaskRef("status", DESIGN, expected_outputs=(TEST,))
     real_pipeline = pipeline.GreenfieldPipeline
 
-    def run(*, check_runner=None, echo_hook=None, args=()):
+    def run(*, check_runner=None, echo_hook=None, repair_source=None, args=()):
+        def fake_engine(command, prompt, **kwargs):
+            requests.append(prompt)
+            assert repair_source is not None, "the existing tests should not be sent back to the engine"
+            return f"=== FILE: {TEST} ===\n{repair_source}"
+
+        monkeypatch.setattr(generator, "_invoke_ai_command", fake_engine)
+
         def make_pipeline(**kwargs):
             echo = kwargs.pop("echo")
 
@@ -139,12 +143,23 @@ def test_no_blockers_preserves_gate_and_success_outputs(tmp_path, greenfield, de
     json_result = run(args=("--format", "json"))
     assert json_result.exit_code == 0, json_result.output
     _, payload = json_result.output.split("\n{", 1)
-    assert set(json.loads("{" + payload)) == {"project_root", "status", "stages", "session_path"}
+    expected_stages = [
+        {"name": stage, "status": "done", "detail": ""}
+        for stage in ("init", "elicit", "plan", "generate", "implement", "verify", "ci_scaffold", "propagate", "check")
+    ]
+    expected_stages[4].update(detail="1 task(s) implemented", units={"status": "done"})
+    assert json.loads("{" + payload) == {
+        "project_root": tmp_path.as_posix(),
+        "status": "success",
+        "stages": expected_stages,
+        "session_path": (tmp_path / ".codd/greenfield_session.yaml").as_posix(),
+    }
 
 
-def test_scan_config_changed_by_final_stage_preserves_success(tmp_path, greenfield):
+@pytest.mark.parametrize("markers", [COVERING_TEST, MARKER], ids=["covered", "blocked"])
+def test_scan_config_changed_by_final_stage_preserves_success(tmp_path, greenfield, markers):
     _project(tmp_path)
-    _write(tmp_path, TEST, COVERING_TEST)
+    _write(tmp_path, TEST, markers)
     run, requests, notifications = greenfield
     session = pipeline.load_session(tmp_path)
     session["stages"]["check"]["status"] = "pending"
@@ -160,10 +175,51 @@ def test_scan_config_changed_by_final_stage_preserves_success(tmp_path, greenfie
     result = run(check_runner=change_scan)
 
     assert result.exit_code == 0, result.output
-    assert f"Greenfield autopilot: SUCCESS ({tmp_path})" in result.output.splitlines()
+    success_line = next(line for line in result.output.splitlines() if line.startswith("Greenfield autopilot:"))
+    success = f"Greenfield autopilot: SUCCESS ({tmp_path})"
+    if markers == MARKER:
+        assert success_line in (success, f"{success} — {SUMMARY}")
+    else:
+        assert success_line == success
+    assert yaml.safe_load((tmp_path / "codd/codd.yaml").read_text())["scan"]["test_dirs"] == ["../outside"]
     assert requests == []
     assert notifications[-1][1] == f"greenfield {tmp_path.name}: SUCCESS — system built"
     assert pipeline.load_session(tmp_path)["result"]["status"] == "success"
+
+
+@pytest.mark.parametrize(
+    ("initial", "repair", "reason"),
+    [
+        (EMPTY_TEST, MARKER, REASON),
+        (MARKER + EMPTY_TEST, COVERING_TEST, None),
+        (MARKER + EMPTY_TEST, MARKER.replace(REASON, NEW_REASON), NEW_REASON),
+    ],
+    ids=["adds-blocked", "removes-blocked", "changes-reason"],
+)
+def test_success_uses_coverage_after_authenticity_rework(tmp_path, greenfield, initial, repair, reason):
+    _project(tmp_path)
+    _write(tmp_path, TEST, initial)
+    run, requests, _ = greenfield
+
+    result = run(repair_source=repair)
+
+    assert result.exit_code == 0, result.output
+    assert len(requests) == 1
+    assert "REJECTED by the deterministic verifiable-behavior marker-authenticity gate" in requests[0]
+    lines = result.output.splitlines()
+    rework_ok = lines.index("Test coverage gate: marker authenticity OK after 1 rework round(s) (0 file(s) stage-1-only).")
+    success = f"Greenfield autopilot: SUCCESS ({tmp_path})"
+    record = pipeline.load_session(tmp_path)["stages"]["implement"]
+    if reason is None:
+        assert "blocked_vb_summary" not in record
+        assert not any(line.startswith("  Blocked VB:") for line in lines[rework_ok + 1:])
+    else:
+        detail = f"{VB} (reason={reason})"
+        summary = f"1 blocked verifiable behavior(s) at the coverage gate — {detail}"
+        assert lines[rework_ok + 1] == f"  Blocked VB: {detail}"
+        assert record["blocked_vb_summary"] == summary
+        success += f" — {summary}"
+    assert success in lines
 
 
 def test_reporting_error_omits_blocked_details_without_failing(tmp_path, greenfield):
@@ -226,9 +282,8 @@ def test_opt_out_leaves_blocked_report_absent(tmp_path, greenfield):
 def _assert_blocked_authoring_rules(prompt):
     # Check each meaning independently in the caller's own section.
     for phrase in (
-        "After you write the tests, they are run as part of the project's test run",
-        "Still write the tests if your authoring environment cannot run them",
-        "or start a required process or browser",
+        "If the project's test run can observe the behavior, write the tests even if your "
+        "authoring environment cannot run them or start a required process or browser.",
         "These authoring environment limitations do not justify a blocked marker",
         "no execution of the project's tests can observe it",
         "only a person can confirm it",
@@ -236,6 +291,7 @@ def _assert_blocked_authoring_rules(prompt):
         "greenfield lists the ID and reason of each behavior blocked at the coverage gate",
     ):
         assert phrase in prompt
+    assert "After you write the tests, they are run" not in prompt
     assert "CoDD prepares" not in prompt
 
 
@@ -244,7 +300,15 @@ def test_vb_contract_explains_blocked_without_weakening_the_rules(tmp_path):
     contract = render_vb_contract(collect_declared_vb_ids(tmp_path))
 
     assert "a violation fails the build" in contract
-    assert "A declared id left with no credible covering test is an incomplete test task, not a passing one." in contract
+    rule = next(line for line in contract.splitlines() if line.startswith("3. COVERAGE IS THE COMPLETION CONDITION"))
+    assert (
+        "unless the behavior cannot be observed in the project's test run and has an explicit "
+        "`codd: blocked vb=<id> reason=<short_reason>` marker."
+    ) in rule
+    assert (
+        "Outside that exception, a declared id left with no credible covering test is an incomplete test task, "
+        "not a passing one."
+    ) in rule
     assert "Within the instructions above for this file, do not substitute a check at a lower layer" in contract
     _assert_blocked_authoring_rules(contract)
 
@@ -272,14 +336,31 @@ def test_implementer_explains_blocked_in_its_own_section(tmp_path, monkeypatch):
     assert "Greenfield reports the ID and reason" in human_check
 
 
-def test_generation_does_not_contradict_non_browser_instructions():
+@pytest.mark.parametrize(
+    ("capabilities", "language", "output", "branch_text"),
+    [
+        (ProjectCapabilities(e2e_modality="browser"), "typescript", "tests/e2e/status.test.ts", "Test separation rules:"),
+        (
+            ProjectCapabilities(e2e_modality="none", network_surface="http"), "python", "tests/e2e/status.test.py",
+            "Python HTTP end-to-end rules (live server, no browser):",
+        ),
+        (ProjectCapabilities(e2e_modality="cli"), "python", "tests/e2e/status.test.py", "CLI end-to-end rules"),
+        (ProjectCapabilities(e2e_modality="none"), "python", "tests/status.test.py", "Integration test rules"),
+        (
+            ProjectCapabilities(e2e_modality="browser"), "python", "tests/e2e/status.test.py",
+            "Do NOT use a browser or start a web server",
+        ),
+    ],
+    ids=["browser", "python-http", "cli", "integration", "python-browser-fallback"],
+)
+def test_generation_does_not_forbid_lower_layer_tests(capabilities, language, output, branch_text):
     artifact = generator.WaveArtifact(
-        wave=1, node_id="test:status", output="tests/e2e/status.test.py",
+        wave=1, node_id="test:status", output=output,
         title="Status tests", depends_on=[], conventions=[],
     )
     prompt = generator._build_generation_prompt(
-        artifact, [], [], capabilities=ProjectCapabilities(e2e_modality="browser"),
+        artifact, [], [], capabilities=capabilities, project_language=language,
     )
-    assert "Do NOT use a browser or start a web server" in prompt
-    assert "substitute a check at a lower layer" not in prompt
+    assert branch_text in prompt
+    assert "lower layer" not in prompt.lower()
     _assert_blocked_authoring_rules(prompt)

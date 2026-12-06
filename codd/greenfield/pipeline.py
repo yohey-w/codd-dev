@@ -1819,6 +1819,7 @@ class GreenfieldPipeline:
         coverage_on = bool(options.get("coverage_gate", True))
 
         def record_blocked_vbs(report: VBAuditReport) -> None:
+            record.pop("blocked_vb_summary", None)
             details = [
                 f"{row.vb_id} (reason={row.blocker_reason})"
                 for row in report.rows if row.coverage_status == "blocked"
@@ -5261,13 +5262,13 @@ def _drive_vb_authenticity_rework(
     rerun_oracle: Callable[[], None] | None,
     scope_resolver: Callable[[list[str]], Any],
     max_rounds: int,
-) -> None:
+) -> VBAuditReport:
     """Bounded, deterministic rework loop for authenticity (+ coverage-regression) findings.
 
     Re-drives the TEST tasks with the verbatim authenticity findings + the closed
     VB contract, up to ``max_rounds`` rounds, re-judging with the UNCHANGED gate
-    after each round. Returns on convergence (authenticity passes AND coverage did
-    not regress). Raises :class:`StageError` (fail-closed) when:
+    after each round. Returns the coverage report on convergence (authenticity
+    passes AND coverage did not regress). Raises :class:`StageError` when:
 
     * the round budget is exhausted with findings remaining;
     * the finding count stops strictly shrinking round-over-round (oscillation
@@ -5298,12 +5299,9 @@ def _drive_vb_authenticity_rework(
             project_root, config=config, profile=authenticity_profile, strict_observability=True
         )
 
-    def _uncovered():
-        return build_vb_coverage_audit(project_root, config=config).uncovered_rows
-
     baseline_ids = _declared_ids()
     auth = _authenticity()
-    uncovered = _uncovered()
+    uncovered = build_vb_coverage_audit(project_root, config=config).uncovered_rows
     prev_count = len(auth.violations) + len(uncovered)
 
     for round_no in range(1, max_rounds + 1):
@@ -5339,13 +5337,14 @@ def _drive_vb_authenticity_rework(
             )
 
         auth = _authenticity()
-        uncovered = _uncovered()
+        report = build_vb_coverage_audit(project_root, config=config)
+        uncovered = report.uncovered_rows
         if auth.passed and not uncovered:
             echo(
                 f"Test coverage gate: marker authenticity OK after {round_no} rework round(s) "
                 f"({len(auth.degraded_paths)} file(s) stage-1-only)."
             )
-            return
+            return report
 
         new_count = len(auth.violations) + len(uncovered)
         if new_count >= prev_count:
@@ -5414,6 +5413,7 @@ def _enforce_stage_coverage_gate(
     """
     from codd.config import load_project_config
     from codd.verifiable_behavior_audit import (
+        _emit_blocked_vb_report,
         build_vb_coverage_audit,
         coverage_gate_enabled,
         coverage_gate_max_retries,
@@ -5578,7 +5578,7 @@ def _enforce_stage_coverage_gate(
             echo(violation.message)
         raise StageError(_authenticity_failure_message(auth.violations))
 
-    _drive_vb_authenticity_rework(
+    report = _drive_vb_authenticity_rework(
         project_root,
         config=config,
         authenticity_profile=authenticity_profile,
@@ -5588,6 +5588,7 @@ def _enforce_stage_coverage_gate(
         scope_resolver=scope_resolver,
         max_rounds=max_rounds,
     )
+    _emit_blocked_vb_report(report, on_pass, echo)
 
 
 def _format_verify_failure_lines(failures) -> list[str]:

@@ -190,8 +190,13 @@ def test_authenticity_feedback_limits_blocked_marker_scope(tmp_path, kind, test_
     assert [violation.kind for violation in report.violations] == [kind]
     feedback = format_authenticity_feedback(report)
     assert "`codd: blocked vb=… reason=…`" in feedback
-    assert "this task's own outputs are responsible for the behavior" in feedback
+    assert (
+        "Only add a blocked marker when this task's own outputs are responsible for the behavior "
+        "and no execution of the project's tests can observe it"
+    ) in feedback
     assert "Do not declare behaviors that belong to other modules or other tests blocked." in feedback
+    assert "cannot run yet" not in feedback
+    assert "cannot be tested yet" not in feedback
 
 
 def test_gate_rejects_orphan_marker_stage1(tmp_path):

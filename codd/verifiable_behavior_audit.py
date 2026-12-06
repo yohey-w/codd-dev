@@ -44,9 +44,9 @@ VB_BLOCKER_SCOPE_GUIDANCE = (
     "greenfield lists the ID and reason of each behavior blocked at the coverage gate."
 )
 VB_TEST_EXECUTION_GUIDANCE = (
-    "After you write the tests, they are run as part of the project's test run. Still write "
-    "the tests if your authoring environment cannot run them or start a required process "
-    "or browser. These authoring environment limitations do not justify a blocked marker."
+    "If the project's test run can observe the behavior, write the tests even if your "
+    "authoring environment cannot run them or start a required process or browser. "
+    "These authoring environment limitations do not justify a blocked marker."
 )
 
 # First-cell id pattern: `VB-` followed by an alphanumeric id body. Header
@@ -860,7 +860,8 @@ def render_vb_contract(
        Assert on the OBSERVED result of running the system under test, directly
        or through a resolvable same-repository helper that asserts on its input.
     3. **Coverage is completion** — every listed id needs at least one such
-       test whenever the project's test run can observe the behavior.
+       test unless the project's test run cannot observe the behavior and it is
+       explicitly marked blocked.
 
     ``extra_guidance`` (a language's ``tests.assertion_guidance``, resolved via
     :func:`codd.languages.resolve_assertion_guidance`) is appended verbatim when
@@ -931,8 +932,9 @@ def render_vb_contract(
             "3. COVERAGE IS THE COMPLETION CONDITION — for EVERY id in the closed "
             "list above, at least one test satisfying rule 2 must exist unless the "
             "behavior cannot be observed in the project's test run and has an explicit "
-            "`codd: blocked vb=<id> reason=<short_reason>` marker. A declared id left with "
-            "no credible covering test is an incomplete test task, not a passing one.",
+            "`codd: blocked vb=<id> reason=<short_reason>` marker. Outside that exception, "
+            "a declared id left with no credible covering test is an incomplete test task, "
+            "not a passing one.",
             VB_TEST_EXECUTION_GUIDANCE,
             "Within the instructions above for this file, do not substitute a check "
             "at a lower layer for the verification method specified by the test strategy.",
@@ -1443,13 +1445,23 @@ def run_implement_coverage_gate(
             f"Test coverage gate: {report.summary['covered']} covered / "
             f"{report.summary['blocked']} blocked / {report.summary['vb_count']} verifiable behavior(s) — OK"
         )
-    if on_pass is not None and report.summary["blocked"]:
-        try:
-            on_pass(report)
-        except Exception:  # noqa: BLE001 — reporting must not change the gate's verdict.
-            with suppress(Exception):
-                echo("Test coverage gate: blocked VB report omitted (could not prepare or emit it).")
+    if report.summary["blocked"]:
+        _emit_blocked_vb_report(report, on_pass, echo)
     return True
+
+
+def _emit_blocked_vb_report(
+    report: VBAuditReport,
+    on_pass: Callable[[VBAuditReport], None] | None,
+    echo: Callable[[str], None],
+) -> None:
+    if on_pass is None:
+        return
+    try:
+        on_pass(report)
+    except Exception:  # noqa: BLE001 — reporting must not change the gate's verdict.
+        with suppress(Exception):
+            echo("Test coverage gate: blocked VB report omitted (could not prepare or emit it).")
 
 
 # ---------------------------------------------------------------------------
