@@ -155,18 +155,21 @@ def test_distinct_gaps_with_the_same_normalized_id_get_stable_decisions(
     assert first.exit_code == 0, first.output
     assert [item["details"]["record"] for item in requested] == names
     ids = [item["id"] for item in requested]
-    assert ids[0].rsplit("_", 1)[0] == ids[1].rsplit("_", 1)[0]
     assert len(set(ids)) == 2
     assert set(read_provisional_decisions(project)) == set(ids)
     assert "2 unspecified" in first.output
 
-    names.reverse()
-    calls.clear()
-    second = run_greenfield(project, PROVISIONAL)
+    # The id depends on the name alone: reporting the records in another order, or
+    # only one of them, asks nothing again and adds no decision.
+    for later in (["C# build logs", "C++ build logs"], ["C# build logs"], ["C++ build logs"]):
+        names[:] = later
+        calls.clear()
+        requested.clear()
+        again = run_greenfield(project, PROVISIONAL)
 
-    assert second.exit_code == 0, second.output
-    assert [stage for stage, _ in calls] == ["discover", "requirements", "classify", "design"]
-    assert set(read_provisional_decisions(project)) == set(ids)
+        assert again.exit_code == 0, again.output
+        assert requested == []
+        assert set(read_provisional_decisions(project)) == set(ids)
 
 
 def test_missing_stated_quote_becomes_an_open_finding(tmp_path, monkeypatch, quiet_later_stages):

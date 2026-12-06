@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -206,8 +205,13 @@ def _validate_origins(
 
 def missing_producer_finding(item: RecordOrigin) -> Finding:
     name = item.record
-    words = re.findall(r"[^\W_]+", name.lower())
-    canonical = "_".join(word.removesuffix("s") for word in words).strip("_")
+    # Words keep their letters and digits; a symbol that distinguishes two names
+    # (``C++`` / ``C#``) is kept as its code point, so an id depends on the name alone,
+    # never on which other records were reported with it. Plain separators are dropped.
+    tokens = re.findall(r"[^\W_]+|[^\w\s()\[\]{},.;:'\"/\\-]", name.lower())
+    canonical = "_".join(
+        token.removesuffix("s") if token.isalnum() else f"x{ord(token):x}" for token in tokens
+    ).strip("_")
     slug = canonical[:48]
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
     return Finding(
@@ -226,10 +230,12 @@ def missing_producer_finding(item: RecordOrigin) -> Finding:
 
 
 def missing_producer_findings(items: list[RecordOrigin]) -> list[Finding]:
-    findings = [missing_producer_finding(item) for item in items]
-    counts = Counter(finding.id for finding in findings)
-    for finding, item in zip(findings, items):
-        if counts[finding.id] > 1:
-            suffix = hashlib.sha256(item.record.encode("utf-8")).hexdigest()[:16]
-            finding.id = f"{finding.id}_{suffix}"
-    return findings
+    """One finding per id. Names that normalise to the same id are one record:
+    the first is asked about and the other spellings are carried in its details."""
+    findings: dict[str, Finding] = {}
+    for item in items:
+        finding = missing_producer_finding(item)
+        kept = findings.setdefault(finding.id, finding)
+        if kept is not finding and item.record != kept.details["record"]:
+            kept.details.setdefault("also_reported_as", []).append(item.record)
+    return list(findings.values())
