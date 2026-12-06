@@ -112,7 +112,7 @@ def test_render_vb_contract_explains_how_to_supply_assertion_evidence(tmp_path):
     assert "directly above the individual test's declaration line, below any decorators or attributes" in placement
     assert "executable declaration the checker recognizes" in placement
     assert "free of skip or disable directives, including conditional ones" in placement
-    assert "genuinely cannot be tested yet, use a `codd: blocked` marker as described in rule 3" in placement
+    assert "Use a `codd: blocked` marker only for behavior the project's test run cannot observe" in placement
 
     assert "assert directly on the observed result" in direct
     assert "store a returned value in a variable" in direct
@@ -282,7 +282,7 @@ def test_test_authoring_guidance_limits_blocked_markers_to_task_outputs(tmp_path
     else:
         prompt = render_vb_contract(collect_declared_vb_ids(_make_project(tmp_path)))
         assert "COVERAGE IS THE COMPLETION CONDITION — for EVERY id in the closed list above" in prompt
-        assert "a behavior genuinely cannot be tested yet) must exist." in prompt
+        assert "at least one test satisfying rule 2 must exist unless the behavior cannot be observed" in prompt
 
     assert "`codd: blocked vb=<id> reason=<short_reason>`" in prompt
     assert "this task's own outputs are responsible for the behavior" in prompt

@@ -65,7 +65,7 @@ from codd.test_environment import (
     parse_generated_test_environment,
     resolve_test_environment_documents,
 )
-from codd.verifiable_behavior_audit import VB_BLOCKER_SCOPE_GUIDANCE
+from codd.verifiable_behavior_audit import VB_BLOCKER_SCOPE_GUIDANCE, VB_TEST_EXECUTION_GUIDANCE
 
 if TYPE_CHECKING:
     from codd.lexicon import ProjectLexicon
@@ -391,6 +391,7 @@ _TEST_DOC_CANONICAL_VB_HEAD = [
     "- Declare each behavior under exactly one stable id; do not split one behavior across two ids or reuse an id for two different behaviors.",
     "- A VB id is IMMUTABLE once issued: never renumber, rename, or repurpose an existing id in a later revision. Downstream test markers (`codd: covers vb=<id>`) bind to the id, so changing it silently orphans every test that covered it. To retire a behavior, remove its row; to add one, mint a fresh id.",
     "- Express each VB row as an OBSERVABLE input→consequence at the system's PUBLIC surface: what a caller/user does (input, invocation, event) and the consequence they can observe (return value, raised error, emitted output, produced artifact, persisted-then-read-back state). A property that can only be checked by reaching into private/internal state with no public-surface consequence is NOT a verifiable behavior — do not give it a VB row; capture it in the design prose instead. This keeps every declared id provable by a test that runs the system and asserts on what it observes, never by an assertion disconnected from execution.",
+    "- A design obligation whose outcome has no caller-facing surface (for example a record that is persisted and never shown to any actor) still gets its own VB rows: express each as the triggering public action and the persisted state read back through the verification means the design designates.",
     "- Declare a VB for every outcome the project's tests can observe, even when they use an external system or run in a required environment. If the only evidence for a condition is a record produced outside the project's test run, keep that condition out of the VB table. State it in the prose as an acceptance or release criterion with the required record and explicit pass/fail criteria.",
     "- Treat design-time `operation_flow` records as the authoritative source for operational test obligations. Do not invent E2E-only behavior that is absent from requirements or design; instead flag missing design obligations.",
 ]
@@ -2767,7 +2768,8 @@ def _build_test_code_prompt(
     lines.extend([
         "Verifiable-behavior traceability markers:",
         "- If a dependency test document declares verifiable-behavior ids (a traceability table whose first column is `VB-<id>`), annotate each test with a comment marker `codd: covers vb=<id>` for every behavior that test proves (`codd test audit` reconciles these markers).",
-        "- If a declared behavior cannot be tested yet, add an explicit `codd: blocked vb=<id> reason=<short_reason>` comment marker instead of leaving it silently uncovered.",
+        "- Record a declared behavior that the project's test run cannot observe with an explicit `codd: blocked vb=<id> reason=<short_reason>` comment marker.",
+        f"- {VB_TEST_EXECUTION_GUIDANCE}",
         f"- {VB_BLOCKER_SCOPE_GUIDANCE}",
         "",
     ])

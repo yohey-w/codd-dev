@@ -4804,7 +4804,7 @@ def greenfield_cmd(
     → check. Checkpoints land in .codd/greenfield_session.yaml after every
     unit; resume an interrupted or failed run with 'codd greenfield --resume'.
     """
-    from codd.greenfield.pipeline import GreenfieldPipeline, format_greenfield_result
+    from codd.greenfield.pipeline import GreenfieldPipeline, emit_greenfield_result
 
     lineup_options = {"use_required_artifacts": True} if use_required_artifacts else {}
     pipeline = GreenfieldPipeline(
@@ -4827,7 +4827,7 @@ def greenfield_cmd(
         click.echo(f"Error: {exc}")
         raise SystemExit(1)
 
-    click.echo(format_greenfield_result(result, output_format), nl=False)
+    emit_greenfield_result(result, output_format, lambda output: click.echo(output, nl=False))
     if result.status == "failed":
         raise SystemExit(1)
 

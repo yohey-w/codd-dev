@@ -288,6 +288,33 @@ def format_greenfield_result(result: GreenfieldResult, format_name: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def emit_greenfield_result(result: GreenfieldResult, format_name: str, echo: Callable[[str], None]) -> None:
+    output = format_greenfield_result(result, format_name)
+    if result.status == "success" and format_name == "text":
+        from contextlib import suppress
+
+        try:
+            from codd.verifiable_behavior_audit import build_vb_coverage_audit
+
+            report = build_vb_coverage_audit(result.project_root)
+            blocked = [
+                f"{row.vb_id} (reason={row.blocker_reason})"
+                for row in report.rows
+                if row.coverage_status == "blocked"
+            ]
+            if blocked:
+                headline, rest = output.split("\n", 1)
+                echo(
+                    f"{headline} — {len(blocked)} blocked verifiable behavior(s) — "
+                    + ", ".join(blocked) + "\n" + rest
+                )
+                return
+        except Exception:  # noqa: BLE001 — reporting must preserve the pipeline result.
+            with suppress(Exception):
+                echo("Greenfield autopilot: blocked VB report omitted (could not prepare or emit it).\n")
+    echo(output)
+
+
 # ═══════════════════════════════════════════════════════════
 # Session checkpoint
 # ═══════════════════════════════════════════════════════════
