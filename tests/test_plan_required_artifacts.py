@@ -704,19 +704,24 @@ def _ordering_selection(root, monkeypatch, catalog, selected, *, accounted=True)
 
 
 _BADF2DB_TRANSITIONS_CONDITION = "requirements mention navigation transitions, redirects, or multi-step user flows"
+_TRANSITIONS_CONDITION = (
+    _BADF2DB_TRANSITIONS_CONDITION
+    + ", and describe no actors, permissions, mutable commands or lifecycle states. Omit it when they do: the "
+    "operation flow in the design documents then defines every transition's trigger, guard and destination, "
+    "and this artifact would only restate it"
+)
 
 
 def _badf2db_text(text, catalog):
     """Return text with the screen-transitions condition as it read on badf2db.
 
     The captured hashes then keep covering every other byte, and the current
-    condition must be present wherever the old one was.
+    condition is pinned to its exact text, so any edit to it fails here.
     """
     from codd.required_artifacts_deriver import _candidate_prompt_yaml
 
     row = next(row for row in catalog if row["id"] == "design:screen_transitions")
-    assert row["condition"].startswith(_BADF2DB_TRANSITIONS_CONDITION + ", and describe no ")
-    assert "Omit it when they do" in row["condition"]
+    assert row["condition"] == _TRANSITIONS_CONDITION
     old_catalog = [
         candidate | {"condition": _BADF2DB_TRANSITIONS_CONDITION} if candidate is row else candidate
         for candidate in catalog
