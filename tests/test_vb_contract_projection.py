@@ -282,8 +282,7 @@ def test_test_authoring_guidance_limits_blocked_markers_to_task_outputs(tmp_path
     else:
         prompt = render_vb_contract(collect_declared_vb_ids(_make_project(tmp_path)))
         assert "COVERAGE IS THE COMPLETION CONDITION — for EVERY id in the closed list above" in prompt
-        assert "for EVERY id in the closed list above that the project's tests can observe" in prompt
-        assert "record behavior that cannot be observed in the project's test run" in prompt
+        assert "at least one test satisfying rule 2 must exist unless the behavior cannot be observed" in prompt
 
     assert "`codd: blocked vb=<id> reason=<short_reason>`" in prompt
     assert "this task's own outputs are responsible for the behavior" in prompt

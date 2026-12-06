@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Iterator, Sequence
@@ -39,15 +40,13 @@ VB_BLOCKER_SCOPE_GUIDANCE = (
     "Only add a blocked marker when this task's own outputs are responsible for the behavior "
     "and no execution of the project's tests can observe it, for example when only a person "
     "can confirm it. Do not declare behaviors that belong to other modules or other tests "
-    "blocked. A blocked marker records an unverified behavior. Greenfield names it and shows "
-    "its reason in the completion report."
+    "blocked. A blocked marker records an unverified behavior. In the completion report, "
+    "greenfield lists the ID and reason of each behavior blocked at the coverage gate."
 )
 VB_TEST_EXECUTION_GUIDANCE = (
-    "CoDD prepares the project's test environment, including dependencies and any required "
-    "browser, and runs the tests. If your authoring environment cannot run the tests or start "
-    "a required process, still write the tests using the method specified by the test strategy. "
-    "An authoring environment limitation is not a blocker. Do not substitute a check at a "
-    "lower layer for the verification method specified by the test strategy."
+    "After you write the tests, they are run as part of the project's test run. Still write "
+    "the tests if your authoring environment cannot run them or start a required process "
+    "or browser. These authoring environment limitations do not justify a blocked marker."
 )
 
 # First-cell id pattern: `VB-` followed by an alphanumeric id body. Header
@@ -876,7 +875,8 @@ def render_vb_contract(
 
     lines = [
         "Verifiable-behavior CONTRACT (release-blocking — the deterministic "
-        "marker-authenticity + coverage gate checks the evidence after you write the tests):",
+        "marker-authenticity + coverage gate checks the evidence after you write the tests; "
+        "a violation fails the build):",
         "",
         "1. CLOSED ID LIST — the verifiable-behavior ids below are the COMPLETE, "
         "closed set. A `codd: covers vb=<id>` marker may name ONLY an id from "
@@ -929,11 +929,13 @@ def render_vb_contract(
             "Checking library or built-in behavior alone supplies no evidence.",
             "",
             "3. COVERAGE IS THE COMPLETION CONDITION — for EVERY id in the closed "
-            "list above that the project's tests can observe, write at least one "
-            "test satisfying rule 2. Use an explicit "
-            "`codd: blocked vb=<id> reason=<short_reason>` marker to record behavior "
-            "that cannot be observed in the project's test run.",
+            "list above, at least one test satisfying rule 2 must exist unless the "
+            "behavior cannot be observed in the project's test run and has an explicit "
+            "`codd: blocked vb=<id> reason=<short_reason>` marker. A declared id left with "
+            "no credible covering test is an incomplete test task, not a passing one.",
             VB_TEST_EXECUTION_GUIDANCE,
+            "Within the instructions above for this file, do not substitute a check "
+            "at a lower layer for the verification method specified by the test strategy.",
             VB_BLOCKER_SCOPE_GUIDANCE,
         ]
     )
@@ -1320,8 +1322,8 @@ def format_gap_feedback(rows: Sequence[VBAuditRow]) -> str:
         "Do not add `codd: covers vb=X` to an existing test unless that test exercises the "
         "public behavior described by X and contains assertions that would FAIL if X were "
         "broken. If no such test exists, create or extend a real test FIRST, then mark it.",
-        "Record a behavior that the project's test run cannot observe with "
-        "`codd: blocked vb=<ID> reason=<short_reason>`.",
+        "Use `codd: blocked vb=<ID> reason=<short_reason>` only to record an unverified "
+        "behavior that the project's test run cannot observe. Never leave it silently uncovered.",
         VB_TEST_EXECUTION_GUIDANCE,
         VB_BLOCKER_SCOPE_GUIDANCE,
         "",
@@ -1331,28 +1333,6 @@ def format_gap_feedback(rows: Sequence[VBAuditRow]) -> str:
         description = f" — {row.description}" if row.description else ""
         lines.append(f"- {row.vb_id}{description} (declared in {row.source_doc})")
     return "\n".join(lines)
-
-
-def format_blocked_feedback(rows: Sequence[VBAuditRow]) -> str:
-    """Ask an owning test task to reconsider the blockers it reported."""
-
-    return "\n".join([
-        "Reconsider the following verifiable behaviors reported as blocked without a covering test.",
-        *(f"- {row.vb_id} (reason={row.blocker_reason}) — {row.description}" for row in rows),
-        VB_TEST_EXECUTION_GUIDANCE,
-        VB_BLOCKER_SCOPE_GUIDANCE,
-        "If the project test run can observe the behavior, write a test that proves it and "
-        "replace its blocked marker with `codd: covers vb=<id>` on the proving test. "
-        "Otherwise keep the explicit `codd: blocked vb=<id> reason=<short_reason>` record.",
-    ])
-
-
-def format_blocked_vb_summary(report: VBAuditReport) -> str:
-    blocked = [row for row in report.rows if row.coverage_status == "blocked"]
-    if not blocked:
-        return ""
-    details = ", ".join(f"{row.vb_id} (reason={row.blocker_reason})" for row in blocked)
-    return f"{len(blocked)} blocked verifiable behavior(s) remain unverified — {details}"
 
 
 def run_implement_coverage_gate(
@@ -1365,6 +1345,7 @@ def run_implement_coverage_gate(
     rerun: Callable[[str], None] | None = None,
     echo: Callable[[str], None] = print,
     echo_error: Callable[[str], None] | None = None,
+    on_pass: Callable[[VBAuditReport], None] | None = None,
 ) -> bool:
     """Audit VB coverage after an implement run; retry with feedback, then gate.
 
@@ -1462,6 +1443,12 @@ def run_implement_coverage_gate(
             f"Test coverage gate: {report.summary['covered']} covered / "
             f"{report.summary['blocked']} blocked / {report.summary['vb_count']} verifiable behavior(s) — OK"
         )
+    if on_pass is not None and report.summary["blocked"]:
+        try:
+            on_pass(report)
+        except Exception:  # noqa: BLE001 — reporting must not change the gate's verdict.
+            with suppress(Exception):
+                echo("Test coverage gate: blocked VB report omitted (could not prepare or emit it).")
     return True
 
 
