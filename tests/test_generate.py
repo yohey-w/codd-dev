@@ -1112,6 +1112,37 @@ def test_generate_test_document_includes_design_to_test_traceability(tmp_path, m
     assert "Run the whole selected suite, collect every failure" in prompt
 
 
+@pytest.mark.parametrize(
+    ("node_id", "output", "expected_count"),
+    [
+        pytest.param("test:test-strategy", "docs/test/test_strategy.md", 1, id="canonical"),
+        pytest.param("test:acceptance-criteria", "docs/test/acceptance_criteria.md", 0, id="reference"),
+        pytest.param("design:system", "docs/design/system_design.md", 0, id="design"),
+    ],
+)
+def test_generation_prompt_limits_vb_readback_rule_to_canonical_doc(node_id, output, expected_count):
+    rule = (
+        "- A design obligation whose outcome has no caller-facing surface "
+        "(for example a record that is persisted and never shown to any actor) still gets its own VB rows: "
+        "express each as the triggering public action and the persisted state read back through the "
+        "verification means the design designates."
+    )
+    artifact = generator_module.WaveArtifact(
+        wave=1,
+        node_id=node_id,
+        output=output,
+        title="Document",
+        depends_on=[],
+        conventions=[],
+    )
+
+    lines = generator_module._build_generation_prompt(artifact, [], []).splitlines()
+
+    assert lines.count(rule) == expected_count
+    if expected_count:
+        assert "PUBLIC surface:" in lines[lines.index(rule) - 1]
+
+
 def test_generated_browser_test_prompt_requires_surface_copy_assertions():
     artifact = generator_module.WaveArtifact(
         wave=9,
