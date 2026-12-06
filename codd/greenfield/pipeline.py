@@ -119,7 +119,6 @@ if TYPE_CHECKING:
     from codd.languages.adapters.implement_oracle import PreparedTestExecutable
     from codd.planner import PlanInitResult
     from codd.repair.verify_runner import VerificationResult
-    from codd.verifiable_behavior_audit import VBAuditReport
 
 
 SESSION_FILENAME = "greenfield_session.yaml"
@@ -223,7 +222,6 @@ class GreenfieldResult:
     inspect_command_override: str | None = None
     design_reconciliation: str | None = None
     required_artifact_report: str | None = None
-    blocked_vb_summary: str = ""
 
     @property
     def inspect_command(self) -> str | None:
@@ -268,8 +266,6 @@ def format_greenfield_result(result: GreenfieldResult, format_name: str) -> str:
     if format_name != "text":
         raise ValueError(f"unsupported greenfield format: {format_name}")
     lines = [f"Greenfield autopilot: {result.status.upper()} ({result.project_root.as_posix()})"]
-    if result.blocked_vb_summary:
-        lines[0] += f" — {result.blocked_vb_summary}"
     for stage in result.stages:
         detail = f" — {stage.detail}" if stage.detail else ""
         lines.append(f"  [{stage.status:>7}] {stage.name}{detail}")
@@ -290,6 +286,33 @@ def format_greenfield_result(result: GreenfieldResult, format_name: str) -> str:
     if result.required_artifact_report is not None:
         lines.append(result.required_artifact_report.rstrip())
     return "\n".join(lines) + "\n"
+
+
+def emit_greenfield_result(result: GreenfieldResult, format_name: str, echo: Callable[[str], None]) -> None:
+    output = format_greenfield_result(result, format_name)
+    if result.status == "success" and format_name == "text":
+        from contextlib import suppress
+
+        try:
+            from codd.verifiable_behavior_audit import build_vb_coverage_audit
+
+            report = build_vb_coverage_audit(result.project_root)
+            blocked = [
+                f"{row.vb_id} (reason={row.blocker_reason})"
+                for row in report.rows
+                if row.coverage_status == "blocked"
+            ]
+            if blocked:
+                headline, rest = output.split("\n", 1)
+                echo(
+                    f"{headline} — {len(blocked)} blocked verifiable behavior(s) — "
+                    + ", ".join(blocked) + "\n" + rest
+                )
+                return
+        except Exception:  # noqa: BLE001 — reporting must preserve the pipeline result.
+            with suppress(Exception):
+                echo("Greenfield autopilot: blocked VB report omitted (could not prepare or emit it).\n")
+    echo(output)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -774,7 +797,6 @@ class GreenfieldPipeline:
             session_path=path,
             design_reconciliation=design_reconciliation_notice(project_root),
             required_artifact_report=(session["stages"].get("plan") or {}).get("required_artifact_report"),
-            blocked_vb_summary=(session["stages"].get("implement") or {}).get("blocked_vb_summary", ""),
         )
 
     # ── failure handling ────────────────────────────────────
@@ -1654,7 +1676,6 @@ class GreenfieldPipeline:
     # ── stage: implement ────────────────────────────────────
 
     def _stage_implement(self, project_root: Path, record: dict[str, Any], options: dict[str, Any]) -> None:
-        record.pop("blocked_vb_summary", None)
         if record.get("test_feedback"):
             from codd.greenfield.implement_test_feedback import recover_interrupted_feedback
 
@@ -1817,21 +1838,6 @@ class GreenfieldPipeline:
         # never edited by a VB rerun) with gap feedback, and the native oracle is
         # re-asserted after each test edit.
         coverage_on = bool(options.get("coverage_gate", True))
-
-        def record_blocked_vbs(report: VBAuditReport) -> None:
-            record.pop("blocked_vb_summary", None)
-            details = [
-                f"{row.vb_id} (reason={row.blocker_reason})"
-                for row in report.rows if row.coverage_status == "blocked"
-            ]
-            if details:
-                summary = (
-                    f"{len(details)} blocked verifiable behavior(s) at the coverage gate — "
-                    + ", ".join(details)
-                )
-                self.echo("\n".join(f"  Blocked VB: {detail}" for detail in details))
-                record["blocked_vb_summary"] = summary
-
         _enforce_stage_coverage_gate(
             project_root,
             coverage_gate=coverage_on,
@@ -1844,7 +1850,6 @@ class GreenfieldPipeline:
             ),
             scope_resolver=self._make_vb_scope_resolver(project_root, tasks) if coverage_on else None,
             authenticity_profile=self._resolve_layout_profile(project_root) if coverage_on else None,
-            on_pass=record_blocked_vbs,
         )
         if options.get("implement_test_feedback"):
             from codd.greenfield.implement_test_feedback import run_implement_test_feedback
@@ -5262,13 +5267,13 @@ def _drive_vb_authenticity_rework(
     rerun_oracle: Callable[[], None] | None,
     scope_resolver: Callable[[list[str]], Any],
     max_rounds: int,
-) -> VBAuditReport:
+) -> None:
     """Bounded, deterministic rework loop for authenticity (+ coverage-regression) findings.
 
     Re-drives the TEST tasks with the verbatim authenticity findings + the closed
     VB contract, up to ``max_rounds`` rounds, re-judging with the UNCHANGED gate
-    after each round. Returns the coverage report on convergence (authenticity
-    passes AND coverage did not regress). Raises :class:`StageError` when:
+    after each round. Returns on convergence (authenticity passes AND coverage did
+    not regress). Raises :class:`StageError` (fail-closed) when:
 
     * the round budget is exhausted with findings remaining;
     * the finding count stops strictly shrinking round-over-round (oscillation
@@ -5299,9 +5304,12 @@ def _drive_vb_authenticity_rework(
             project_root, config=config, profile=authenticity_profile, strict_observability=True
         )
 
+    def _uncovered():
+        return build_vb_coverage_audit(project_root, config=config).uncovered_rows
+
     baseline_ids = _declared_ids()
     auth = _authenticity()
-    uncovered = build_vb_coverage_audit(project_root, config=config).uncovered_rows
+    uncovered = _uncovered()
     prev_count = len(auth.violations) + len(uncovered)
 
     for round_no in range(1, max_rounds + 1):
@@ -5337,14 +5345,13 @@ def _drive_vb_authenticity_rework(
             )
 
         auth = _authenticity()
-        report = build_vb_coverage_audit(project_root, config=config)
-        uncovered = report.uncovered_rows
+        uncovered = _uncovered()
         if auth.passed and not uncovered:
             echo(
                 f"Test coverage gate: marker authenticity OK after {round_no} rework round(s) "
                 f"({len(auth.degraded_paths)} file(s) stage-1-only)."
             )
-            return report
+            return
 
         new_count = len(auth.violations) + len(uncovered)
         if new_count >= prev_count:
@@ -5378,7 +5385,6 @@ def _enforce_stage_coverage_gate(
     rerun_oracle: Callable[[], None] | None = None,
     scope_resolver: Callable[[list[str]], Any] | None = None,
     authenticity_profile: Any = None,
-    on_pass: Callable[[VBAuditReport], None] | None = None,
 ) -> None:
     """Project-wide verifiable-behavior coverage + authenticity gate (implement STAGE).
 
@@ -5413,7 +5419,6 @@ def _enforce_stage_coverage_gate(
     """
     from codd.config import load_project_config
     from codd.verifiable_behavior_audit import (
-        _emit_blocked_vb_report,
         build_vb_coverage_audit,
         coverage_gate_enabled,
         coverage_gate_max_retries,
@@ -5514,7 +5519,6 @@ def _enforce_stage_coverage_gate(
         rerun=None,  # the scoped loop (above) already ran; this is the final verdict
         echo=echo,
         echo_error=echo,
-        on_pass=on_pass,
     )
     if not passed:
         raise StageError(
@@ -5578,7 +5582,7 @@ def _enforce_stage_coverage_gate(
             echo(violation.message)
         raise StageError(_authenticity_failure_message(auth.violations))
 
-    report = _drive_vb_authenticity_rework(
+    _drive_vb_authenticity_rework(
         project_root,
         config=config,
         authenticity_profile=authenticity_profile,
@@ -5588,7 +5592,6 @@ def _enforce_stage_coverage_gate(
         scope_resolver=scope_resolver,
         max_rounds=max_rounds,
     )
-    _emit_blocked_vb_report(report, on_pass, echo)
 
 
 def _format_verify_failure_lines(failures) -> list[str]:

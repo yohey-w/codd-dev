@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import json
 import re
-from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Iterator, Sequence
@@ -41,7 +40,7 @@ VB_BLOCKER_SCOPE_GUIDANCE = (
     "and no execution of the project's tests can observe it, for example when only a person "
     "can confirm it. Do not declare behaviors that belong to other modules or other tests "
     "blocked. A blocked marker records an unverified behavior. In the completion report, "
-    "greenfield lists the ID and reason of each behavior blocked at the coverage gate."
+    "greenfield lists the ID and reason of each behavior that is still blocked."
 )
 VB_TEST_EXECUTION_GUIDANCE = (
     "If the project's test run can observe the behavior, write the tests even if your "
@@ -1347,7 +1346,6 @@ def run_implement_coverage_gate(
     rerun: Callable[[str], None] | None = None,
     echo: Callable[[str], None] = print,
     echo_error: Callable[[str], None] | None = None,
-    on_pass: Callable[[VBAuditReport], None] | None = None,
 ) -> bool:
     """Audit VB coverage after an implement run; retry with feedback, then gate.
 
@@ -1445,23 +1443,7 @@ def run_implement_coverage_gate(
             f"Test coverage gate: {report.summary['covered']} covered / "
             f"{report.summary['blocked']} blocked / {report.summary['vb_count']} verifiable behavior(s) — OK"
         )
-    if report.summary["blocked"]:
-        _emit_blocked_vb_report(report, on_pass, echo)
     return True
-
-
-def _emit_blocked_vb_report(
-    report: VBAuditReport,
-    on_pass: Callable[[VBAuditReport], None] | None,
-    echo: Callable[[str], None],
-) -> None:
-    if on_pass is None:
-        return
-    try:
-        on_pass(report)
-    except Exception:  # noqa: BLE001 — reporting must not change the gate's verdict.
-        with suppress(Exception):
-            echo("Test coverage gate: blocked VB report omitted (could not prepare or emit it).")
 
 
 # ---------------------------------------------------------------------------

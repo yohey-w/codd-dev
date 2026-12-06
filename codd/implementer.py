@@ -4032,7 +4032,7 @@ def _build_implementation_prompt(
                 "Executed evidence only (a test must not wait for a person):",
                 "- A test's verdict must come only from what the test itself executes and observes in this run. Do NOT write a test that reads a record a person fills in — a review result, an observation log, a sign-off or an approval — and passes or fails on its contents, and do not create such a record as an output file. This run cannot produce a person's verdict, so a suite that waits for one can never pass honestly.",
                 "- When the design asks for a check that only a person can make, automate the part an executed test can observe and assert that part. Leave the human check where the design states it: do not restate it as a test, and never fill in a person's verdict yourself.",
-                "- If a DECLARED verifiable behavior can only be confirmed by a person, record it as unverified with the explicit `codd: blocked vb=<id> reason=<short_reason>` marker rather than a test that waits for a person's record. Greenfield reports the ID and reason if it is blocked at the coverage gate.",
+                "- If a DECLARED verifiable behavior can only be confirmed by a person, record it as unverified with the explicit `codd: blocked vb=<id> reason=<short_reason>` marker rather than a test that waits for a person's record. Greenfield reports the ID and reason if it is still blocked at the end.",
                 "",
             ]
         )

@@ -1,24 +1,29 @@
 import json
 from pathlib import Path
 
+import click
 import pytest
 import yaml
 from click.testing import CliRunner
 
-from codd import generator
+from codd import generator, verifiable_behavior_audit
 from codd.cli import main
 from codd.greenfield import pipeline
 from codd.implementer import implement_tasks
 from codd.project_types import ProjectCapabilities
+from codd.repair.verify_runner import VerificationResult
 from codd.verifiable_behavior_audit import collect_declared_vb_ids, render_vb_contract
+
+from . import test_implement_test_feedback as feedback_fixture
+from .test_implement_test_feedback import project_factory
+from .test_verify_confirmation import _passing_verify, _suite_failure, fakes
 
 
 VB = "VB-READ-STATUS"
 REASON = "only_a_person_can_confirm"
-DETAIL = f"{VB} (reason={REASON})"
 MARKER = f"# codd: blocked vb={VB} reason={REASON}\n"
 COVERING_TEST = (
-    "from src.status import read_status\n\n"
+    "from status import read_status\n\n"
     f"# codd: covers vb={VB}\n"
     "def test_read_status():\n"
     "    assert read_status() == 'ready'\n"
@@ -27,7 +32,7 @@ EMPTY_TEST = f"# codd: covers vb={VB}\ndef test_read_status():\n    pass\n"
 NEW_REASON = "needs_manual_confirmation_at_deploy"
 DESIGN = "docs/test/test_strategy.md"
 TEST = "tests/test_status.py"
-SUMMARY = f"1 blocked verifiable behavior(s) at the coverage gate — {DETAIL}"
+OMITTED = "Greenfield autopilot: blocked VB report omitted (could not prepare or emit it)."
 
 
 def _write(root: Path, name: str, text: str) -> Path:
@@ -44,9 +49,19 @@ def _project(root, *, declare_vb=True):
         "scan: {test_dirs: [tests/], source_dirs: [src/]}\n"
         "ai_command: in-process-fake-engine\n",
     )
-    _write(root, "src/status.py", "def read_status():\n    return 'ready'\n")
+    _write(root, "src/status/__init__.py", "def read_status():\n    return 'ready'\n")
     if declare_vb:
         _write(root, DESIGN, f"# Test Strategy\n\n| VB | Behavior |\n| --- | --- |\n| {VB} | Read status |\n")
+
+
+def _assert_success(result, root, reason=None, *, vb=VB):
+    assert result.exit_code == 0, result.output
+    headline = f"Greenfield autopilot: SUCCESS ({root})"
+    if reason is not None:
+        headline += f" — 1 blocked verifiable behavior(s) — {vb} (reason={reason})"
+    lines = result.output.splitlines()
+    assert [line for line in lines if line.startswith("Greenfield autopilot: SUCCESS")] == [headline]
+    assert not any(line.startswith("  Blocked VB:") for line in lines)
 
 
 @pytest.fixture
@@ -56,7 +71,7 @@ def greenfield(tmp_path, monkeypatch):
     task = pipeline.ImplementTaskRef("status", DESIGN, expected_outputs=(TEST,))
     real_pipeline = pipeline.GreenfieldPipeline
 
-    def run(*, check_runner=None, echo_hook=None, repair_source=None, args=()):
+    def run(*, check_runner=None, repair_source=None, args=(), charset="utf-8"):
         def fake_engine(command, prompt, **kwargs):
             requests.append(prompt)
             assert repair_source is not None, "the existing tests should not be sent back to the engine"
@@ -65,24 +80,16 @@ def greenfield(tmp_path, monkeypatch):
         monkeypatch.setattr(generator, "_invoke_ai_command", fake_engine)
 
         def make_pipeline(**kwargs):
-            echo = kwargs.pop("echo")
-
-            def report(message):
-                if echo_hook is not None:
-                    echo_hook(message)
-                echo(message)
-
             instance = real_pipeline(
                 **kwargs, task_lister=lambda _: [task], check_runner=check_runner,
                 notifier=lambda topic, message: notifications.append((topic, message)),
-                echo=report,
             )
             monkeypatch.setattr(instance, "_ensure_test_runner", lambda _: None)
             monkeypatch.setattr(instance, "_enforce_implement_oracle_gate", lambda *_: None)
             return instance
 
         monkeypatch.setattr(pipeline, "GreenfieldPipeline", make_pipeline)
-        return CliRunner().invoke(main, [
+        return CliRunner(charset=charset).invoke(main, [
             "greenfield", "--path", str(tmp_path), "--resume",
             "--ntfy-topic", "fake-notifier", *args,
         ])
@@ -103,13 +110,11 @@ def test_reports_remaining_blocked_vbs_without_retry(tmp_path, greenfield, marke
 
     result = run()
 
-    assert result.exit_code == 0, result.output
+    _assert_success(result, tmp_path, REASON)
     assert requests == []
     assert path.read_text() == markers
-    lines = result.output.splitlines()
-    gate = lines.index("Test coverage gate: 0 covered / 1 blocked / 1 verifiable behavior(s) — OK")
-    assert lines[gate + 1] == f"  Blocked VB: {DETAIL}"
-    assert f"Greenfield autopilot: SUCCESS ({tmp_path}) — {SUMMARY}" in lines
+    assert "Test coverage gate: 0 covered / 1 blocked / 1 verifiable behavior(s) — OK" in result.output
+    assert "blocked_vb_summary" not in pipeline.load_session(tmp_path)["stages"]["implement"]
 
 
 @pytest.mark.parametrize("declare_vb", [True, False], ids=["all-covers", "no-vb"])
@@ -121,7 +126,7 @@ def test_no_blockers_preserves_gate_and_success_outputs(tmp_path, greenfield, de
 
     result = run()
 
-    assert result.exit_code == 0, result.output
+    _assert_success(result, tmp_path)
     assert requests == []
     expected = [
         "Test coverage gate: 1 covered / 0 blocked / 1 verifiable behavior(s) — OK",
@@ -131,7 +136,6 @@ def test_no_blockers_preserves_gate_and_success_outputs(tmp_path, greenfield, de
     ]
     expected.append("Test coverage gate: marker authenticity OK (0 file(s) stage-1-only).")
     assert [line for line in result.output.splitlines() if line.startswith("Test coverage gate:")] == expected
-    assert f"Greenfield autopilot: SUCCESS ({tmp_path})" in result.output.splitlines()
     session = pipeline.load_session(tmp_path)
     assert session["result"] == {"status": "success", "failed_stage": None, "failed_unit": None, "error": None}
     assert set(session["stages"]["implement"]) == {"status", "detail", "units", "started_at", "finished_at"}
@@ -156,32 +160,39 @@ def test_no_blockers_preserves_gate_and_success_outputs(tmp_path, greenfield, de
     }
 
 
-@pytest.mark.parametrize("markers", [COVERING_TEST, MARKER], ids=["covered", "blocked"])
-def test_scan_config_changed_by_final_stage_preserves_success(tmp_path, greenfield, markers):
+def test_scan_config_changed_by_final_stage_preserves_success(tmp_path, greenfield, monkeypatch):
     _project(tmp_path)
-    _write(tmp_path, TEST, markers)
+    _write(tmp_path, TEST, MARKER)
     run, requests, notifications = greenfield
     session = pipeline.load_session(tmp_path)
     session["stages"]["check"]["status"] = "pending"
     pipeline.save_session(tmp_path, session)
+    after_check = False
+    final_audits = []
+    build_audit = verifiable_behavior_audit.build_vb_coverage_audit
+
+    def observe_audit(project_root, **kwargs):
+        if after_check:
+            final_audits.append(project_root)
+        return build_audit(project_root, **kwargs)
+
+    monkeypatch.setattr(verifiable_behavior_audit, "build_vb_coverage_audit", observe_audit)
 
     def change_scan(project_root):
+        nonlocal after_check
         config_path = project_root / "codd/codd.yaml"
         config = yaml.safe_load(config_path.read_text())
         config["scan"]["test_dirs"] = ["../outside"]
-        config_path.write_text(yaml.safe_dump(config))
+        config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+        after_check = True
         return "ok"
 
     result = run(check_runner=change_scan)
 
-    assert result.exit_code == 0, result.output
-    success_line = next(line for line in result.output.splitlines() if line.startswith("Greenfield autopilot:"))
-    success = f"Greenfield autopilot: SUCCESS ({tmp_path})"
-    if markers == MARKER:
-        assert success_line in (success, f"{success} — {SUMMARY}")
-    else:
-        assert success_line == success
-    assert yaml.safe_load((tmp_path / "codd/codd.yaml").read_text())["scan"]["test_dirs"] == ["../outside"]
+    _assert_success(result, tmp_path)
+    assert final_audits == [tmp_path]
+    assert OMITTED in result.output.splitlines()
+    assert "Test coverage gate: 0 covered / 1 blocked / 1 verifiable behavior(s) — OK" in result.output
     assert requests == []
     assert notifications[-1][1] == f"greenfield {tmp_path.name}: SUCCESS — system built"
     assert pipeline.load_session(tmp_path)["result"]["status"] == "success"
@@ -203,80 +214,141 @@ def test_success_uses_coverage_after_authenticity_rework(tmp_path, greenfield, i
 
     result = run(repair_source=repair)
 
-    assert result.exit_code == 0, result.output
+    _assert_success(result, tmp_path, reason)
     assert len(requests) == 1
     assert "REJECTED by the deterministic verifiable-behavior marker-authenticity gate" in requests[0]
-    lines = result.output.splitlines()
-    rework_ok = lines.index("Test coverage gate: marker authenticity OK after 1 rework round(s) (0 file(s) stage-1-only).")
-    success = f"Greenfield autopilot: SUCCESS ({tmp_path})"
-    record = pipeline.load_session(tmp_path)["stages"]["implement"]
-    if reason is None:
-        assert "blocked_vb_summary" not in record
-        assert not any(line.startswith("  Blocked VB:") for line in lines[rework_ok + 1:])
-    else:
-        detail = f"{VB} (reason={reason})"
-        summary = f"1 blocked verifiable behavior(s) at the coverage gate — {detail}"
-        assert lines[rework_ok + 1] == f"  Blocked VB: {detail}"
-        assert record["blocked_vb_summary"] == summary
-        success += f" — {summary}"
-    assert success in lines
+    assert "Test coverage gate: marker authenticity OK after 1 rework round(s)" in result.output
 
 
-def test_reporting_error_omits_blocked_details_without_failing(tmp_path, greenfield):
+@pytest.mark.parametrize(
+    ("before", "after"), [(None, REASON), (REASON, None), (REASON, NEW_REASON)],
+    ids=["adds-blocked", "removes-blocked", "changes-reason"],
+)
+def test_success_uses_adopted_test_feedback(project_factory, monkeypatch, before, after):
+    vb = "VB-manual"
+    fixture = feedback_fixture
+    covers_manual = (
+        f"\n# codd: covers vb={vb}\n"
+        "def test_review_sample():\n"
+        "    actual = list((7, 8))\n"
+        "    assert len(actual) == 2\n"
+    )
+
+    def review_test(reason):
+        marker = f"# codd: blocked vb={vb} reason={reason}\n" if reason else ""
+        return covers_manual + marker
+
+    instance, root, trace, _ = project_factory(
+        initial={"case": {fixture.TEST_FILE: fixture.TESTS + review_test(before)}},
+        fixes={"case": {"files": {fixture.TEST_FILE: fixture.FIXED + review_test(after)}}},
+    )
+    strategy = root / "docs/test/behaviors.md"
+    strategy.write_text(strategy.read_text() + f"| {vb} | manual review | review the result |\n")
+
+    def make_pipeline(*, echo, **kwargs):
+        instance.echo = echo
+        return instance
+
+    monkeypatch.setattr(pipeline, "GreenfieldPipeline", make_pipeline)
+    result = CliRunner().invoke(main, ["greenfield", "--path", str(root)])
+
+    assert trace.read_text().splitlines().count("feedback case") == 1, result.output
+    [attempt] = fixture.feedback(root)["rounds"][0]["attempts"]
+    assert attempt["decision"] == "accepted"
+    _assert_success(result, root, after, vb=vb)
+
+
+@pytest.mark.parametrize(
+    ("initial", "repair_source", "reason"),
+    [
+        (COVERING_TEST, MARKER, REASON),
+        (MARKER, COVERING_TEST, None),
+        (MARKER, MARKER.replace(REASON, NEW_REASON), NEW_REASON),
+    ],
+    ids=["adds-blocked", "removes-blocked", "changes-reason"],
+)
+def test_success_uses_tests_after_verify_repair(tmp_path, greenfield, fakes, monkeypatch, initial, repair_source, reason):
+    _project(tmp_path)
+    path = _write(tmp_path, TEST, initial)
+    run, requests, _ = greenfield
+    session = pipeline.load_session(tmp_path)
+    session["stages"]["verify"]["status"] = "pending"
+    pipeline.save_session(tmp_path, session)
+    monkeypatch.setattr(pipeline.GreenfieldPipeline, "_provision_env", lambda *_: None)
+    fakes.verify.side_effect = [VerificationResult(False, failures=[_suite_failure()]), _passing_verify()]
+    repaired = fakes.repair.return_value
+
+    def repair_tests(*args, **kwargs):
+        path.write_text(repair_source, encoding="utf-8")
+        return repaired
+
+    fakes.repair.side_effect = repair_tests
+    result = run()
+
+    assert result.exit_code == 0, result.output
+    fakes.repair.assert_called_once()
+    assert fakes.verify.call_count == 2
+    assert "verification passed after automatic repair (1 attempt(s))" in result.output
+    assert requests == []
+    _assert_success(result, tmp_path, reason)
+
+
+@pytest.mark.parametrize("notice_fails", [False, True])
+def test_output_error_falls_back_to_original_success(tmp_path, greenfield, monkeypatch, notice_fails):
     _project(tmp_path)
     _write(tmp_path, TEST, MARKER)
     run, requests, _ = greenfield
+    echo = click.echo
+    attempted = []
 
-    def fail_blocked_report(message):
-        if message.startswith("  Blocked VB:"):
+    def fail_blocked_report(message=None, *args, **kwargs):
+        if message and (
+            (message.startswith("Greenfield autopilot: SUCCESS") and "blocked verifiable behavior(s)" in message)
+            or (notice_fails and message.startswith(OMITTED))
+        ):
+            attempted.append(message.splitlines()[0])
             raise OSError("synthetic reporting failure")
+        return echo(message, *args, **kwargs)
 
-    result = run(echo_hook=fail_blocked_report)
+    monkeypatch.setattr(click, "echo", fail_blocked_report)
+    result = run()
 
-    assert result.exit_code == 0, result.output
+    _assert_success(result, tmp_path)
     assert requests == []
-    assert result.output.count("blocked VB report omitted") == 1
-    assert f"Greenfield autopilot: SUCCESS ({tmp_path})" in result.output.splitlines()
-    assert "blocked_vb_summary" not in pipeline.load_session(tmp_path)["stages"]["implement"]
+    assert attempted[0].endswith(f"{VB} (reason={REASON})")
+    assert attempted[1:] == ([OMITTED] if notice_fails else [])
+    assert result.output.count(OMITTED) == (0 if notice_fails else 1)
 
 
-def test_resume_uses_gate_report_even_if_tests_change(tmp_path, greenfield):
+@pytest.mark.parametrize("charset", ["utf-8", "cp1252"])
+def test_resume_old_session_audits_current_tests(tmp_path, greenfield, charset):
     _project(tmp_path)
-    path = _write(tmp_path, TEST, MARKER)
+    reason = "İnsan_onayi"
+    _write(tmp_path, TEST, MARKER.replace(REASON, reason))
     run, requests, _ = greenfield
     session = pipeline.load_session(tmp_path)
+    session["stages"]["implement"]["status"] = "done"
     session["stages"]["check"]["status"] = "pending"
     pipeline.save_session(tmp_path, session)
 
-    def fail_check(_):
-        raise pipeline.StageError("synthetic failure after coverage gate")
+    resumed = run(check_runner=lambda _: "ok", charset=charset)
 
-    interrupted = run(check_runner=fail_check)
-    assert interrupted.exit_code == 1, interrupted.output
-    assert f"  Blocked VB: {DETAIL}" in interrupted.output.splitlines()
-    session = pipeline.load_session(tmp_path)
-    assert session["stages"]["implement"]["blocked_vb_summary"] == SUMMARY
-    assert session["stages"]["implement"]["status"] == "done"
-    path.write_text(COVERING_TEST)
-    resumed = run(check_runner=lambda _: "ok")
-
-    assert resumed.exit_code == 0, resumed.output
-    assert f"Greenfield autopilot: SUCCESS ({tmp_path}) — {SUMMARY}" in resumed.output.splitlines()
+    _assert_success(resumed, tmp_path, reason if charset == "utf-8" else None)
+    assert (OMITTED in resumed.output.splitlines()) == (charset == "cp1252")
     assert "Test coverage gate:" not in resumed.output
     assert requests == []
 
 
-def test_opt_out_leaves_blocked_report_absent(tmp_path, greenfield):
+def test_opt_out_skips_gate_and_still_reports_final_tree(tmp_path, greenfield):
     _project(tmp_path)
     _write(tmp_path, TEST, MARKER)
     run, requests, _ = greenfield
 
     result = run(args=("--no-coverage-gate",))
 
-    assert result.exit_code == 0, result.output
+    _assert_success(result, tmp_path, REASON)
     assert requests == []
     assert "Test coverage gate:" not in result.output
-    assert f"Greenfield autopilot: SUCCESS ({tmp_path})" in result.output.splitlines()
 
 
 def _assert_blocked_authoring_rules(prompt):
@@ -288,7 +360,7 @@ def _assert_blocked_authoring_rules(prompt):
         "no execution of the project's tests can observe it",
         "only a person can confirm it",
         "A blocked marker records an unverified behavior",
-        "greenfield lists the ID and reason of each behavior blocked at the coverage gate",
+        "greenfield lists the ID and reason of each behavior that is still blocked",
     ):
         assert phrase in prompt
     assert "After you write the tests, they are run" not in prompt
@@ -313,7 +385,8 @@ def test_vb_contract_explains_blocked_without_weakening_the_rules(tmp_path):
     _assert_blocked_authoring_rules(contract)
 
 
-def test_implementer_explains_blocked_in_its_own_section(tmp_path, monkeypatch):
+@pytest.fixture
+def implementer_prompt(tmp_path, monkeypatch):
     _project(tmp_path)
     prompts = []
 
@@ -325,15 +398,36 @@ def test_implementer_explains_blocked_in_its_own_section(tmp_path, monkeypatch):
     implement_tasks(tmp_path, design=DESIGN, output_paths=[TEST], use_derived_steps=False)
 
     assert len(prompts) == 1
-    prompt = prompts[0]
-    rules = prompt.split("Verifiable-behavior traceability markers", 1)[1].split("Scoped assertions", 1)[0]
+    return prompts[0]
+
+
+def test_implementer_explains_blocked_in_its_own_section(implementer_prompt):
+    rules = implementer_prompt.split("Verifiable-behavior traceability markers", 1)[1].split("Scoped assertions", 1)[0]
     assert "the implement stage gate fails the build on any gap" in rules
     assert "Never leave a declared VB silently uncovered." in rules
     _assert_blocked_authoring_rules(rules)
-    human_check = next(line for line in prompt.splitlines() if "If a DECLARED verifiable behavior" in line)
+    human_check = next(line for line in implementer_prompt.splitlines() if "If a DECLARED verifiable behavior" in line)
     assert "can only be confirmed by a person, record it as unverified" in human_check
     assert "marker rather than a test that waits for a person's record" in human_check
     assert "Greenfield reports the ID and reason" in human_check
+
+
+def test_implementer_reconciles_blocked_only_when_project_tests_cannot_observe(implementer_prompt):
+    line = next(line for line in implementer_prompt.splitlines() if "Reconcile EVERY declared VB id" in line)
+    assert (
+        "write a real test that PROVES each observable behavior and mark it with `codd: covers vb=<id>`. "
+        "Use `codd: blocked vb=<id> reason=<short_reason>` to record a behavior no project test run can observe. "
+        "Never leave a declared VB silently uncovered."
+    ) in line
+
+
+def test_implementer_w31_reports_blocked_human_checks(implementer_prompt):
+    line = next(line for line in implementer_prompt.splitlines() if "If a DECLARED verifiable behavior" in line)
+    assert line == (
+        "- If a DECLARED verifiable behavior can only be confirmed by a person, record it as unverified "
+        "with the explicit `codd: blocked vb=<id> reason=<short_reason>` marker rather than a test that waits "
+        "for a person's record. Greenfield reports the ID and reason if it is still blocked at the end."
+    )
 
 
 @pytest.mark.parametrize(
