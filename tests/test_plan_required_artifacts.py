@@ -703,6 +703,34 @@ def _ordering_selection(root, monkeypatch, catalog, selected, *, accounted=True)
     return selected, result.output, calls[0][1]
 
 
+_BADF2DB_TRANSITIONS_CONDITION = "requirements mention navigation transitions, redirects, or multi-step user flows"
+_TRANSITIONS_CONDITION = (
+    _BADF2DB_TRANSITIONS_CONDITION
+    + ", and describe no actors, permissions, mutable commands or lifecycle states. Omit it when they do: the "
+    "operation flow in the design documents then defines every transition's trigger, guard and destination, "
+    "and this artifact would only restate it"
+)
+
+
+def _badf2db_text(text, catalog):
+    """Return text with the screen-transitions condition as it read on badf2db.
+
+    The captured hashes then keep covering every other byte, and the current
+    condition is pinned to its exact text, so any edit to it fails here.
+    """
+    from codd.required_artifacts_deriver import _candidate_prompt_yaml
+
+    row = next(row for row in catalog if row["id"] == "design:screen_transitions")
+    assert row["condition"] == _TRANSITIONS_CONDITION
+    old_catalog = [
+        candidate | {"condition": _BADF2DB_TRANSITIONS_CONDITION} if candidate is row else candidate
+        for candidate in catalog
+    ]
+    current = _candidate_prompt_yaml(catalog).rstrip()
+    assert text.count(current) == 1
+    return text.replace(current, _candidate_prompt_yaml(old_catalog).rstrip())
+
+
 def _ordering_entry(artifact_id, *dependencies):
     node = {API_ROW: API_NODE, FLOW_ROW: FLOW_NODE}.get(artifact_id, artifact_id)
     return _entry(artifact_id, node, f"docs/design/{node.split(':')[1]}.md", *dependencies)
@@ -741,6 +769,8 @@ def test_ordering_unaffected_plans_match_badf2db(tmp_path, monkeypatch, case, ex
     assert len(prompts) == 1
     wave_bytes = config_path.read_bytes().split(b"\nwave_config:\n", 1)[1].split(b"\ntest_coverage:", 1)[0]
     # Captured on badf2db with these fixture inputs. No checkout, remote or Git config is needed.
+    if case != "no_rule":
+        selection_prompt = _badf2db_text(selection_prompt, catalog)
     trace = [selection_prompt.encode(), selection_output.encode(), prompts[0].encode(), result.output.encode()]
     trace.append(wave_bytes)
     assert sha256(b"\0".join(trace)).hexdigest() == expected
@@ -749,7 +779,7 @@ def test_ordering_unaffected_plans_match_badf2db(tmp_path, monkeypatch, case, ex
 def test_ordering_legacy_selection_prompt_matches_badf2db(tmp_path, monkeypatch):
     _, catalog = _ordering_project(tmp_path, web=True)
     _, _, prompt = _ordering_selection(tmp_path, monkeypatch, catalog, {API_ROW}, accounted=False)
-    assert sha256(prompt.encode()).hexdigest() == "1ed9c183ad500327769d72c7ef3be3f566718b801f32a76f2f536ce360d8f615"
+    assert sha256(_badf2db_text(prompt, catalog).encode()).hexdigest() == "1ed9c183ad500327769d72c7ef3be3f566718b801f32a76f2f536ce360d8f615"
 
 
 @pytest.mark.parametrize("dependency_already_planned", [False, True])
