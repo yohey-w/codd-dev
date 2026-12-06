@@ -709,9 +709,9 @@ def build_authenticity_report(
                                 "CoDD-generated test file (`@generated-by: codd …`) from which the "
                                 "structural parser extracted NO executable test block — the coverage "
                                 "claim is unobservable (a generated marker with no parseable test "
-                                "proves nothing). Generate a real test case the runner executes, or "
-                                "use `codd: blocked vb=… reason=…` if it genuinely cannot run yet."
-                                f" {VB_BLOCKER_SCOPE_GUIDANCE}"
+                                "proves nothing). Generate a real test case the runner executes."
+                                f" {VB_BLOCKER_SCOPE_GUIDANCE} The marker syntax is "
+                                "`codd: blocked vb=… reason=…`."
                             ),
                         )
                     )
@@ -758,9 +758,9 @@ def build_authenticity_report(
                         message=(
                             f"{rel}:{marker.line} `codd: covers vb={marker.vb_id}` is attached to a "
                             f"SKIPPED/TODO/disabled test{label} — a skipped test proves nothing. "
-                            "Enable the test (or use `codd: blocked vb=… reason=…` if it genuinely "
-                            "cannot run yet)."
-                            f" {VB_BLOCKER_SCOPE_GUIDANCE}"
+                            "Enable the test."
+                            f" {VB_BLOCKER_SCOPE_GUIDANCE} The marker syntax is "
+                            "`codd: blocked vb=… reason=…`."
                         ),
                     )
                 )

@@ -37,8 +37,15 @@ from codd.path_safety import require_project_path, resolve_project_path
 VB_AUDIT_CONTRACT_VERSION = "verifiable-behavior-audit/v1"
 VB_BLOCKER_SCOPE_GUIDANCE = (
     "Only add a blocked marker when this task's own outputs are responsible for the behavior "
-    "and it genuinely cannot be tested yet. Do not declare behaviors that belong to other "
-    "modules or other tests blocked."
+    "and no execution of the project's tests can observe it, for example when only a person "
+    "can confirm it. Do not declare behaviors that belong to other modules or other tests "
+    "blocked. A blocked marker records an unverified behavior. In the completion report, "
+    "greenfield lists the ID and reason of each behavior that is still blocked."
+)
+VB_TEST_EXECUTION_GUIDANCE = (
+    "If the project's test run can observe the behavior, write the tests even if your "
+    "authoring environment cannot run them or start a required process or browser. "
+    "These authoring environment limitations do not justify a blocked marker."
 )
 
 # First-cell id pattern: `VB-` followed by an alphanumeric id body. Header
@@ -852,7 +859,8 @@ def render_vb_contract(
        Assert on the OBSERVED result of running the system under test, directly
        or through a resolvable same-repository helper that asserts on its input.
     3. **Coverage is completion** — every listed id needs at least one such
-       test for the test task to be complete.
+       test unless the project's test run cannot observe the behavior and it is
+       explicitly marked blocked.
 
     ``extra_guidance`` (a language's ``tests.assertion_guidance``, resolved via
     :func:`codd.languages.resolve_assertion_guidance`) is appended verbatim when
@@ -867,8 +875,8 @@ def render_vb_contract(
 
     lines = [
         "Verifiable-behavior CONTRACT (release-blocking — the deterministic "
-        "marker-authenticity + coverage gate enforces EXACTLY these rules after "
-        "you write the tests; a violation fails the build):",
+        "marker-authenticity + coverage gate checks the evidence after you write the tests; "
+        "a violation fails the build):",
         "",
         "1. CLOSED ID LIST — the verifiable-behavior ids below are the COMPLETE, "
         "closed set. A `codd: covers vb=<id>` marker may name ONLY an id from "
@@ -904,8 +912,8 @@ def render_vb_contract(
             "test's declaration line, below any decorators or attributes on that "
             "test. Use an executable declaration the checker recognizes, and keep "
             "marked tests free of skip or disable directives, including conditional "
-            "ones. If the behavior genuinely cannot be tested yet, use a "
-            "`codd: blocked` marker as described in rule 3.",
+            "ones. Use a `codd: blocked` marker only for behavior the project's "
+            "test run cannot observe, as described in rule 3.",
             "- In each marked test body, assert directly on the observed result: "
             "store a returned value in a variable and compare it with an "
             "independently written expectation, or wrap the call in the recognized "
@@ -921,11 +929,12 @@ def render_vb_contract(
             "Checking library or built-in behavior alone supplies no evidence.",
             "",
             "3. COVERAGE IS THE COMPLETION CONDITION — for EVERY id in the closed "
-            "list above, at least one test satisfying rule 2 (or an explicit "
-            "`codd: blocked vb=<id> reason=<short_reason>` marker when a behavior "
-            "genuinely cannot be tested yet) must exist. A declared id left with "
-            "no credible covering test is an incomplete test task, not a passing "
-            "one.",
+            "list above, at least one test satisfying rule 2 must exist unless the "
+            "behavior cannot be observed in the project's test run and has an explicit "
+            "`codd: blocked vb=<id> reason=<short_reason>` marker. Outside that exception, "
+            "a declared id left with no credible covering test is an incomplete test task, "
+            "not a passing one.",
+            VB_TEST_EXECUTION_GUIDANCE,
             VB_BLOCKER_SCOPE_GUIDANCE,
         ]
     )
@@ -1312,8 +1321,9 @@ def format_gap_feedback(rows: Sequence[VBAuditRow]) -> str:
         "Do not add `codd: covers vb=X` to an existing test unless that test exercises the "
         "public behavior described by X and contains assertions that would FAIL if X were "
         "broken. If no such test exists, create or extend a real test FIRST, then mark it.",
-        "If a behavior genuinely cannot be tested yet, add an explicit "
-        "`codd: blocked vb=<ID> reason=<short_reason>` marker instead — never leave it silently uncovered.",
+        "Use `codd: blocked vb=<ID> reason=<short_reason>` only to record an unverified "
+        "behavior that the project's test run cannot observe. Never leave it silently uncovered.",
+        VB_TEST_EXECUTION_GUIDANCE,
         VB_BLOCKER_SCOPE_GUIDANCE,
         "",
         "Uncovered verifiable behaviors:",
@@ -1412,9 +1422,11 @@ def run_implement_coverage_gate(
             description = f" — {row.description}" if row.description else ""
             emit_error(f"  ✗ {row.vb_id}{description} ({row.source_doc})")
         emit_error(
-            "Add a covering test with a `codd: covers vb=<ID>` marker, declare an explicit "
-            "`codd: blocked vb=<ID> reason=...` marker, or opt out with --no-coverage-gate."
-            f" {VB_BLOCKER_SCOPE_GUIDANCE}"
+            "Add a covering test with a `codd: covers vb=<ID>` marker. "
+            "Use `codd: blocked vb=<ID> reason=...` to record an unverified behavior only "
+            "when the project's test run cannot observe it. "
+            "To disable the gate, use --no-coverage-gate. "
+            f"{VB_TEST_EXECUTION_GUIDANCE} {VB_BLOCKER_SCOPE_GUIDANCE}"
         )
         return False
 
