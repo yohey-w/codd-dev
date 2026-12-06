@@ -820,14 +820,26 @@ class _ReconciliationScopeError(ValueError):
         }
 
 
-_VERIFICATION_CONDITION_GUIDANCE = (
+_VERIFICATION_CONDITION_BASIS = (
     "Base each mandatory verification condition only on a stated requirement, a recorded decision "
     "(provisional or human-confirmed, including provisional decisions stated in this document's body), "
     "or a design document this document depends on, and keep incidental setup choices such as how test data "
-    "is created out of the pass criteria.\n"
+    "is created out of the pass criteria."
+)
+
+_VERIFICATION_CONDITION_GUIDANCE = (
+    f"{_VERIFICATION_CONDITION_BASIS}\n"
     "Cover every behavior defined by those sources, including boundary cases, using the smallest sufficient "
     "evidence under the stated conditions and applying the existing scope, coverage, and boundary guidance "
     "within those conditions."
+)
+
+_OWNED_VERIFICATION_GUIDANCE = (
+    f"{_VERIFICATION_CONDITION_BASIS}\n"
+    "State verification only for the behavior this document owns, including its boundary cases, using the "
+    "smallest sufficient evidence under the stated conditions. For behavior that another document owns, "
+    "cite that owner's section or specification id; do not restate its rules, cases or verification. "
+    "The test strategy enumerates every verifiable behavior."
 )
 
 
@@ -2426,7 +2438,13 @@ def _build_generation_prompt(
             layout_placement=layout_placement,
         )
 
+    from codd.verifiable_behavior_audit import is_canonical_vb_doc
+
     doc_type = _infer_doc_type(artifact.output)
+    # A registry explicitly selected from the artifact catalog can also have a saved scope.
+    use_owned_scope = bool(artifact.required_artifact_scope) and not is_canonical_vb_doc(
+        node_id=artifact.node_id, output_path=artifact.output,
+    )
     is_detailed_design = _is_detailed_design_output(artifact.output)
     section_names = DETAILED_DESIGN_SECTIONS if is_detailed_design else TYPE_SECTIONS.get(doc_type, TYPE_SECTIONS["document"])
     preferred_sections = ", ".join(section_names)
@@ -2473,7 +2491,15 @@ def _build_generation_prompt(
         if layout_placement:
             lines.append(layout_placement)
     lines += [
-        "Use the dependency documents below as the primary context, synthesize them, and write a complete Markdown document body.",
+        (
+            "Use the dependency documents below as context for facts and existing decisions, and write a complete "
+            "Markdown document body for what this document owns. Decide everything inside this document's scope that "
+            "the requirements and dependency documents call for, including what a dependency document needs from "
+            "this scope without defining it. Do not restate what a dependency document already "
+            "defines; cite its section or specification id and state only what this document adds or decides."
+            if use_owned_scope else
+            "Use the dependency documents below as the primary context, synthesize them, and write a complete Markdown document body."
+        ),
         (
             "ABSOLUTE PROHIBITION: **Do not emit** YAML frontmatter, implementation notes, "
             "TODO placeholders, or any meta-commentary about the writing process "
@@ -2494,8 +2520,15 @@ def _build_generation_prompt(
             "Treat requirement documents as the source of truth and reflect every feature, screen, workflow, API, integration, and operational rule they describe.",
             "Before finalizing, self-check that every capability and constraint mentioned in the depends_on documents is represented in the document body.",
         ])
+    if use_owned_scope:
+        lines.extend([
+            _OWNED_VERIFICATION_GUIDANCE,
+            "Open Questions: list only questions this document owns. If a dependency document already reports a "
+            "question, cite it instead of repeating it.",
+        ])
+    else:
+        lines.append(_VERIFICATION_CONDITION_GUIDANCE)
     lines.extend([
-        _VERIFICATION_CONDITION_GUIDANCE,
         "Use concrete tool names, framework names, services, table names, endpoints, thresholds, counts, and timelines wherever applicable.",
         "Never use vague placeholders such as '推奨なし', '要検討', or 'TBD'.",
         f"Prefer a structure that covers: {preferred_sections}.",
