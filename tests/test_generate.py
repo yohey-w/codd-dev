@@ -11,8 +11,10 @@ import pytest
 import yaml
 
 import codd.generator as generator_module
+from codd import implementer
 from codd.cli import main
 from codd.design_consistency import DesignConsistencyError
+from codd.e2e_extractor import ScenarioCollection, ScenarioExtractor
 from codd.generator import generate_wave
 from codd.project_types import ProjectCapabilities
 from codd.scanner import _extract_frontmatter
@@ -458,12 +460,13 @@ def test_generate_uses_dependency_documents_as_ai_context(tmp_path, mock_ai_cli)
     assert "tenant isolation in security/data model sections" in prompt
     assert "--- BEGIN DEPENDENCY docs/requirements/lms_requirements_v2.0.md (req:lms-requirements-v2.0) ---" in prompt
     assert "Tenant isolation and audit logging are mandatory." in prompt
-    assert "Prefer a structure that covers: Overview, Acceptance Criteria, Failure Criteria, E2E Test Generation Meta-Prompt." in prompt
-    assert "Mutating test data:" in prompt
-    assert "per-run unique identifiers" in prompt
-    assert "explicit cleanup/idempotent teardown" in prompt
-    assert "Scenario fixtures:" in prompt
-    assert "do not trust mutable shared seed state" in prompt
+    assert "Prefer a structure that covers: Overview, Acceptance Criteria, Failure Criteria." in prompt
+    assert "E2E Test Generation Meta-Prompt" not in prompt
+    assert "the project's concrete test data sources, scope of isolation, and resources to clean up" in prompt
+    writing = implementer._test_writing_guidance("browser")
+    assert "run-unique paths or identifiers" in writing
+    assert "explicit cleanup/idempotent teardown" in writing
+    assert "Do not trust mutable shared seed state" in writing
 
 
 def test_unmanaged_generation_prompts_match_legacy_bytes(tmp_path, mock_ai_cli):
@@ -472,22 +475,10 @@ def test_unmanaged_generation_prompts_match_legacy_bytes(tmp_path, mock_ai_cli):
         generate_wave(project, wave)
 
     prompts = [call["input"] for call in mock_ai_cli]
-    # Lines added on purpose (the test-environment guidance and the browser runtime rules);
-    # everything else must stay byte-identical.
-    for added in (
-        "- Do not write a `codd-test-environment` block in this document.\n",
-        "- Bind the server under test to a loopback port chosen at runtime (an unused ephemeral port), "
-        "never a fixed port number, so a leftover or concurrent server cannot collide with it.\n",
-        "- The readiness check MUST prove that the server answering is the one this run started "
-        "(for example, a per-run token the server reports, or the address the started process itself reports), "
-        "not merely that some server answers on that address.\n",
-        f"- {CERTIFICATE_SENTENCE}\n",
-    ):
-        assert prompts[0].count(added) == 1
-        prompts[0] = prompts[0].replace(added, "", 1)
-    # Matches d943740 with the W43 verification guidance added to each prompt.
+    # First is the acceptance-criteria prompt without the removed section. The other three still
+    # match d943740 with the W43 verification guidance added.
     assert [hashlib.sha256(prompt.encode("utf-8")).hexdigest() for prompt in prompts] == [
-        "5114a1b4b6b96bdddc6ab99fc9d8a59a910fb3230d406af978ebee2b0403ab8f",
+        "720f884e1499993ec1e4b2c943701dd4a79132424edef767980c5adfcc94d6bf",
         "7cab6971bd23163534fc1ddb3abd3b38b9dad2159d36475af6a66842453ebb32",
         "0b9516fa43b0f55c184535588a6fe13e07cf3c287d7a6270df09a982b229d4e1",
         "218ef7a057dbc9c377e5e3f6484d5b033fab8a577ad2f5258c3d271b6e5614fc",
@@ -1090,8 +1081,8 @@ def test_generate_test_document_includes_design_to_test_traceability(tmp_path, m
     acceptance_criteria.md (node ``design:acceptance-criteria``) is NOT the
     canonical VB declarer (``docs/test/test_strategy.md``), so it receives the
     REFERENCE-ONLY traceability head: it must reference canonical VB ids rather
-    than mint its own first-column ``VB-*`` table. The modality-driven E2E
-    guidance below is unchanged.
+    than mint its own first-column ``VB-*`` table. Check that evidence guidance
+    reaches the design and execution guidance reaches its respective consumer.
     """
     project = _setup_project(tmp_path)
 
@@ -1108,8 +1099,13 @@ def test_generate_test_document_includes_design_to_test_traceability(tmp_path, m
     assert "Actor-facing surface/copy coverage" in prompt
     assert "required visible labels/copy" in prompt
     assert "forbidden actions/links/copy patterns are absent" in prompt
-    assert "idempotently reset those preconditions" in prompt
-    assert "Run the whole selected suite, collect every failure" in prompt
+    writing = implementer._test_writing_guidance("browser")
+    assert "idempotently reset those preconditions" in writing
+    scenarios = ScenarioExtractor(project).save_operational_scenarios(ScenarioCollection())
+    assert (
+        "Run the whole suite, collect all failures, then repair after the full campaign finishes."
+        in scenarios.read_text(encoding="utf-8")
+    )
 
 
 @pytest.mark.parametrize(
@@ -1351,7 +1347,7 @@ def test_generation_prompt_omits_measurement_rule(node_id, output, modality):
 
 
 @pytest.mark.parametrize("condition", ["expired", "invalid"])
-def test_browser_strategy_prompt_allows_rejecting_an_untrusted_certificate(condition):
+def test_browser_test_writing_prompt_allows_rejecting_an_untrusted_certificate(condition):
     requirement = (
         "Wait for the server to report readiness over its startup channel. "
         f"The only HTTPS test server presents a deliberately {condition} certificate. "
@@ -1360,32 +1356,43 @@ def test_browser_strategy_prompt_allows_rejecting_an_untrusted_certificate(condi
     dependency = generator_module.DependencyDocument(
         "req:tls", Path("docs/requirements/tls.md"), requirement,
     )
-    artifact = generator_module.WaveArtifact(
-        wave=1,
-        node_id="test:test-strategy",
-        output="docs/test/test_strategy.md",
-        title="Test Strategy",
-        depends_on=[{"id": dependency.node_id, "relation": "validates"}],
+    prompt = implementer._build_implementation_prompt(
+        config={},
+        design_context=implementer.DesignContext(
+            "test:test-strategy", Path("docs/test/test_strategy.md"), "# Test Strategy\n",
+        ),
+        spec=implementer.ImplementSpec("test:test-strategy", ["tests/e2e"]),
+        dependency_documents=[dependency],
         conventions=[],
+        coding_principles=None,
+        capabilities=ProjectCapabilities(e2e_modality="browser"),
     )
-    prompt = generator_module._build_generation_prompt(artifact, [dependency], [])
 
-    heading = "E2E Runtime Environment rules:"
+    heading = "Test-only certificates:"
     runtime_section = prompt.split(f"{heading}\n", 1)[1].split("\n\n", 1)[0]
-    rule = f"\n- {CERTIFICATE_SENTENCE}"
+    rule = f"- {CERTIFICATE_SENTENCE}"
     assert prompt.count(heading) == 1
     assert prompt.count(CERTIFICATE_SENTENCE) == 1
-    assert runtime_section.endswith(rule)
+    assert runtime_section == rule
     assert requirement in prompt
     assert "(invalid, expired, short-lived or rotated) are exempt." in runtime_section
     assert "The readiness check connects with the same trust" not in prompt
 
 
-def test_python_http_strategy_rules_include_the_certificate_sentence_once():
-    lines = generator_module._python_http_e2e_doc_lines()
+def test_python_http_test_writing_rules_include_the_certificate_sentence_once():
+    text = implementer._build_implementation_prompt(
+        config={"project": {"language": "python"}},
+        design_context=implementer.DesignContext(
+            "test:test-strategy", Path("docs/test/test_strategy.md"), "# Test Strategy\n",
+        ),
+        spec=implementer.ImplementSpec("test:test-strategy", ["tests/e2e"]),
+        dependency_documents=[],
+        conventions=[],
+        coding_principles=None,
+        capabilities=ProjectCapabilities(e2e_modality="browser", network_surface="http"),
+    )
 
-    assert lines.count(f"- {CERTIFICATE_SENTENCE}") == 1
-    text = "\n".join(lines)
+    assert text.splitlines().count(f"- {CERTIFICATE_SENTENCE}") == 1
     assert text.count(CERTIFICATE_SENTENCE) == 1
     assert "The readiness check connects with the same trust" not in text
 

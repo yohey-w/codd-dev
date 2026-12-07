@@ -370,12 +370,8 @@ def test_implementer_ui_still_warns_about_missing_screen_flow(tmp_path):
 # B: language-aware web E2E harness selection in the test-doc/test-code prompts.
 # --------------------------------------------------------------------------- #
 
-# Affirmative Playwright/.spec.ts naming line emitted ONLY by the TS browser
-# block — the clean discriminator for "this prompt instructs Playwright".
-_PLAYWRIGHT_NAMING_LINE = "API integration tests → `tests/e2e/<domain>.spec.ts`"
-_PYTHON_HTTP_E2E_HEADER = (
-    "E2E Test Generation Meta-Prompt section rules (Python HTTP E2E):"
-)
+_PLAYWRIGHT_EXECUTION = "Browser tests use real browser automation (e.g. Playwright `page`"
+_PYTHON_HTTP_EXECUTION = "End-to-end tests use Python with `pytest` and drive the application over HTTP"
 
 
 def _canonical_test_doc(language: str | None) -> str:
@@ -399,17 +395,17 @@ def test_test_doc_python_browser_with_ui_capability_keeps_browser_guidance():
     # correctly fails CLOSED to the browser harness rather than dropping DOM
     # evidence — the historical no-flag => pytest_http downgrade was the false-GREEN.)
     text = _canonical_test_doc("python")
-    assert _PLAYWRIGHT_NAMING_LINE in text
-    assert "E2E Test Level Separation (CRITICAL):" in text
+    assert _PLAYWRIGHT_EXECUTION in text
+    assert "Assign end-to-end evidence to API integration tests or browser tests" in text
     # The HTTP-only Python E2E doc must be ABSENT for a UI-capability browser app.
-    assert _PYTHON_HTTP_E2E_HEADER not in text
+    assert _PYTHON_HTTP_EXECUTION not in text
 
 
 def test_test_doc_typescript_browser_keeps_playwright_unchanged():
     text = _canonical_test_doc("typescript")
-    assert _PLAYWRIGHT_NAMING_LINE in text
-    assert "E2E Test Level Separation (CRITICAL):" in text
-    assert _PYTHON_HTTP_E2E_HEADER not in text
+    assert _PLAYWRIGHT_EXECUTION in text
+    assert "Assign end-to-end evidence to API integration tests or browser tests" in text
+    assert _PYTHON_HTTP_EXECUTION not in text
 
 
 def test_test_doc_unknown_language_is_byte_for_byte_legacy():
@@ -434,8 +430,8 @@ def test_test_doc_non_python_browser_keeps_playwright():
     # / unknown) is proven directly against resolve_e2e_harness in
     # tests/test_e2e_harness.py. Here we only assert non-Python is untouched.
     text = _canonical_test_doc("go")
-    assert _PLAYWRIGHT_NAMING_LINE in text
-    assert _PYTHON_HTTP_E2E_HEADER not in text
+    assert _PLAYWRIGHT_EXECUTION in text
+    assert _PYTHON_HTTP_EXECUTION not in text
 
 
 def _e2e_test_artifact(output: str) -> WaveArtifact:

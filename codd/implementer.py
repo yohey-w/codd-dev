@@ -37,7 +37,11 @@ from codd.requirement_appendix import (
     protect_requirement_appendix,
 )
 from codd.scanner import _extract_frontmatter, build_document_node_path_map
-from codd.verifiable_behavior_audit import VB_BLOCKER_SCOPE_GUIDANCE, VB_TEST_EXECUTION_GUIDANCE
+from codd.verifiable_behavior_audit import (
+    VB_BLOCKER_SCOPE_GUIDANCE,
+    VB_TEST_EXECUTION_GUIDANCE,
+    is_test_related_implement,
+)
 import unicodedata
 
 
@@ -3682,8 +3686,8 @@ def build_mechanical_contract_context(
     )
 
 
-def _test_writing_guidance() -> str:
-    return (
+def _test_writing_guidance(e2e_modality: str) -> str:
+    guidance = (
         "Elapsed-time measurements:\n"
         "- When a test measures elapsed time, define for each measured target where it starts, completes and fails, "
         "correlate them on one monotonic clock, check the measuring path against a response whose completion is known "
@@ -3721,6 +3725,39 @@ def _test_writing_guidance() -> str:
         "was written. A run whose collection arguments name only the configured test roots is a run "
         "of the whole suite.\n\n"
     )
+
+    if e2e_modality == "none":
+        return guidance
+
+    guidance += (
+        "End-to-end tests:\n"
+        "- When an end-to-end test changes persistent state, use run-unique paths or identifiers, "
+        "or an isolated temporary workspace. Ensure explicit cleanup/idempotent teardown even on failure.\n"
+        "- When an end-to-end test needs existing records, set up or idempotently reset those "
+        "preconditions in the test or its fixture. Do not trust mutable shared seed state unless "
+        "the test recreates it or verifies that it is unchanged.\n"
+    )
+    if e2e_modality == "browser":
+        guidance += (
+            "- In HTTP integration tests, send requests with a real HTTP client against the running "
+            "application or through the application's actual request stack.\n"
+            "- For each HTTP response asserted in an end-to-end test, including redirects and browser "
+            "responses, first verify the response status is < 500. Then check the expected status and "
+            "inspect the response body for the designed content or data contract, including declared "
+            "fields, types and values.\n"
+            "- For end-to-end tests of declared routes, confirm that the actual application exposes "
+            "the route. If a required endpoint is unimplemented, make the collected test fail visibly "
+            "and identify the missing endpoint. Do not skip or omit that test.\n"
+            "- When a browser test triggers a page transition through a user action, assert both "
+            "the resulting URL and at least one expected visible element on the destination page.\n"
+        )
+    elif e2e_modality == "cli":
+        guidance += (
+            "- In subprocess tests of the built command, pass explicit arguments and control the "
+            "working directory. Assert the relevant output text or structured values and the expected "
+            "changes to files, including contents where the design specifies them.\n"
+        )
+    return guidance
 
 
 def _build_implementation_prompt(
@@ -4050,11 +4087,17 @@ def _build_implementation_prompt(
 
     from codd.greenfield.pipeline import _KIND_TEST, _classify_declared_output
 
-    if targets_tests or any(
-        _classify_declared_output(path, config) == _KIND_TEST
+    test_outputs = {
+        path
         for path in (*spec.expected_outputs, *spec.output_paths)
-    ):
-        lines.extend(_test_writing_guidance().splitlines())
+        if _classify_declared_output(path, config) == _KIND_TEST
+    }
+    if targets_tests or test_outputs:
+        scoped_outputs = spec.expected_outputs or spec.output_paths
+        writes_tests = not test_outputs.isdisjoint(scoped_outputs) or is_test_related_implement(
+            config, design_node=None, output_paths=scoped_outputs,
+        )
+        lines.extend(_test_writing_guidance(e2e_modality if writes_tests else "none").splitlines())
 
     file_block_example = "\n".join([
         f"=== FILE: {example_output} ===",
@@ -4259,8 +4302,6 @@ def _build_implementation_prompt(
 
 def _spec_targets_tests(spec: ImplementSpec, config: dict[str, Any]) -> bool:
     """Whether this implement run generates test artifacts (VB marker guidance)."""
-    from codd.verifiable_behavior_audit import is_test_related_implement
-
     return is_test_related_implement(
         config, design_node=spec.design_node, output_paths=spec.output_paths
     )
