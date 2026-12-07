@@ -460,6 +460,10 @@ def _failure_key(failure):
     return failure["case"], failure["origin"], failure["phase"]
 
 
+def _failure_signature(failure):
+    return _failure_key(failure), _failure_fingerprint(failure)
+
+
 _EVIDENCE_VARIABLE = re.compile(
     r"(?P<uuid>\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b)|"
     r"(?P<address>(?<=\bat )0x[0-9a-f]+\b)|"
@@ -854,6 +858,22 @@ class _Feedback:
                 owners.add(matches[0])
         return owners
 
+    def test_claim_owner(self, failure, path):
+        file = failure["file"]
+        if not self.in_test_tree(file):
+            return None
+        claimed = Path(path)
+        if claimed.is_absolute() and claimed.is_relative_to(self.root):
+            claimed = claimed.relative_to(self.root)
+        if claimed != Path(file):
+            return None
+        # Require both a declaration and the effective write scope, which
+        # excludes competing declarations and recorded provenance.
+        owner = self.owner({"origin": file})
+        if owner is not None and self.declared[owner].allows(claimed):
+            return owner
+        return None
+
     def body_groups(self, suite, routes):
         reported = defaultdict(set)
         for route in routes:
@@ -884,6 +904,10 @@ class _Feedback:
             if failure is None:
                 continue
             paths = route.get("paths", (*_failure_origins(failure), *failure.get("paths", ())))
+            if route.get("recipient") == "test":
+                if len(paths) == 1 and self.test_claim_owner(failure, paths[0]) == route["owner"]:
+                    valid.append(route)
+                continue
             owners = self.body_owners(failure, paths)
             if route["owner"] in owners:
                 # Preserve conflicting owners so the case still has to pass
@@ -924,12 +948,20 @@ class _Feedback:
                 grouped[owner][case] = observation
         return grouped
 
-    def screen(self, round_record, owner, suite, failures, limited, *, body=False) -> tuple[list[dict], str | None]:
+    def screen(
+        self, round_record, owner, suite, failures, limited, *, body=False, test_redirected=(),
+    ) -> tuple[list[dict], str | None]:
         screened = round_record["screened"]
         isolated_by_owner = round_record.setdefault("isolated_by_owner", {})
+        test_claims = {}
+        ordinary = set()
         by_case = defaultdict(set)
         for failure in failures:
             by_case[failure["case"]].add((failure["origin"], failure["phase"]))
+            if test_redirected and (signature := _failure_signature(failure)) in test_redirected:
+                test_claims[signature] = failure["file"]
+            else:
+                ordinary.add(_failure_key(failure))
         reproduced_for_owner = []
         # Cap each pass over an owner's failures and keep cumulative round counts.
         for index, (case, signature) in enumerate(by_case.items()):
@@ -959,7 +991,12 @@ class _Feedback:
                 if not other_owners:
                     reproduced_for_owner.extend(isolated.failures)
             elif not body:
-                reproduced_for_owner.extend(item for item in reproduced if self.owner(item) == owner)
+                for item in reproduced:
+                    if test_redirected and (fingerprint := _failure_signature(item)) in test_redirected:
+                        if test_claims.get(fingerprint) == item["file"]:
+                            reproduced_for_owner.append(item)
+                    elif _failure_key(item) in ordinary and self.owner(item) == owner:
+                        reproduced_for_owner.append(item)
             if isolated.cases.get(case) == "passed":
                 if not isolated.unavailable:
                     self.observe_unstable(round_record, case, isolated, suite)
@@ -1489,11 +1526,22 @@ class _Feedback:
         attempt.update(decision="declined", verdict="declined", claim=claim,
                        reason=f"outside own outputs: {claim['path']}")
         routes = record.setdefault("claims", [])
-        returned = {_failure_key(f) for f in attempt["returned_failures"] if f["case"] == claim["case"]}
+        returned = [f for f in attempt["returned_failures"] if f["case"] == claim["case"]]
+        keys = {_failure_key(f) for f in returned}
         for failure in suite.failures:
-            if _failure_key(failure) in returned:
-                for owner in sorted(self.body_owners(failure, (claim["path"],))):
-                    routes.append(self.route(failure, owner, (claim["path"],)))
+            if _failure_key(failure) not in keys:
+                continue
+            paths = (claim["path"],)
+            for owner in sorted(self.body_owners(failure, paths)):
+                routes.append(self.route(failure, owner, paths))
+            owner = self.test_claim_owner(failure, claim["path"])
+            if owner is not None and owner != attempt["owner"] and any(
+                _failure_signature(failure) == _failure_signature(f) and failure["file"] == f["file"]
+                for f in returned
+            ):
+                route = {**self.route(failure, owner, paths), "recipient": "test"}
+                if route not in routes:
+                    routes.append(route)
 
     @staticmethod
     def claim_routes(record):
@@ -1594,15 +1642,12 @@ class _Feedback:
     def record_stall(self, attempt, suite, candidate, isolated_failures):
         if attempt["recipient"] != "test" or candidate.unavailable:
             return False
-        def signature(failure):
-            return _failure_key(failure), _failure_fingerprint(failure)
-
-        returned = {signature(f) for f in attempt["returned_failures"]}
+        returned = {_failure_signature(f) for f in attempt["returned_failures"]}
         keys = {key for key, _ in returned}
         baseline = [f for f in suite.failures if _failure_key(f) in keys]
-        baseline_signatures = {signature(f) for f in baseline}
-        stalled = [f for f in candidate.failures if signature(f) in baseline_signatures]
-        stalled.extend(f for f in isolated_failures if signature(f) in returned)
+        baseline_signatures = {_failure_signature(f) for f in baseline}
+        stalled = [f for f in candidate.failures if _failure_signature(f) in baseline_signatures]
+        stalled.extend(f for f in isolated_failures if _failure_signature(f) in returned)
         paths_by_case = defaultdict(set)
         for failure in stalled:
             paths_by_case[failure["case"]].update((*_failure_origins(failure), *failure.get("paths", ())))
@@ -1649,21 +1694,35 @@ class _Feedback:
             suite = _Suite(unavailable=problem) if problem else self.run_tests(
                 record, f"round {index + 1} suite",
             )
+            if index:
+                prior_claims = [route for route in self.claim_routes(self.state["rounds"][index - 1])
+                                if route.get("recipient") == "test"]
+                for route in self.valid_routes(suite, prior_claims):
+                    if route not in record.setdefault("claims", []):
+                        record["claims"].append(route)
             handled = {(a["owner"], a.get("recipient", "test")) for a in record["attempts"]
                        if not a.get("interrupted")}
             interrupted = {a["owner"] for r in self.state["rounds"] for a in r["attempts"] if a.get("interrupted")}
             body_attempted = defaultdict(set)
+            test_attempted = defaultdict(set)
             for attempt in record["attempts"]:
                 if attempt.get("recipient") == "body":
                     body_attempted[attempt["owner"]].update(self.returned_cases(attempt))
+                else:
+                    test_attempted[attempt["owner"]].update(
+                        _failure_signature(f) for f in attempt.get("returned_failures", ())
+                    )
             limited = set(record.get("cases_outside_isolation_budget", ()))
             unreproduced = set()
             isolation_problem = None
             while not suite.unavailable:
                 claims = self.valid_routes(suite, self.claim_routes(record))
-                body_groups = self.body_groups(suite, [*self.valid_routes(suite, prior_routes), *claims])
+                test_routes = {(route["case"], route["fingerprint"]): route["owner"]
+                               for route in claims if route.get("recipient") == "test"}
+                body_claims = [route for route in claims if route.get("recipient") != "test"]
+                body_groups = self.body_groups(suite, [*self.valid_routes(suite, prior_routes), *body_claims])
                 redirected = {_failure_key(f) for failures in body_groups.values() for f in failures}
-                claimed_cases = {(claim["owner"], claim["case"], claim["fingerprint"]) for claim in claims}
+                claimed_cases = {(claim["owner"], claim["case"], claim["fingerprint"]) for claim in body_claims}
                 claimed_body, other_body = {}, {}
                 for owner, failures in sorted(body_groups.items()):
                     if owner in interrupted:
@@ -1676,24 +1735,43 @@ class _Feedback:
                         claimed_body[owner, "body"] = claimed
                     elif (owner, "body") not in handled:
                         other_body[owner, "body"] = failures
+                claimed_test = defaultdict(dict)
+                test_redirected = set()
+                for failure in suite.failures if test_routes else ():
+                    owner = test_routes.get((failure["case"], _failure_fingerprint(failure)))
+                    if owner is None or _failure_key(failure) in redirected:
+                        continue
+                    signature = _failure_signature(failure)
+                    test_redirected.add(signature)
+                    if owner not in interrupted and signature not in test_attempted[owner]:
+                        claimed_test[owner, "test"][signature] = failure
                 pending = dict(claimed_body)
-                pending.update({
-                    (owner, "test"): [f for f in failures if _failure_key(f) not in redirected]
-                    for owner, failures in self.owner_groups(suite) if owner not in interrupted
-                    and any(_failure_key(f) not in redirected for f in failures)
-                })
+                pending.update({key: list(reports.values()) for key, reports in claimed_test.items()})
+                for owner, failures in self.owner_groups(suite):
+                    key = owner, "test"
+                    if owner in interrupted or key in handled:
+                        continue
+                    ordinary = [f for f in failures if _failure_key(f) not in redirected
+                                and (not test_redirected or _failure_signature(f) not in test_redirected)]
+                    if ordinary:
+                        pending.setdefault(key, []).extend(ordinary)
                 for owner in sorted(self.unstable_groups()):
                     if (owner, "test") not in handled:
                         pending.setdefault((owner, "test"), [])
                 pending.update(other_body)
                 pending = {key: failures for key, failures in pending.items()
-                           if (key not in handled or key in claimed_body) and key not in unreproduced}
+                           if key in claimed_test or ((key not in handled or key in claimed_body)
+                                                      and key not in unreproduced)}
                 if not pending:
                     break
 
                 (owner, recipient), owned = next(iter(pending.items()))
                 body = recipient == "body"
-                failures, isolation_problem = self.screen(record, owner, suite, owned, limited, body=body)
+                routed = claimed_test.get((owner, recipient), {})
+                test_attempted[owner].update(routed)
+                failures, isolation_problem = self.screen(
+                    record, owner, suite, owned, limited, body=body, test_redirected=test_redirected,
+                )
                 time_exhausted = record["isolated_seconds"] >= self.timeout
                 if time_exhausted:
                     limited.update(f["case"] for key, group in pending.items() if key != (owner, recipient) for f in group)
@@ -1708,13 +1786,20 @@ class _Feedback:
                     handled.add((owner, recipient))
                     if body:
                         body_attempted[owner].update(failure["case"] for failure in failures)
+                    else:
+                        test_attempted[owner].update(_failure_signature(failure) for failure in failures)
+                    routed_cases = dict.fromkeys(f["case"] for f in failures if routed and _failure_signature(f) in routed)
+                    for case in routed_cases:
+                        self.emit(f"redirecting declined case {case} to test owner {owner}")
                     args = (record, self.tasks_by_id[owner], failures, suite, unstable)
                     suite, dirty = self.attempt(*args, body=True) if body else self.attempt(*args)
                     if dirty or record["attempts"][-1]["decision"] == "accepted":
                         unreproduced.clear()
                     if dirty:
                         suite = self.reprovision(record)
-                    elif not body and self.has_helper(failures):
+                    elif not body and self.has_helper(
+                        f for f in failures if not routed or _failure_signature(f) not in routed
+                    ):
                         record["screened"].clear()
                         suite = self.run_tests(record, "suite after helper decision")
                 else:
@@ -1722,9 +1807,11 @@ class _Feedback:
                 if time_exhausted:
                     break
             routes = [route for attempt in record["attempts"] for route in attempt.get("stalled_routes", ())]
+            test_routes = [route for route in self.claim_routes(record) if route.get("recipient") == "test"]
             stop = bool(suite.unavailable) or not (
                 self.unstable_groups() or any(owner not in interrupted for owner, _ in self.owner_groups(suite))
                 or any(owner not in interrupted for owner in self.body_groups(suite, self.valid_routes(suite, routes)))
+                or any(route["owner"] not in interrupted for route in self.valid_routes(suite, test_routes))
             )
             record["over_isolation_budget"] = len(limited)
             if limited:
