@@ -1769,10 +1769,7 @@ class _Feedback:
                 pending = {key: failures for key, failures in pending.items()
                            if (key not in handled or key in claimed_body) and key not in unreproduced}
                 if not pending:
-                    runs_before = len(record["runs"])
                     handoff = self.next_declined_failure(record, suite, interrupted)
-                    if handoff is None and len(record["runs"]) == runs_before:
-                        break  # No declined case was checked: end the round as before.
                     if handoff is not None:
                         owner, failure = handoff
                         self.emit(f"redirecting declined case {failure['case']} to test owner {owner}")
