@@ -16,6 +16,7 @@ import time
 import pytest
 import yaml
 
+from codd.cli import CoddCLIError
 from codd.greenfield import parallel_implement, pipeline
 from codd.greenfield.parallel_implement import ParallelImplement
 
@@ -74,6 +75,8 @@ if prompt.startswith("You are a best-practice augmenter"):
 task = re.search(r"^- Task: (\w+)$", prompt, re.M)[1]
 output = Path("checks") / (task + ".py")
 case = cfg["case"]
+if case == "source_overlap" and task == "first":
+    output = Path("src/parallel_fixture/test_runtime.py")
 start = time.monotonic()
 if case == "overlap":
     time.sleep(0.45)
@@ -90,6 +93,17 @@ if case == "project_files":
 if case == "failure" and task == "second":
     time.sleep(0.7)
     sys.exit("scripted command failure")
+if case == "failed_write" and task == "second":
+    output.write_text("PARTIAL = True\n")
+    sys.exit("scripted command failure after writing")
+if case == "needs_first" and task == "second" and not Path("checks/first.py").is_file():
+    output = Path("checks/incomplete_second.py")
+if case == "git_metadata":
+    assert subprocess.check_output(["git", "config", "--local", "--get", "fixture.marker"]).strip() == b"local"
+    assert b"S tracked.txt\n" in subprocess.check_output(["git", "ls-files", "-v"])
+    if worker:
+        Path(".git/hooks/pre-commit").write_text("changed in copy")
+        subprocess.run(["git", "hash-object", "-w", "--stdin"], input=b"only in copy", check=True)
 if case == "processes":
     subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(60)", cfg["marker"] + "-grandchild"],
@@ -142,6 +156,8 @@ else:
     print(f"=== FILE: {output} ===\n{content}")
 if task == "second" and case == "extra":
     print("=== FILE: checks/outside.py ===\nEXTRA = True")
+if task == "second" and case == "failed_declaration":
+    print("=== FILE: settings.toml ===\nextra = true")
 if task == "second" and case == "collision":
     print("=== FILE: checks/first.py ===\nOVERWRITTEN = True")
 """
@@ -249,28 +265,61 @@ def _copies(monkeypatch):
     return seen
 
 
+def _update_yaml(path, edit):
+    data = yaml.safe_load(path.read_bytes())
+    edit(data)
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+
+def _codd_records(root):
+    directory = root / ".codd"
+    steps = {}
+    for path in sorted((directory / "derived_impl_steps").glob("*.yaml")):
+        record = yaml.safe_load(path.read_bytes())
+        record.pop("generated_at", None)
+        for step in record["steps"]:
+            step.pop("generated_at", None)
+        steps[path.name] = record
+    assert steps
+    usage = [json.loads(line) for line in (directory / "usage.jsonl").read_text().splitlines()]
+    for event in usage:
+        event.pop("timestamp", None)
+        event.pop("seconds", None)
+    implement = pipeline.load_session(root)["stages"]["implement"]
+    return {
+        "steps": steps,
+        "written_files": implement["written_files"],
+        "units": list(implement["units"].items()),
+        "audit": (directory / "audit/reference_resolution.jsonl").read_bytes(),
+        "usage": usage,
+    }
+
+
 @pytest.mark.usefixtures("requires_bwrap")
 @pytest.mark.parametrize("disk", [False, True], ids=["stdout", "file-writing"])
 def test_y1_serial_and_parallel_tasks_have_identical_outputs_evidence_order_and_prompts(tmp_path, monkeypatch, disk):
-    serial, _ = _fixture(tmp_path / "serial", 1, disk=disk)
-    parallel, _ = _fixture(tmp_path / "parallel", 3, disk=disk)
+    # Use the same absolute workspace for the raw prompt hashes in the usage log.
+    fixture = tmp_path / "fixture"
+    serial, _ = _fixture(fixture, 1, disk=disk)
     copies = _copies(monkeypatch)
     serial_log, parallel_log = [], []
     one = _stage(serial, echo=serial_log.append)
+    serial_records = _codd_records(serial)
+    fixture.rename(tmp_path / "serial")
+    serial = tmp_path / "serial/project"
+    parallel, _ = _fixture(fixture, 3, disk=disk)
     assert copies == []
     three = _stage(parallel, echo=parallel_log.append)
     assert len(copies) == 3 and all(not path.exists() for path in copies)
     assert _project_artifacts(serial) == _project_artifacts(parallel)  # Includes the normalized prompts.
     assert one["written_files"] == three["written_files"]
     assert _completed(serial_log) == _completed(parallel_log) == ["first", "second", "third"]
-    audit = Path(".codd/audit/reference_resolution.jsonl")
-    assert (serial / audit).read_bytes() == (parallel / audit).read_bytes()
     serial_dag, parallel_dag = [json.loads((root / ".codd/dag.json").read_bytes()) for root in (serial, parallel)]
     for dag in (serial_dag, parallel_dag):
         del dag["built_at"]
     assert serial_dag == parallel_dag
-    events = [json.loads(line) for line in (parallel / ".codd/usage.jsonl").read_text().splitlines()]
-    assert [event["route"] for event in events] == [
+    assert serial_records == _codd_records(parallel)
+    assert [event["route"] for event in serial_records["usage"]] == [
         "adapter_subprocess", "file_writing" if disk else "subprocess",
     ] * 3
     assert any("parallel timing:" in line for line in parallel_log)
@@ -492,6 +541,92 @@ def test_y3_a_shared_test_producer_runs_serially_before_its_consumers(tmp_path):
     assert [task.task_id for task, _ in runs.group(ordered, 1)] == ["second", "third"]
 
 
+def test_x9_excludes_test_output_also_counted_as_source(tmp_path, monkeypatch):
+    root, bundle = _fixture(tmp_path / "source", 3, "source_overlap")
+    path = "src/parallel_fixture/test_runtime.py"
+    _update_yaml(bundle, lambda data: data["tasks"][0].update(expected_outputs=[path]))
+    _update_yaml(root / "codd/codd.yaml", lambda data: data["scan"].update(source_dirs=["src"]))
+    owner = pipeline.GreenfieldPipeline()
+    config = owner._layout_inputs(root)[0]
+    assert pipeline._produced_kinds([root / path], root, config) == {"source", "test"}
+    selection = []
+
+    def capture(_self, group):
+        selection.append([task.task_id for task, _ in group])
+
+    monkeypatch.setattr(ParallelImplement, "run", capture)
+    assert _stage(root, owner=owner)["units"] == dict.fromkeys(("first", "second", "third"), "done")
+    assert selection == [["second", "third"]]
+
+
+def test_x9_task_selection_accepts_empty_saved_lists(tmp_path):
+    root, bundle = _fixture(tmp_path / "cache", 3, "success")
+    stale = yaml.safe_load(bundle.read_bytes())
+    for index, tasks in enumerate((None, {}, [None])):
+        stale["tasks"] = tasks
+        (bundle.parent / f"stale-{index}.yaml").write_text(yaml.safe_dump(stale))
+    assert _stage(root)["units"] == dict.fromkeys(("first", "second", "third"), "done")
+
+
+def test_x9_does_not_group_if_selection_cannot_read_task_data(tmp_path, monkeypatch):
+    root, _ = _fixture(tmp_path / "cache", 3, "success")
+
+    def unreadable(_root):
+        raise PermissionError("cannot reopen derived task cache")
+
+    monkeypatch.setattr(parallel_implement, "_tasks_with_dependencies", unreadable)
+    assert _stage(root)["units"] == dict.fromkeys(("first", "second", "third"), "done")
+
+
+@pytest.mark.parametrize("external_storage", ["git-directory", "hooks"])
+def test_x9_does_not_group_external_git_storage(tmp_path, monkeypatch, external_storage):
+    root, _ = _fixture(tmp_path / "git", 3, "success")
+    init = ["git", "init", "--quiet", "--template="]
+    if external_storage == "git-directory":
+        subprocess.run([*init, "--separate-git-dir", str(tmp_path / "metadata")], cwd=root, check=True)
+        assert (root / ".git").is_file()
+    else:
+        subprocess.run(init, cwd=root, check=True)
+        hooks = tmp_path / "hooks"
+        hooks.mkdir()
+        subprocess.run(["git", "config", "--local", "core.hooksPath", str(hooks)], cwd=root, check=True)
+    monkeypatch.setattr(ParallelImplement, "run", lambda *_args: pytest.fail("grouped external Git storage"))
+    assert _stage(root)["units"] == dict.fromkeys(("first", "second", "third"), "done")
+
+
+@pytest.mark.usefixtures("requires_bwrap")
+def test_x9_workers_keep_git_config_index_and_private_storage(tmp_path):
+    root, _ = _fixture(tmp_path / "git", 3, "git_metadata", disk=True)
+    git = root / ".git"
+    (root / "tracked.txt").write_text("tracked")
+    subprocess.run(["git", "add", "--", "tracked.txt"], cwd=root, check=True)
+    subprocess.run(["git", "update-index", "--skip-worktree", "tracked.txt"], cwd=root, check=True)
+    subprocess.run(["git", "config", "--local", "fixture.marker", "local"], cwd=root, check=True)
+    (git / "hooks").mkdir(exist_ok=True)
+    (git / "hooks/pre-commit").write_text("original")
+    original = {path.relative_to(git): path.read_bytes() for path in git.rglob("*") if path.is_file()}
+    log = []
+    assert _stage(root, echo=log.append)["units"] == dict.fromkeys(("first", "second", "third"), "done")
+    assert any("parallel timing:" in line for line in log)
+    assert all("re-running serially" not in line for line in log)
+    assert {path.relative_to(git): path.read_bytes() for path in git.rglob("*") if path.is_file()} == original
+
+
+@pytest.mark.usefixtures("requires_bwrap")
+def test_x9_git_info_exclude_matches_serial_file_capture(tmp_path):
+    for concurrency in (1, 3):
+        root, _ = _fixture(tmp_path / str(concurrency), concurrency, "success", disk=True)
+        (root / ".git/info").mkdir(exist_ok=True)
+        (root / ".git/info/exclude").write_text("checks/second.py\n")
+        log = []
+        with pytest.raises(CoddCLIError) as error:
+            _stage(root, echo=log.append)
+        assert "AI command did not produce any file changes" in str(error.value)
+        assert (root / "checks/second.py").read_text() == "RESULT = 'second'\n"
+        assert _completed(log) == ["first"]
+        assert any("re-running serially from second" in line for line in log) == (concurrency == 3)
+
+
 @pytest.mark.usefixtures("requires_bwrap")
 @pytest.mark.parametrize(("case", "reason"), [
     ("extra", "accepted output outside its declaration"),
@@ -549,6 +684,7 @@ def test_y5_earliest_failure_wins_and_resume_starts_there(tmp_path, monkeypatch)
     assert str(serial_error.value) == str(parallel_error.value)
     assert type(serial_error.value.__cause__) is type(parallel_error.value.__cause__)
     assert observed[2]["finished"] < observed[1]["finished"]
+    assert any("re-running serially from second" in line for line in log)
     assert set(_outputs(parallel)) == {"checks/first.py"}
     record = pipeline.load_session(parallel)["stages"]["implement"]
     assert {task for task, status in record["units"].items() if status == "done"} == {"first"}
@@ -558,6 +694,49 @@ def test_y5_earliest_failure_wins_and_resume_starts_there(tmp_path, monkeypatch)
     result = pipeline.GreenfieldPipeline(echo=resume_log.append).run(parallel, resume=True)
     assert result.status == "success", result.error
     assert _completed(resume_log) == ["second", "third"]
+
+
+@pytest.mark.usefixtures("requires_bwrap")
+@pytest.mark.parametrize(("case", "disk", "residue"), [
+    ("failed_declaration", False, "settings.toml"),
+    ("failed_write", True, "checks/second.py"),
+])
+def test_x6_failed_worker_replays_serial_failure_and_its_files(tmp_path, case, disk, residue):
+    errors, projects = [], []
+    for concurrency in (1, 3):
+        root, bundle = _fixture(tmp_path / str(concurrency), concurrency, case, disk=disk)
+        if not disk:
+            _update_yaml(bundle, lambda data: data["tasks"][1]["expected_outputs"].append("checks/missing.py"))
+            _update_yaml(root / "codd/codd.yaml", lambda data: data["implement"].update(
+                declared_output_completeness="enforce",
+            ))
+        log = []
+        with pytest.raises(pipeline.StageError) as error:
+            _stage(root, echo=log.append)
+        assert (root / residue).is_file()
+        assert not (root / "checks/third.py").exists()
+        assert _completed(log) == ["first"]
+        assert any("re-running serially from second" in line for line in log) == (concurrency == 3)
+        errors.append(str(error.value))
+        projects.append(_project_artifacts(root))
+    assert errors[0] == errors[1]
+    assert projects[0] == projects[1]
+
+
+@pytest.mark.usefixtures("requires_bwrap")
+def test_x6_replays_a_task_that_needs_undeclared_predecessor_output(tmp_path):
+    results = []
+    for concurrency in (1, 3):
+        root, _ = _fixture(tmp_path / str(concurrency), concurrency, "needs_first")
+        _update_yaml(root / "codd/codd.yaml", lambda data: data["implement"].update(
+            declared_output_completeness="enforce",
+        ))
+        log = []
+        record = _stage(root, echo=log.append)
+        assert _completed(log) == ["first", "second", "third"]
+        assert any("re-running serially from second" in line for line in log) == (concurrency == 3)
+        results.append((record["units"], record["written_files"], _outputs(root)))
+    assert results[0] == results[1]
 
 
 @pytest.mark.usefixtures("requires_bwrap")
@@ -588,6 +767,30 @@ def test_y6_interruption_during_promotion_rewrites_uncheckpointed_file(tmp_path,
     assert "UNRECORDED" not in unfinished.read_text()
     record = pipeline.load_session(root)["stages"]["implement"]
     assert "checks/second.py" in record["written_files"]["second"]
+
+
+@pytest.mark.usefixtures("requires_bwrap")
+def test_x10_audit_survives_interruption_after_done_checkpoint(tmp_path, monkeypatch):
+    serial, _ = _fixture(tmp_path / "serial", 1, "success")
+    root, _ = _fixture(tmp_path / "parallel", 3, "success")
+    _stage(serial)
+    audit = Path(".codd/audit/reference_resolution.jsonl")
+
+    def interrupt(_self, job):
+        assert job.task.task_id == "first"
+        assert pipeline.load_session(root)["stages"]["implement"]["units"]["first"] == "done"
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ParallelImplement, "_emit", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            _stage(root)
+    assert (root / audit).read_bytes().splitlines() == (serial / audit).read_bytes().splitlines()[:1]
+    log = []
+    result = pipeline.GreenfieldPipeline(echo=log.append).run(root, resume=True)
+    assert result.status == "success", result.error
+    assert _completed(log) == ["second", "third"]
+    assert (root / audit).read_bytes() == (serial / audit).read_bytes()
 
 
 def _descendants(parent):

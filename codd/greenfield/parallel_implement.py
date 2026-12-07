@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import builtins
 from collections import Counter
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field
@@ -27,14 +26,13 @@ from codd.greenfield import pipeline
 from codd.greenfield.written_files import collect_task_writes, record_task_writes, regular_project_file
 from codd.implementer import (
     ImplementSpec,
-    _ImplementationStepsNeedPreparation,
     _implementation_documents,
     _implementation_step_documents,
     _load_or_derive_implementation_steps,
     _prepared_step_reads,
     _select_dependency_artifact_outputs,
 )
-from codd.llm.plan_deriver import iter_derived_task_records
+from codd.llm.plan_deriver import _mapping_list, _required_text, iter_derived_task_records
 from codd.reference_resolution import AUDIT_RELATIVE_PATH
 
 
@@ -105,9 +103,9 @@ def _tasks_with_dependencies(root: Path) -> set[str]:
     """Read field presence from the first approved entry, as the task lister does."""
     known: dict[str, bool] = {}
     for path, _ in iter_derived_task_records(root):
-        for item in yaml.safe_load(path.read_bytes())["tasks"]:
-            if isinstance(item, dict) and item.get("approved"):
-                known.setdefault(item["id"], isinstance(item.get("dependencies"), list))
+        for item in _mapping_list(yaml.safe_load(path.read_bytes()).get("tasks")):
+            if item.get("approved"):
+                known.setdefault(_required_text(item, "id"), isinstance(item.get("dependencies"), list))
     return {task_id for task_id, declared in known.items() if declared}
 
 
@@ -237,26 +235,43 @@ def _private_group(root: Path, stack: ExitStack) -> Path:
     return directory
 
 
-def _git_environment(root: Path) -> dict[str, str]:
-    env = os.environ.copy()
-    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-                "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
-        env.pop(key, None)
-    env["GIT_CEILING_DIRECTORIES"] = str(root.parent)
-    return env
+def _local_git_storage(git_dir: Path) -> bool:
+    if not stat.S_ISDIR(git_dir.lstat().st_mode):
+        return False
+    if any((git_dir / name).exists() for name in ("commondir", "objects/info/alternates", "modules", "worktrees")):
+        return False
+    for path in git_dir.rglob("*"):
+        mode = path.lstat().st_mode
+        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+            return False
+    return True
 
 
-def _tracked_files(root: Path) -> list[str] | None:
-    # Query the real Git index read-only. Its path, objects, hooks and settings
-    # never get mounted as the worker's Git metadata.
+def _can_copy_git(root: Path) -> bool:
+    """Use only Git storage and a working tree contained in the project."""
+    if any(key in os.environ for key in (
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_QUARANTINE_PATH", "GIT_CONFIG", "GIT_SHALLOW_FILE",
+    )):
+        return False
+    git_dir = root / ".git"
+    has_git_dir = git_dir.exists() or git_dir.is_symlink()
+    if has_git_dir and not _local_git_storage(git_dir):
+        return False
     if shutil.which("git") is None:
-        return None
+        return not has_git_dir
+    if not has_git_dir:
+        result = subprocess.run(["git", "rev-parse", "--absolute-git-dir"], cwd=root, capture_output=True)
+        return result.returncode != 0  # A project in a parent repository needs its index.
     result = subprocess.run(
-        ["git", "ls-files", "-z", "--cached", "--", "."], cwd=root, capture_output=True,
+        ["git", "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-path", "hooks"],
+        cwd=root, capture_output=True,
     )
     if result.returncode != 0:
-        return None
-    return [os.fsdecode(path) for path in result.stdout.split(b"\0") if path]
+        return False
+    top, hooks = os.fsdecode(result.stdout).splitlines()
+    project = root.resolve()
+    return Path(top).resolve() == project and Path(hooks).resolve().is_relative_to(project)
 
 
 def _copy_project(root: Path, destination: Path) -> None:
@@ -273,10 +288,21 @@ def _copy_project(root: Path, destination: Path) -> None:
             if info.st_nlink > 1:
                 links[key] = Path(target)
 
-    shutil.copytree(
-        root, destination, symlinks=True, copy_function=copy_file,
-        ignore=shutil.ignore_patterns(".git"),
-    )
+    def skip_git(directory, entries):
+        if ".git" in entries and Path(directory) != root:
+            raise OSError("cannot copy a nested Git repository")
+        return {".git"}
+
+    shutil.copytree(root, destination, symlinks=True, copy_function=copy_file, ignore=skip_git)
+    git_dir = root / ".git"
+    if git_dir.exists() or git_dir.is_symlink():
+        # The worker sees the original path, but has its own index, objects and hooks.
+        if not stat.S_ISDIR(git_dir.lstat().st_mode):
+            raise OSError("cannot copy a Git repository stored outside the project")
+        private_git = destination / ".git"
+        shutil.copytree(git_dir, private_git, symlinks=True)
+        if not _local_git_storage(private_git):
+            raise OSError("cannot copy Git storage that refers outside the project")
 
 
 def _probe_sandbox(root: Path) -> tuple[list[str], str]:
@@ -325,39 +351,9 @@ def _launch(job: _Job, root: Path, sandbox: list[str]) -> None:
     with (job.base / "worker.log").open("wb") as stream:
         job.started = monotonic()
         job.process = subprocess.Popen(
-            command, cwd=root, env=_git_environment(root), stdin=subprocess.DEVNULL,
+            command, cwd=root, stdin=subprocess.DEVNULL,
             stdout=stream, stderr=subprocess.STDOUT,
         )
-
-
-def _init_git(root: Path, tracked: list[str] | None) -> None:
-    if tracked is None:
-        return
-    subprocess.run(["git", "init", "--quiet", "--template="], cwd=root, check=True)
-    # Keep files tracked despite an ignore rule in the original repository.
-    existing = [name for name in tracked if ".git" not in Path(name).parts
-                and (root / name).is_file()]
-    if existing:
-        subprocess.run(
-            ["git", "--literal-pathspecs", "add", "--force", "--pathspec-from-file=-", "--pathspec-file-nul"],
-            cwd=root, input=b"\0".join(map(os.fsencode, existing)) + b"\0", check=True,
-        )
-
-
-def _error_types() -> dict[str, type[Exception]]:
-    from codd.cli import CoddCLIError
-    from codd.design_consistency import DesignConsistencyError
-    from codd.path_safety import PathEscapeError
-    from codd.requirement_appendix import RequirementAppendixWriteError
-
-    builtin_errors = {
-        name: error
-        for name, error in vars(builtins).items()
-        if isinstance(error, type) and issubclass(error, Exception)
-    }
-    codd_errors = (pipeline.StageError, CoddCLIError, DesignConsistencyError, PathEscapeError,
-                   RequirementAppendixWriteError)
-    return {**builtin_errors, **{error.__name__: error for error in codd_errors}}
 
 
 def _worker(base_name: str) -> None:
@@ -369,7 +365,6 @@ def _worker(base_name: str) -> None:
         if task_data[key] is not None:
             task_data[key] = tuple(task_data[key])
     task = pipeline.ImplementTaskRef(**task_data)
-    _init_git(root, request["tracked"])
     writes = {}
     result: dict[str, Any] = {}
     _prepared_step_reads.set(0)
@@ -381,10 +376,8 @@ def _worker(base_name: str) -> None:
                 chunk_size=None, timeout_per_chunk=600, written_files=writes,
                 prepared_steps=(request["output_paths"], request["approved"]),
             )
-        except _ImplementationStepsNeedPreparation:
-            result["retry"] = "implementation step cache needs preparation"
-        except Exception as exc:
-            result["error"] = {"type": type(exc).__name__, "message": str(exc)}
+        except Exception:
+            result["failed"] = True
     result.update(writes=writes, usage=events, finished=monotonic())
     (base / "scratch" / "result.json").write_text(json.dumps(result), encoding="utf-8")
 
@@ -404,6 +397,15 @@ class ParallelImplement:
     def group(self, tasks: list[pipeline.ImplementTaskRef], index: int) -> list[tuple[pipeline.ImplementTaskRef, set[Path]]]:
         if self._sandbox == [] or self.owner.implement_task_runner is not None or self.options.get("chunk_size"):
             return []
+        try:
+            group = self._select_group(tasks, index)
+            return group if len(group) < 2 or _can_copy_git(self.root) else []
+        except Exception:
+            return []  # The regular task path owns errors and their audit evidence.
+
+    def _select_group(
+        self, tasks: list[pipeline.ImplementTaskRef], index: int,
+    ) -> list[tuple[pipeline.ImplementTaskRef, set[Path]]]:
         config = self.owner._layout_inputs(self.root)[0]
         if uses_external_ai_transport(config):
             return []  # This transport would execute outside the worker's namespace.
@@ -422,11 +424,8 @@ class ParallelImplement:
             declared = self._test_outputs(task, config)
             if not declared or _overlaps(declared, outputs):
                 break
-            try:
-                previous_files = {self.root / path for path in outputs}
-                consumes = _prompt_artifact_paths(self.root, config, task, previous_files)
-            except (OSError, ValueError, RuntimeError):
-                break  # The regular task path owns the error and its audit evidence.
+            previous_files = {self.root / path for path in outputs}
+            consumes = _prompt_artifact_paths(self.root, config, task, previous_files)
             absolute = {self.root / path for path in declared}
             if _overlaps(artifacts, absolute) or _overlaps(consumes, previous_files):
                 break
@@ -441,6 +440,7 @@ class ParallelImplement:
             path = Path(output.strip())
             if (not pipeline._declared_output_is_file_path(output) or output.rstrip().endswith("/")
                     or pipeline._classify_declared_output(output, config) != pipeline._KIND_TEST
+                    or pipeline._KIND_SOURCE in pipeline._produced_kinds([self.root / path], self.root, config)
                     or ".git" in path.parts or not _safe_path(self.root, path)):
                 return set()
             outputs.add(path)
@@ -448,7 +448,6 @@ class ParallelImplement:
 
     def _prepare(self, group, directory: Path, jobs: list[_Job]) -> None:
         config = self.owner._layout_inputs(self.root)[0]
-        tracked = _tracked_files(self.root)
         stage = current_usage_stage()
         original_cache = _step_cache(self.root)
         step_workspace = directory / "steps"
@@ -484,7 +483,7 @@ class ParallelImplement:
             (base / "request.json").write_text(json.dumps({
                 "task": asdict(task), "output_paths": output_paths, "approved": approved,
                 "coverage_gate": bool(self.options.get("coverage_gate", True)),
-                "ai_command": self.owner.ai_command, "tracked": tracked, "stage": stage,
+                "ai_command": self.owner.ai_command, "stage": stage,
             }), encoding="utf-8")
 
     def _rerun(self, task_id: str, reason: str) -> None:
@@ -555,15 +554,9 @@ class ParallelImplement:
             if result is None:
                 self._rerun(job.task.task_id, "worker did not return a result")
                 return
-            if "retry" in result:
-                self._rerun(job.task.task_id, result["retry"])
+            if result.get("failed"):
+                self._rerun(job.task.task_id, "worker task failed")
                 return
-            if "error" in result:
-                self._refresh_dag()
-                self._emit(job)
-                if _step_cache(self.root) == job.cache_before:
-                    _put_step_cache(self.root, job.cache_before, job.cache_prepared)
-                self._raise_task_error(job.task, result["error"])
             reason = self._conflict(job, jobs, result["writes"])
             if reason is not None:
                 self._rerun(job.task.task_id, reason)
@@ -617,6 +610,7 @@ class ParallelImplement:
         try:
             config = self.owner._layout_inputs(self.root)[0]
             record_task_writes(record, job.task, collect_task_writes(self.root, map(Path, writes)), config)
+            self._append_audit(job)
             record["units"][task_id] = pipeline.STATUS_DONE
             self.owner._checkpoint(self.root)
         except BaseException:
@@ -632,6 +626,8 @@ class ParallelImplement:
             self.owner.echo(message)
         for line in (job.base / "worker.log").read_text(encoding="utf-8", errors="replace").splitlines():
             self.owner.echo(line)
+
+    def _append_audit(self, job: _Job) -> None:
         try:
             audit = _read_file(job.copy, AUDIT_RELATIVE_PATH) or b""
             if audit.startswith(job.audit_before) and audit != job.audit_before:
@@ -642,17 +638,3 @@ class ParallelImplement:
                         stream.write(audit[len(job.audit_before):])
         except OSError:
             pass  # Reference resolution audit is best-effort on the regular path too.
-
-    def _raise_task_error(self, task: pipeline.ImplementTaskRef, error: dict[str, str]) -> None:
-        error_type = _error_types().get(error["type"], RuntimeError)
-        try:
-            exc = error_type.__new__(error_type, error["message"])
-        except TypeError:
-            exc = RuntimeError(error["message"])
-        Exception.__init__(exc, error["message"])
-        if isinstance(exc, pipeline.StageError):
-            self.record["units"][task.task_id] = pipeline.STATUS_FAILED
-        elif isinstance(exc, (FileNotFoundError, ValueError)):
-            self.record["units"][task.task_id] = pipeline.STATUS_FAILED
-            raise pipeline.StageError(f"task {task.task_id}: {exc}") from exc
-        raise exc
