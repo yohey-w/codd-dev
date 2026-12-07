@@ -9,6 +9,7 @@ from typing import Any, Sequence
 
 from codd.coherence_adapters import drift_entry_to_event
 from codd.coherence_engine import DriftEvent, EventBus
+from codd.frontmatter import codd_block, design_operation_flow, parse_frontmatter, render_design_update
 from codd.path_safety import require_project_path, resolve_project_path
 
 
@@ -436,7 +437,11 @@ def _extract_design_urls(project_root: Path, config: dict[str, Any]) -> tuple[li
     except ImportError:
         return [], {}
 
+    import yaml
+    from codd.requirement_reconciliation import discover_requirement_docs
+
     linker = DocumentUrlLinker(doc_link_config)
+    requirements = {path.resolve() for path in discover_requirement_docs(project_root, config)}
     design_urls: list[str] = []
     design_sources: dict[str, str] = {}
     doc_dirs = config.get("scan", {}).get("doc_dirs", [])
@@ -462,6 +467,13 @@ def _extract_design_urls(project_root: Path, config: dict[str, Any]) -> tuple[li
                 continue
             text = md_file.read_text(encoding="utf-8", errors="ignore")
             rel_path = md_file.relative_to(project_root).as_posix()
+            if md_file.resolve() not in requirements:
+                metadata, block = design_operation_flow(parse_frontmatter(text))
+                if block:
+                    # The URL pattern saw the normalized YAML in the former mirror.
+                    flow = (codd_block(metadata, fallback_top_level=True) or {})["operation_flow"]
+                    serialized = yaml.safe_dump({"operation_flow": flow}, allow_unicode=True, sort_keys=False)
+                    text = render_design_update(text) + "\n" + serialized
             result = linker.extract_urls(text, rel_path)
             for url in getattr(result, "urls", []):
                 design_urls.append(url)

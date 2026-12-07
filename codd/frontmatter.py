@@ -28,6 +28,8 @@ from typing import Any, Mapping
 
 import yaml
 
+from codd.requirements_meta import extract_operation_flow_contract
+
 __all__ = [
     "FrontmatterError",
     "ParsedFrontmatter",
@@ -221,11 +223,83 @@ def codd_block(
     return None
 
 
-def frontmatter_or_yaml_payload(path: Path | str) -> dict[str, Any] | None:
+def design_operation_flow(
+    parsed: ParsedFrontmatter, *, frontmatter: dict[str, Any] | None = None, strict: bool = False,
+) -> tuple[dict[str, Any], slice | None]:
+    """Return the reader's metadata view and the YAML block's span in the body.
+
+    The view uses the historical mirror's key, so downstream readers retain
+    their existing source names. The parsed frontmatter is never mutated.
+    """
+    metadata = parsed.mapping if frontmatter is None else frontmatter
+    nested = codd_block(metadata)
+    kind = (nested or {}).get("type", metadata.get("type"))
+    if parsed.error or kind in ("requirement", "requirements"):
+        return metadata, None
+    flow, block = extract_operation_flow_contract(parsed.body, strict=strict)
+    if block is None:
+        return metadata, None
+    view = metadata.copy()
+    view.pop("operation_flow", None)
+    if nested is None:
+        view["operation_flow"] = flow
+    else:
+        view["codd"] = {**nested, "operation_flow": flow}
+    return view, block
+
+
+def render_design_update(text: str, *, previous: str | None = None) -> str:
+    """Drop mirrors on write and reject the loss of a flow in an AI update."""
+    parsed = parse_frontmatter(text)
+    view, block = design_operation_flow(parsed)
+    if previous is not None:
+        before, _ = design_operation_flow(parse_frontmatter(previous))
+        if _has_operation_flow(before) and not _has_operation_flow(view):
+            raise ValueError("AI update removed the operation_flow definition")
+    if not (block and parsed.has_block):
+        return text
+    metadata = parsed.mapping
+    nested = codd_block(metadata)
+    removed = "operation_flow" in metadata
+    metadata.pop("operation_flow", None)
+    if nested is not None and "operation_flow" in nested:
+        removed = True
+        metadata["codd"] = {key: value for key, value in nested.items() if key != "operation_flow"}
+    if not removed:
+        return text
+    newline = "\r\n" if "\r\n" in text[:len(text) - len(parsed.body)] else "\n"
+    raw = yaml.safe_dump(metadata, allow_unicode=True, sort_keys=False)
+    return f"---\n{raw}---\n".replace("\n", newline) + parsed.body
+
+
+def _has_operation_flow(metadata: Mapping[str, Any]) -> bool:
+    return any(
+        isinstance(container.get("operation_flow"), Mapping)
+        for container in (metadata, codd_block(metadata) or {})
+    )
+
+
+def design_prompt_excerpt(text: str, limit: int) -> str:
+    """Keep the operational definition intact when clipping a design prompt."""
+    if len(text) <= limit:
+        return text
+    parsed = parse_frontmatter(text)
+    _, block = design_operation_flow(parsed)
+    body_start = len(text) - len(parsed.body)
+    if block is None or body_start + block.stop <= limit:
+        return text[:limit]
+    block_start = body_start + block.start
+    if block_start < limit:
+        return text[:block_start] + parsed.body[block]
+    return text[:limit].rstrip() + "\n\n" + parsed.body[block]
+
+
+def frontmatter_or_yaml_payload(path: Path | str, *, design: bool = False) -> dict[str, Any] | None:
     """Return a document's YAML payload: frontmatter for ``.md``, else whole file.
 
-    Markdown files must carry a complete, valid frontmatter mapping; any
-    other file is parsed as a whole-file YAML mapping (empty file → ``{}``).
+    Markdown files must carry a valid frontmatter mapping or, when ``design``
+    is enabled, an operation flow in the body. Other files are read as
+    whole-file YAML mappings (empty file → ``{}``).
     Returns ``None`` when the file is unreadable or the payload is not a
     mapping. Never raises.
     """
@@ -240,9 +314,10 @@ def frontmatter_or_yaml_payload(path: Path | str) -> dict[str, Any] | None:
 
     if path.suffix == ".md":
         result = parse_frontmatter(text)
-        if not result.has_block or result.error is not None:
+        if result.error is not None:
             return None
-        return dict(result.mapping)
+        mapping, block = design_operation_flow(result) if design else (result.mapping, None)
+        return dict(mapping) if result.has_block or block else None
 
     try:
         payload = yaml.safe_load(text) or {}

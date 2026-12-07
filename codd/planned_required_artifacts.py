@@ -45,7 +45,7 @@ def structured_ownership_requirements(
     config: dict[str, Any], requirements: list[RequirementDocument],
 ) -> dict[str, str]:
     """Collect ownership requirements from structured operation_flow declarations."""
-    from codd.generator import _extract_operation_flow_contract
+    from codd.requirements_meta import extract_operation_flow_contract
 
     declarations = [("codd.yaml", config.get("operation_flow"))]
     for doc in requirements:
@@ -54,7 +54,7 @@ def structured_ownership_requirements(
         declarations.extend([
             (doc.path, parsed.mapping.get("operation_flow")),
             (doc.path, metadata.get("operation_flow")),
-            (doc.path, _extract_operation_flow_contract(parsed.body)),
+            (doc.path, extract_operation_flow_contract(parsed.body)[0]),
         ])
 
     owners: dict[str, str] = {}

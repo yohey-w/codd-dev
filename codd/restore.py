@@ -59,6 +59,7 @@ from codd.git_evidence import (
     detect_supersession_chains,
 )
 from codd.iac_nfr import NfrCandidate, derive_iac_nfrs
+from codd.path_safety import resolve_project_path
 from codd.planner import ExtractedDocument, _load_extracted_documents
 from codd.project_types import ProjectCapabilities
 
@@ -188,6 +189,10 @@ def restore_wave(
             results.append(GenerationResult(node_id=artifact.node_id, path=output_path, status="skipped"))
             continue
 
+        previous = None
+        existing = resolve_project_path(project_root, artifact.output)
+        if force and existing is not None and existing.suffix == ".md" and existing.is_file():
+            previous = existing.read_text(encoding="utf-8", errors="ignore")
         output_path.parent.mkdir(parents=True, exist_ok=True)
         prompt = _build_restoration_prompt(
             artifact,
@@ -206,6 +211,7 @@ def restore_wave(
             depended_by=depended_by_map.get(artifact.node_id, []),
             body=body,
             restoration_meta=restoration_meta,
+            previous=previous,
         )
         output_path.write_text(content, encoding="utf-8")
         results.append(GenerationResult(node_id=artifact.node_id, path=output_path, status="restored"))

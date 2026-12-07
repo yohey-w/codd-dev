@@ -17,6 +17,7 @@ from codd.config import load_project_config
 from codd.dag import Node
 from codd.deployment.providers.ai_command import SubprocessAiCommand
 from codd.deployment.providers.ai_command_factory import get_ai_command
+from codd.frontmatter import design_operation_flow, parse_frontmatter
 from codd.path_safety import resolve_project_path
 from codd.requirements_meta import normalize_operation_flow, operation_flow_operations
 
@@ -756,17 +757,10 @@ def _operations_from_design_docs(design_docs: list[Node], project_root: Path) ->
 
 
 def _operations_from_frontmatter(content: str) -> list[dict[str, Any]]:
-    if not content.startswith("---"):
+    parsed = parse_frontmatter(content)
+    if parsed.error:
         return []
-    parts = content.split("---", 2)
-    if len(parts) < 3:
-        return []
-    try:
-        payload = yaml.safe_load(parts[1]) or {}
-    except yaml.YAMLError:
-        return []
-    if not isinstance(payload, Mapping):
-        return []
+    payload, _ = design_operation_flow(parsed)
     codd_meta = payload.get("codd")
     if not isinstance(codd_meta, Mapping):
         codd_meta = {}

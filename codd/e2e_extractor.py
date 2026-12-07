@@ -1083,8 +1083,11 @@ def _operation_flows_from_project(project_root: Path) -> list[tuple[str, Any]]:
     if isinstance(config.get("operation_flow"), Mapping):
         flows.append(("codd.yaml.operation_flow", config["operation_flow"]))
 
+    from codd.requirement_reconciliation import discover_requirement_docs
+
+    requirements = {path.resolve() for path in discover_requirement_docs(project_root, config)}
     for path in _configured_doc_files(project_root, config):
-        payload = _frontmatter_or_yaml_payload(path)
+        payload = _frontmatter_or_yaml_payload(path, design=path.resolve() not in requirements)
         if not isinstance(payload, Mapping):
             continue
         source = _display_path(path, project_root)
