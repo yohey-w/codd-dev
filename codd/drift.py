@@ -438,10 +438,7 @@ def _extract_design_urls(project_root: Path, config: dict[str, Any]) -> tuple[li
         return [], {}
 
     import yaml
-    from codd.requirement_reconciliation import discover_requirement_docs
-
     linker = DocumentUrlLinker(doc_link_config)
-    requirements = {path.resolve() for path in discover_requirement_docs(project_root, config)}
     design_urls: list[str] = []
     design_sources: dict[str, str] = {}
     doc_dirs = config.get("scan", {}).get("doc_dirs", [])
@@ -467,13 +464,21 @@ def _extract_design_urls(project_root: Path, config: dict[str, Any]) -> tuple[li
                 continue
             text = md_file.read_text(encoding="utf-8", errors="ignore")
             rel_path = md_file.relative_to(project_root).as_posix()
-            if md_file.resolve() not in requirements:
-                metadata, block = design_operation_flow(parse_frontmatter(text))
-                if block:
-                    # The URL pattern saw the normalized YAML in the former mirror.
-                    flow = (codd_block(metadata, fallback_top_level=True) or {})["operation_flow"]
-                    serialized = yaml.safe_dump({"operation_flow": flow}, allow_unicode=True, sort_keys=False)
-                    text = render_design_update(text) + "\n" + serialized
+            parsed = parse_frontmatter(text)
+            metadata, block = design_operation_flow(parsed)
+            if block is not None and metadata != parsed.mapping:
+                # Search the historical frontmatter shape, including indentation.
+                physical = yaml.safe_dump(parsed.mapping, allow_unicode=True, sort_keys=False)
+                if text.startswith(f"---\n{physical}---\n"):
+                    serialized = yaml.safe_dump(metadata, allow_unicode=True, sort_keys=False)
+                    text = f"---\n{serialized}---\n" + parsed.body
+                else:
+                    # Keep operator formatting, which can affect URL matching.
+                    if "operation_flow" in metadata:
+                        mirror = {"operation_flow": metadata["operation_flow"]}
+                    else:
+                        mirror = {"codd": {"operation_flow": codd_block(metadata)["operation_flow"]}}
+                    text = render_design_update(text) + "\n" + yaml.safe_dump(mirror, allow_unicode=True, sort_keys=False)
             result = linker.extract_urls(text, rel_path)
             for url in getattr(result, "urls", []):
                 design_urls.append(url)

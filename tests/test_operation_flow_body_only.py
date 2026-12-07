@@ -17,7 +17,9 @@ from codd.e2e_extractor import ScenarioExtractor
 from codd.fix.design_updater import DesignUpdateError, apply_update, update_design_doc
 from codd.fix.phenomenon_parser import PhenomenonAnalysis
 from codd.frontmatter import design_operation_flow, parse_frontmatter
-from codd.generator import DependencyDocument, WaveArtifact, _build_generation_prompt, _DesignRewrite, generate_wave
+from codd.generator import (
+    DependencyDocument, WaveArtifact, _build_generation_prompt, _DesignRewrite, _render_document, generate_wave,
+)
 from codd.implementer import (
     DesignContext, ImplementSpec, _build_implementation_prompt, _load_screen_flow_for_implementation,
 )
@@ -360,3 +362,170 @@ def test_consistency_uses_body_when_nested_mirror_disagrees():
     original = _document(BODY + BEHAVIOR, mirror=True)
     stale = original.replace("id: sheet_print", "id: old_operation", 1)
     assert validate_document_role(ARTIFACT, stale, required=True).operations == {"sheet_print": DESIGN}
+
+
+def test_drift_preserves_custom_url_pattern_indentation(tmp_path):
+    path = _write(tmp_path, DESIGN, _render_document(ARTIFACT, [], [], BODY))
+    config = _wave_config(tmp_path, **{
+        **DRIFT_CONFIG, "document_url_linking": {"enabled": True, "url_pattern": r"^      route: (/[^\s]+)$"},
+    })
+    result = run_drift(tmp_path, config.parent)
+    assert result.design_urls == ["/missing-route"]
+    assert result.exit_code == 1
+    path.write_text(_document().replace("codd:", 'unrelated: "/quoted-note"\ncodd:', 1), encoding="utf-8")
+    assert _extract_design_urls(tmp_path, DRIFT_CONFIG)[0] == ["/missing-route"]
+
+
+@pytest.mark.parametrize("flat", [False, True], ids=["nested-type", "flat-type"])
+def test_explicit_design_type_overrides_requirements_directory(tmp_path, flat):
+    relative = "docs/requirements/architecture/operation.md"
+    metadata = METADATA if flat else {"codd": METADATA}
+    _write(tmp_path, relative, "---\n" + yaml.safe_dump(metadata) + "---\n" + BODY)
+    source = relative + (".operation_flow" if flat else ".codd.operation_flow")
+    assert _operation_flows_from_project(tmp_path, {}) == [(source, FLOW)]
+    assert list(_declared_operations({}, build_dag(tmp_path, {"scan": {"doc_dirs": ["docs"]}}))) == ["sheet_print"]
+    result = CliRunner().invoke(main, ["e2e", "audit", "--path", str(tmp_path), "--output", "audit.json"])
+    assert result.exit_code == 0, result.output
+    assert "1 scenario(s)" in result.output
+    assert "1 strictly uncovered" in result.output
+
+
+@pytest.mark.parametrize("writer", ["propagate", "fix"])
+@pytest.mark.parametrize("replacement", [
+    "operation_flow: {operations: typo}",
+    "operation_flow: [",
+    "'operation_flow': null",
+])
+def test_ai_rewrite_that_breaks_all_operations_is_not_saved(tmp_path, writer, replacement):
+    original = _document(mirror=True)
+    path = _write(tmp_path, DESIGN, original)
+    expected = build_operational_e2e_audit(tmp_path)
+    new_body = PROSE + "\n```yaml\n" + replacement + "\n```\n"
+    if writer == "propagate":
+        with pytest.raises(ValueError, match="removed the operation_flow"):
+            _write_updated_doc(path, original, new_body)
+    else:
+        with pytest.raises(DesignUpdateError, match="removed the operation_flow"):
+            _rewrite_with_fix(path, _document(new_body, mirror=True))
+    assert path.read_text(encoding="utf-8") == original
+    assert expected.rows
+    assert build_operational_e2e_audit(tmp_path) == expected
+
+
+def test_dag_ignores_undeclared_design_role_of_conventional_requirement(tmp_path):
+    _write(tmp_path, "docs/requirements.md", (
+        "## 3. 機能要件\n\n| ID | 要件 | 検収条件 |\n| --- | --- | --- |\n"
+        "| R-1 | 印刷用の一覧を出す | 一覧が印刷される <sub>`operation_flow.sheet_print`</sub> |\n\n"
+        + FLOW_FENCE
+    ))
+    _write(tmp_path, "tests/test_sheet.py", "# R-1\ndef test_sheet():\n    assert sheet_print().printed\n")
+    config = {
+        "scan": {"doc_dirs": ["docs"], "test_dirs": ["tests"]},
+        "acceptance_evidence": {"mode": "strict"}, "test_coverage": {"require_vb_table": False},
+        "requirement_reconciliation": {"enabled": True, "sections": ["機能要件"]},
+    }
+    dag = build_dag(tmp_path, config)
+    result = AcceptanceEvidenceCheck().run(dag, tmp_path, codd_config=config)
+    assert _declared_operations({}, dag) == {}
+    assert result.status == "warn" and result.passed
+    assert [issue["type"] for issue in result.violations] == ["reachability_unknown"]
+
+
+def test_rewritten_flat_mirror_keeps_existing_e2e_marker(tmp_path):
+    original = _document(extra={"operation_flow": FLOW})
+    path = _write(tmp_path, DESIGN, original)
+    marker = f"{DESIGN}.operation_flow#sheet_print"
+    _write(tmp_path, "tests/e2e/test_print.py", (
+        f"# codd: covers operation={marker} axis=happy_path\n"
+        "def test_print():\n    assert print_sheet()\n"
+    ))
+    baseline = build_operational_e2e_audit(tmp_path)
+    assert not baseline.orphan_cover_markers
+    assert {row.source_operation for row in baseline.rows} == {marker}
+    assert any(row.matched_tests for row in baseline.rows)
+
+    _write_updated_doc(path, original, BODY.replace("can print", "may print"))
+
+    assert parse_frontmatter(path.read_text(encoding="utf-8")).mapping == {"codd": METADATA}
+    assert build_operational_e2e_audit(tmp_path) == baseline
+    assert {scenario.source for scenario in ScenarioExtractor(tmp_path).extract_operational().scenarios} == {
+        marker.split("#")[0],
+    }
+
+
+def test_consistency_checks_invalid_body_despite_requirement_type():
+    artifact = WaveArtifact(1, ARTIFACT.node_id, DESIGN, ARTIFACT.title, [], [], owns_operation_flow=False)
+    text = _document(PROSE + BEHAVIOR + "```yaml\noperation_flow: [\n```\n")
+    with pytest.raises(ValueError, match="Invalid operation_flow YAML"):
+        validate_document_role(
+            artifact, text.replace("type: design", "type: requirement"),
+            required=True, operation_flow_owner_elsewhere=True,
+        )
+
+
+@pytest.mark.parametrize("key", ['"operation_flow"', "'operation_flow'"])
+def test_consistency_rejects_bad_date_under_quoted_operation_flow_key(key):
+    artifact = WaveArtifact(1, ARTIFACT.node_id, DESIGN, ARTIFACT.title, [], [], owns_operation_flow=False)
+    text = _document(PROSE + BEHAVIOR + f"```yaml\n{key}:\n  operations: [{{id: test, due: 2026-02-31}}]\n```\n")
+    with pytest.raises(ValueError, match="day is out of range for month"):
+        validate_document_role(artifact, text, required=True, operation_flow_owner_elsewhere=True)
+
+
+@pytest.mark.parametrize("inline", [False, True], ids=["block-map", "flow-map"])
+@pytest.mark.parametrize("writer", ["reconcile-design", "propagate", "fix"])
+def test_design_writers_drop_operation_flow_without_reformatting_other_metadata(tmp_path, monkeypatch, inline, writer):
+    common = "---\r\n# Keep this comment\r\n"
+    if inline:
+        before = (
+            common + 'codd: {node_id: "design:operation", operation_flow: {operations: [{id: sheet_print}]},'
+            " type: 'design', conventions: [ 'keep me' ]} # keep too\r\n---\r\n"
+        )
+        expected = before.replace(" operation_flow: {operations: [{id: sheet_print}]},", "")
+    else:
+        before = (
+            common + 'codd:\r\n  node_id: "design:operation" # keep too\r\n'
+            "  operation_flow:\r\n    operations: [{id: sheet_print}]\r\n"
+            "  # Keep this other comment\r\n  type: 'design'\r\n  conventions: [ 'keep me' ]\r\n---\r\n"
+        )
+        expected = before.replace("  operation_flow:\r\n    operations: [{id: sheet_print}]\r\n", "")
+    body = BODY.replace("\n", "\r\n")
+    path = _write(tmp_path, DESIGN, before + body)
+    revised = BODY.replace("can print", "may print")
+    if writer == "propagate":
+        _write_updated_doc(path, before + body, revised)
+    elif writer == "fix":
+        _rewrite_with_fix(path, before.replace("\r\n", "\n") + revised)
+    else:
+        _wave_config(tmp_path)
+        monkeypatch.setattr("codd.generator._invoke_ai_command", lambda *_: BEHAVIOR)
+        result = CliRunner().invoke(main, ["generate", "--reconcile-design", ARTIFACT.node_id, "--path", str(tmp_path)])
+        assert result.exit_code == 0, result.output
+        revised = body + "\r\n" + BEHAVIOR.replace("\n", "\r\n")
+    assert path.read_bytes().decode() == expected + revised
+
+
+@pytest.mark.parametrize("prompt_kind", ["test-generation", "screen-flow"])
+def test_long_double_form_prompt_has_one_complete_operation_definition(prompt_kind):
+    def prompt_for(content):
+        if prompt_kind == "test-generation":
+            dependency = DependencyDocument(ARTIFACT.node_id, Path(DESIGN), content)
+            return _build_generation_prompt(TEST_ARTIFACT, [dependency], [])
+        return _build_implementation_prompt(
+            config={}, design_context=DesignContext(ARTIFACT.node_id, Path(DESIGN), PROSE),
+            spec=ImplementSpec(ARTIFACT.node_id, ["src"]), dependency_documents=[], conventions=[],
+            coding_principles=None, screen_flow_content=content,
+        )
+
+    for padding in (7600, 8500):
+        body = PROSE + "\n" + "x" * padding + "\n\n" + FLOW_FENCE
+        prompt = prompt_for(_document(body, mirror=True))
+        assert prompt.count("id: sheet_print") == 1
+        assert "```yaml" not in prompt or FLOW_FENCE in prompt
+    target = "a" * 10000
+    long_body = PROSE + "\n" + "x" * 8500 + "\n\n" + FLOW_FENCE.replace("target: sheet", f"target: {target}")
+    equal = _document(long_body, mirror=True).replace("target: sheet", f"target: {target}", 1)
+    for content in (_document(long_body, mirror=True), equal):
+        prompt = prompt_for(content)
+        assert prompt.count("id: sheet_print") == 1
+        assert prompt.count(target) == 1
+        assert "route: \"/missing-route\"\n" in prompt and "\n```\n" in prompt

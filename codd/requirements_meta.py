@@ -79,6 +79,20 @@ def normalize_operation_flow(
 _YAML_FENCE = re.compile(r"[ \t]*`{3,}(?:yaml|yml)\s*\n(?P<body>.*?)\n`{3,}[ \t]*", re.IGNORECASE | re.DOTALL)
 
 
+def _declares_operation_flow(source: str) -> bool:
+    try:
+        tokens = iter(yaml.scan(source, Loader=yaml.SafeLoader))
+        for token in tokens:
+            if isinstance(token, yaml.tokens.KeyToken):
+                key = next(tokens, None)
+                if isinstance(key, yaml.tokens.ScalarToken) and key.value == "operation_flow":
+                    return True
+    except yaml.YAMLError:
+        # A scanner error can occur before the declaration itself.
+        return bool(re.search(r"""(?m)^[ \t]*(?:operation_flow|"operation_flow"|'operation_flow')[ \t]*:""", source))
+    return False
+
+
 def extract_operation_flow_contract(
     body: str, *, strict: bool = False,
 ) -> tuple[dict[str, Any] | None, slice | None]:
@@ -93,7 +107,9 @@ def extract_operation_flow_contract(
         try:
             payload = yaml.load(yaml_body, Loader=loader) or {}
         except (TypeError, ValueError, yaml.YAMLError) as exc:
-            if strict and re.search(r"(?m)^\s*operation_flow\s*:", yaml_body):
+            if strict and _declares_operation_flow(yaml_body):
+                if isinstance(exc, ValueError):
+                    raise
                 raise ValueError(f"Invalid operation_flow YAML: {exc}") from exc
             continue
         if not isinstance(payload, dict):

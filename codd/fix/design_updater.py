@@ -66,7 +66,8 @@ def update_design_doc(
       allow_delete is True.
     """
     target_path = Path(target_path)
-    original = target_path.read_text(encoding="utf-8")
+    original_text = target_path.read_bytes().decode("utf-8")
+    original = original_text.replace("\r\n", "\n").replace("\r", "\n")
 
     template = load_template("design_update.txt", override=template_path)
     prompt = render_template(
@@ -101,7 +102,7 @@ def update_design_doc(
 
     if original != proposed:
         try:
-            proposed = render_design_update(proposed, previous=original)
+            proposed = render_design_update(proposed, previous=original_text)
         except ValueError as exc:
             raise DesignUpdateError(str(exc)) from exc
 

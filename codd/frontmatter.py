@@ -23,12 +23,13 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
+from itertools import accumulate
 from pathlib import Path
 from typing import Any, Mapping
 
 import yaml
 
-from codd.requirements_meta import extract_operation_flow_contract
+from codd.requirements_meta import extract_operation_flow_contract, operation_flow_operations
 
 __all__ = [
     "FrontmatterError",
@@ -224,69 +225,169 @@ def codd_block(
 
 
 def design_operation_flow(
-    parsed: ParsedFrontmatter, *, frontmatter: dict[str, Any] | None = None, strict: bool = False,
+    parsed: ParsedFrontmatter, *, frontmatter: dict[str, Any] | None = None,
+    design: bool = False, strict: bool = False,
 ) -> tuple[dict[str, Any], slice | None]:
     """Return the reader's metadata view and the YAML block's span in the body.
 
     The view uses the historical mirror's key, so downstream readers retain
-    their existing source names. The parsed frontmatter is never mutated.
+    their existing source names. Discovery requires a declared design type;
+    a writer may already know it is handling a design. Strict validation of
+    a planned artifact checks its body even when the metadata misstates its type.
     """
     metadata = parsed.mapping if frontmatter is None else frontmatter
     nested = codd_block(metadata)
-    kind = (nested or {}).get("type", metadata.get("type"))
-    if parsed.error or kind in ("requirement", "requirements"):
+    if parsed.error or not (strict or _is_design_document(metadata, design)):
         return metadata, None
     flow, block = extract_operation_flow_contract(parsed.body, strict=strict)
     if block is None:
         return metadata, None
     view = metadata.copy()
     view.pop("operation_flow", None)
-    if nested is None:
+    original_codd = codd_block(parsed.mapping) or {}
+    flat = isinstance(parsed.mapping.get("operation_flow"), Mapping) and not isinstance(
+        original_codd.get("operation_flow"), Mapping,
+    )
+    if nested is None or flat:
         view["operation_flow"] = flow
+        if nested is not None:
+            view["codd"] = {key: value for key, value in nested.items() if key != "operation_flow"}
     else:
         view["codd"] = {**nested, "operation_flow": flow}
     return view, block
 
 
+def _is_design_document(metadata: Mapping[str, Any], design: bool) -> bool:
+    nested = codd_block(metadata) or {}
+    kind = nested.get("type", metadata.get("type"))
+    if kind is None:
+        return design
+    return kind in ("design", "document", "governance", "operations", "plan", "test")
+
+
 def render_design_update(text: str, *, previous: str | None = None) -> str:
     """Drop mirrors on write and reject the loss of a flow in an AI update."""
     parsed = parse_frontmatter(text)
-    view, block = design_operation_flow(parsed)
+    view, block = design_operation_flow(parsed, design=True)
     if previous is not None:
-        before, _ = design_operation_flow(parse_frontmatter(previous))
-        if _has_operation_flow(before) and not _has_operation_flow(view):
-            raise ValueError("AI update removed the operation_flow definition")
-    if not (block and parsed.has_block):
-        return text
-    metadata = parsed.mapping
-    nested = codd_block(metadata)
-    removed = "operation_flow" in metadata
-    metadata.pop("operation_flow", None)
-    if nested is not None and "operation_flow" in nested:
-        removed = True
-        metadata["codd"] = {key: value for key, value in nested.items() if key != "operation_flow"}
-    if not removed:
-        return text
-    newline = "\r\n" if "\r\n" in text[:len(text) - len(parsed.body)] else "\n"
-    raw = yaml.safe_dump(metadata, allow_unicode=True, sort_keys=False)
-    return f"---\n{raw}---\n".replace("\n", newline) + parsed.body
+        parsed_previous = parse_frontmatter(previous)
+        before, _ = design_operation_flow(parsed_previous, design=True)
+        if _has_operations(before):
+            if not _has_operations(view):
+                raise ValueError("AI update removed the operation_flow definition")
+            if block is None and _is_design_document(parsed.mapping, True):
+                # A legacy mirror can otherwise hide a malformed replacement.
+                try:
+                    extract_operation_flow_contract(parsed.body, strict=True)
+                except ValueError as exc:
+                    raise ValueError(f"AI update removed the operation_flow definition: {exc}") from exc
+        if block and parsed.has_block and parsed_previous.has_block:
+            prefix = text[:len(text) - len(parsed.body)]
+            previous_prefix = previous[:len(previous) - len(parsed_previous.body)]
+            if prefix == previous_prefix.replace("\r\n", "\n").replace("\r", "\n"):
+                text = previous_prefix + parsed.body
+    return _without_operation_flow_mirrors(text, parsed) if block else text
 
 
-def _has_operation_flow(metadata: Mapping[str, Any]) -> bool:
+def _has_operations(metadata: Mapping[str, Any]) -> bool:
     return any(
-        isinstance(container.get("operation_flow"), Mapping)
+        operation_flow_operations(container.get("operation_flow"))
         for container in (metadata, codd_block(metadata) or {})
     )
 
 
+def _without_operation_flow_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    result = {key: value for key, value in metadata.items() if key != "operation_flow"}
+    nested = codd_block(metadata)
+    if nested is not None and "operation_flow" in nested:
+        result["codd"] = {key: value for key, value in nested.items() if key != "operation_flow"}
+    return result
+
+
+def _without_operation_flow_mirrors(text: str, parsed: ParsedFrontmatter) -> str:
+    if not parsed.has_block:
+        return text
+    metadata = parsed.mapping
+    nested = codd_block(metadata)
+    if "operation_flow" not in metadata and "operation_flow" not in (nested or {}):
+        return text
+    opening, *lines, closing = text[:len(text) - len(parsed.body)].splitlines(keepends=True)
+    raw = "".join(lines)
+    offsets = list(accumulate(map(len, lines), initial=0))
+    tree = yaml.compose(raw, Loader=yaml.SafeLoader)
+    tokens = [token for token in yaml.scan(raw, Loader=yaml.SafeLoader)
+              if token.start_mark.index < token.end_mark.index]
+    edits: list[tuple[int, int, str]] = []
+
+    def remove_entries(mapping: yaml.MappingNode) -> None:
+        entries = mapping.value
+        for index, (key, _) in enumerate(entries):
+            if key.value != "operation_flow":
+                continue
+            stop = entries[index + 1][0].start_mark if index + 1 < len(entries) else mapping.end_mark
+            entry_tokens = [token for token in tokens
+                            if key.start_mark.index <= token.start_mark.index < stop.index]
+            if mapping.flow_style:
+                if entry_tokens[-1].end_mark.index == mapping.end_mark.index:
+                    entry_tokens.pop()  # The enclosing mapping's closing brace.
+                if isinstance(entry_tokens[-1], yaml.tokens.FlowEntryToken):
+                    comma = entry_tokens.pop()
+                    after = comma.end_mark.index
+                    while after < stop.index and raw[after] in " \t":
+                        after += 1
+                    edits.append((comma.start_mark.index, after, ""))
+                edits.append((key.start_mark.index, entry_tokens[-1].end_mark.index, ""))
+            else:
+                end = entry_tokens[-1].end_mark
+                after = end.index if end.column == 0 else offsets[end.line + 1]
+                edits.append((offsets[key.start_mark.line], after, ""))
+
+    remove_entries(tree)
+    if nested is not None and "operation_flow" in nested:
+        codd_node = next((value for key, value in reversed(tree.value) if key.value == "codd"), None)
+        if isinstance(codd_node, yaml.MappingNode):
+            remove_entries(codd_node)
+            if not codd_node.flow_style and all(key.value == "operation_flow" for key, _ in codd_node.value):
+                start = codd_node.start_mark
+                line = lines[start.line]
+                newline = line[len(line.rstrip("\r\n")):]
+                edits.append((offsets[start.line], offsets[start.line], " " * start.column + "{}" + newline))
+    for start, stop, replacement in sorted(edits, reverse=True):
+        raw = raw[:start] + replacement + raw[stop:]
+    result = opening + raw + closing + parsed.body
+    verified = parse_frontmatter(result)
+    if verified.error or verified.mapping != _without_operation_flow_metadata(metadata):
+        raise ValueError("Cannot remove operation_flow without changing other frontmatter fields")
+    return result
+
+
 def design_prompt_excerpt(text: str, limit: int) -> str:
     """Keep the operational definition intact when clipping a design prompt."""
-    if len(text) <= limit:
-        return text
     parsed = parse_frontmatter(text)
-    _, block = design_operation_flow(parsed)
+    view, block = design_operation_flow(parsed)
+    if block is None:
+        return text[:limit]
+
     body_start = len(text) - len(parsed.body)
-    if block is None or body_start + block.stop <= limit:
+    flow = view.get("operation_flow", (codd_block(view) or {}).get("operation_flow"))
+    mirrors = [part["operation_flow"] for part in (parsed.mapping, codd_block(parsed.mapping) or {})
+               if "operation_flow" in part]
+    if mirrors == [flow] and body_start <= limit < body_start + block.stop:
+        # The same definition already fits in the legacy excerpt.
+        return text[:min(limit, body_start + block.start)]
+
+    try:
+        text = _without_operation_flow_mirrors(text, parsed)
+    except ValueError:
+        # Merge keys or shared anchors can require re-emitting the metadata.
+        # This is an excerpt, so the source document's bytes remain intact.
+        metadata = _without_operation_flow_metadata(parsed.mapping)
+        text = f"---\n{yaml.safe_dump(metadata, allow_unicode=True, sort_keys=False)}---\n" + parsed.body
+    body_start = len(text) - len(parsed.body)
+    if body_start > limit:
+        text = parsed.body
+        body_start = 0
+    if body_start + block.stop <= limit:
         return text[:limit]
     block_start = body_start + block.start
     if block_start < limit:

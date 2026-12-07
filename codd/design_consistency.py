@@ -380,7 +380,9 @@ def validate_document_role(
     try:
         metadata, block = design_operation_flow(frontmatter, strict=True)
         flow = (codd_block(metadata, fallback_top_level=True) or {}).get("operation_flow")
-        if not block:
+        if block is not None:
+            flow = metadata.get("operation_flow", flow)
+        else:
             flow = normalize_operation_flow(
                 flow, strict=True, source=f"{artifact.output}: operation_flow frontmatter",
             )

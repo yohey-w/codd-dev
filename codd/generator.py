@@ -2114,10 +2114,10 @@ def _render_document(
         if flow is not None:
             codd_metadata["operation_flow"] = flow
     else:
-        _, body_block = design_operation_flow(parse_frontmatter(body))
+        _, body_block = design_operation_flow(parse_frontmatter(body), design=True)
         if previous and body_block is None:
             original = parse_frontmatter(previous)
-            _, original_block = design_operation_flow(original)
+            _, original_block = design_operation_flow(original, design=True)
             if original_block is None:
                 old_codd = codd_block(original.mapping) or {}
                 if "operation_flow" in old_codd:
