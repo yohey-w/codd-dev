@@ -562,6 +562,13 @@ def test_decline_requires_every_exception_origin(tmp_path, monkeypatch, change_a
     test = (
         "from pathlib import Path\n"
         "from checks.support import helper, helper_22222, helper_33333\n"
+        "try:\n"
+        "    ExceptionGroup\n"
+        "except NameError:\n"
+        "    class ExceptionGroup(Exception):\n"
+        "        def __init__(self, message, exceptions):\n"
+        "            super().__init__(message)\n"
+        "            self.exceptions = tuple(exceptions)\n"
         "def test_subject():\n"
         f"    alternate = helper_33333 if Path({str(selector)!r}).exists() else helper_22222\n"
         "    errors = []\n"
