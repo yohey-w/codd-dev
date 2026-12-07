@@ -32,7 +32,7 @@ import subprocess
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterator
 
-from codd.frontmatter import parse_frontmatter, read_frontmatter
+from codd.frontmatter import parse_frontmatter, read_frontmatter, render_design_update
 from codd.path_safety import resolve_project_path
 
 __all__ = [
@@ -199,11 +199,12 @@ def render_updated_doc_content(original_content: str, new_body: str) -> str:
 
     body_lines = new_body.strip().split("\n")
     if body_lines and body_lines[0].startswith("# "):
-        title_match = re.search(r"^# .+$", original_content, re.MULTILINE)
+        title_match = re.search(r"^# .+$", original_content[len(frontmatter):], re.MULTILINE)
         if title_match:
-            body_lines[0] = title_match.group(0)
+            body_lines[0] = title_match.group(0).rstrip("\r")
 
-    return frontmatter + "\n".join(body_lines) + "\n"
+    updated = frontmatter + "\n".join(body_lines) + "\n"
+    return render_design_update(updated, previous=original_content)
 
 
 # ---------------------------------------------------------------------------

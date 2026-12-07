@@ -1605,7 +1605,7 @@ def _operation_flows_from_project(project_root: Path, config: dict[str, Any]) ->
     if isinstance(config.get("operation_flow"), dict):
         flows.append(("codd.yaml.operation_flow", config["operation_flow"]))
     for path in _configured_doc_files(project_root, config):
-        payload = _frontmatter_or_yaml_payload(path)
+        payload = _frontmatter_or_yaml_payload(path, design=True)
         if not isinstance(payload, dict):
             continue
         source = _display_path(path, project_root)

@@ -11,7 +11,7 @@ from typing import Callable
 
 from codd.fix.phenomenon_parser import PhenomenonAnalysis
 from codd.fix.templates_loader import load_template, render_template
-from codd.frontmatter import parse_frontmatter
+from codd.frontmatter import parse_frontmatter, render_design_update
 
 AiInvoke = Callable[[str], str]
 
@@ -66,7 +66,8 @@ def update_design_doc(
       allow_delete is True.
     """
     target_path = Path(target_path)
-    original = target_path.read_text(encoding="utf-8")
+    original_text = target_path.read_bytes().decode("utf-8")
+    original = original_text.replace("\r\n", "\n").replace("\r", "\n")
 
     template = load_template("design_update.txt", override=template_path)
     prompt = render_template(
@@ -98,6 +99,12 @@ def update_design_doc(
     _assert_codd_metadata_preserved(original_block, proposed)
     if not allow_delete:
         _assert_no_required_section_removed(original, proposed)
+
+    if original != proposed:
+        try:
+            proposed = render_design_update(proposed, previous=original_text)
+        except ValueError as exc:
+            raise DesignUpdateError(str(exc)) from exc
 
     diff = _make_diff(target_path, original, proposed)
     changed = original != proposed

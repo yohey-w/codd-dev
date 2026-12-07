@@ -207,12 +207,12 @@ def _generate_update_proposals(
             print(f"Warning: affected design doc not found: {display}")
             continue
 
-        current_content = doc_path.read_text(encoding="utf-8")
+        current_content = doc_path.read_bytes().decode("utf-8")
         affected_doc = _to_affected_doc(node, changes, ceg)
         try:
             prompt = _build_update_prompt(
                 affected_doc,
-                current_content,
+                current_content.replace("\r\n", "\n"),
                 requirements_diff,
             )
             raw_body = _invoke_ai_command(resolved_ai_command, prompt)

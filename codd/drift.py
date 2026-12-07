@@ -9,6 +9,7 @@ from typing import Any, Sequence
 
 from codd.coherence_adapters import drift_entry_to_event
 from codd.coherence_engine import DriftEvent, EventBus
+from codd.frontmatter import codd_block, design_operation_flow, parse_frontmatter, render_design_update
 from codd.path_safety import require_project_path, resolve_project_path
 
 
@@ -436,6 +437,7 @@ def _extract_design_urls(project_root: Path, config: dict[str, Any]) -> tuple[li
     except ImportError:
         return [], {}
 
+    import yaml
     linker = DocumentUrlLinker(doc_link_config)
     design_urls: list[str] = []
     design_sources: dict[str, str] = {}
@@ -462,6 +464,21 @@ def _extract_design_urls(project_root: Path, config: dict[str, Any]) -> tuple[li
                 continue
             text = md_file.read_text(encoding="utf-8", errors="ignore")
             rel_path = md_file.relative_to(project_root).as_posix()
+            parsed = parse_frontmatter(text)
+            metadata, block = design_operation_flow(parsed)
+            if block is not None and metadata != parsed.mapping:
+                # Search the historical frontmatter shape, including indentation.
+                physical = yaml.safe_dump(parsed.mapping, allow_unicode=True, sort_keys=False)
+                if text.startswith(f"---\n{physical}---\n"):
+                    serialized = yaml.safe_dump(metadata, allow_unicode=True, sort_keys=False)
+                    text = f"---\n{serialized}---\n" + parsed.body
+                else:
+                    # Keep operator formatting, which can affect URL matching.
+                    if "operation_flow" in metadata:
+                        mirror = {"operation_flow": metadata["operation_flow"]}
+                    else:
+                        mirror = {"codd": {"operation_flow": codd_block(metadata)["operation_flow"]}}
+                    text = render_design_update(text) + "\n" + yaml.safe_dump(mirror, allow_unicode=True, sort_keys=False)
             result = linker.extract_urls(text, rel_path)
             for url in getattr(result, "urls", []):
                 design_urls.append(url)

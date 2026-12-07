@@ -356,8 +356,7 @@ def without_behavior_contract(text: str) -> str:
 def validate_document_role(
     artifact: WaveArtifact, text: str, *, required: bool, operation_flow_owner_elsewhere: bool = False,
 ) -> BehaviorContract | None:
-    from codd.frontmatter import codd_block, parse_frontmatter
-    from codd.generator import _extract_operation_flow_contract
+    from codd.frontmatter import codd_block, design_operation_flow, parse_frontmatter
     from codd.requirements_meta import normalize_operation_flow, operation_flow_operations
 
     contract = parse_behavior_contract(text, artifact.output)
@@ -379,23 +378,21 @@ def validate_document_role(
     if frontmatter.error:
         raise ValueError(f"{artifact.output}: {frontmatter.error_message}")
     try:
-        body_flow = _extract_operation_flow_contract(frontmatter.body, strict=True)
+        metadata, block = design_operation_flow(frontmatter, strict=True)
+        flow = (codd_block(metadata, fallback_top_level=True) or {}).get("operation_flow")
+        if block is not None:
+            flow = metadata.get("operation_flow", flow)
+        else:
+            flow = normalize_operation_flow(
+                flow, strict=True, source=f"{artifact.output}: operation_flow frontmatter",
+            )
     except ValueError as exc:
         raise ValueError(f"{artifact.output}: {exc}") from exc
-    metadata_flow = normalize_operation_flow(
-        (codd_block(frontmatter.mapping, fallback_top_level=True) or {}).get("operation_flow"),
-        strict=True,
-        source=f"{artifact.output}: operation_flow frontmatter",
-    )
-    if artifact.owns_operation_flow is False and operation_flow_owner_elsewhere and (
-        body_flow is not None or metadata_flow is not None
-    ):
+    if artifact.owns_operation_flow is False and operation_flow_owner_elsewhere and flow is not None:
         raise ValueError(f"{artifact.output}: this document must reference the operation_flow owner")
-    if artifact.owns_operation_flow is True and not (body_flow or metadata_flow or {}).get("operations"):
+    if artifact.owns_operation_flow is True and not (flow or {}).get("operations"):
         raise ValueError(f"{artifact.output}: this document owns operation_flow but declares no operations")
-    if body_flow is not None and metadata_flow is not None and body_flow != metadata_flow:
-        raise ValueError(f"{artifact.output}: operation_flow in frontmatter differs from the body")
-    for operation in operation_flow_operations(body_flow or metadata_flow):
+    for operation in operation_flow_operations(flow):
         operation_id = operation.get("id")
         if not isinstance(operation_id, str) or not operation_id.strip():
             raise ValueError(f"{artifact.output}: owned operation_flow entries require a stable id")

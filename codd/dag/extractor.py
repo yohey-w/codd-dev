@@ -10,7 +10,7 @@ from typing import Any
 
 import yaml
 
-from codd.frontmatter import apply_aliases, as_list as _as_list, parse_frontmatter
+from codd.frontmatter import apply_aliases, as_list as _as_list, design_operation_flow, parse_frontmatter
 from codd.path_safety import resolve_project_path
 from codd.requirements_meta import normalize_operation_flow
 
@@ -195,10 +195,9 @@ def extract_design_doc_metadata(
         # DAG construction must fail loudly on malformed frontmatter: a doc
         # whose node_id cannot be read would otherwise silently drop a node.
         raise parsed.exception
-    frontmatter: dict[str, Any] = parsed.mapping
+    frontmatter = resolve_frontmatter_aliases(parsed.mapping, frontmatter_alias)
+    frontmatter, _ = design_operation_flow(parsed, frontmatter=frontmatter)
     body = parsed.body
-
-    frontmatter = resolve_frontmatter_aliases(frontmatter, frontmatter_alias)
     codd_meta = frontmatter.get("codd", {})
     if not isinstance(codd_meta, dict):
         codd_meta = {}

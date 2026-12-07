@@ -10,8 +10,9 @@ from typing import Any, Mapping, Optional
 import yaml
 
 from codd.action_outcome import canonical_action_verb
+from codd.frontmatter import codd_block, read_frontmatter
 from codd.frontmatter import frontmatter_or_yaml_payload as _frontmatter_or_yaml_payload
-from codd.path_safety import resolve_project_path
+from codd.path_safety import PathEscapeError, resolve_project_path
 from codd.requirements_meta import (
     normalize_operation_flow,
     operation_enables,
@@ -322,12 +323,57 @@ class ScenarioExtractor:
         collection.scenarios = self._generate_scenarios(routes, requirements)
         return collection
 
-    def extract_operational(self) -> ScenarioCollection:
+    def extract_operational(self, *, operation_markers: set[str] | None = None) -> ScenarioCollection:
         """Extract MECE operational E2E scenarios from generic operation metadata."""
         flows = _operation_flows_from_project(self.project_root)
         collection = ScenarioCollection(source_operation_flows=[source for source, _flow in flows])
         collection.scenarios = self._generate_operational_scenarios(flows)
+        self._preserve_flat_operation_sources(collection, operation_markers)
         return collection
+
+    def _preserve_flat_operation_sources(
+        self, collection: ScenarioCollection, operation_markers: set[str] | None,
+    ) -> None:
+        if not any(source.endswith(".md.codd.operation_flow") for source in collection.source_operation_flows):
+            return
+        if operation_markers is None:
+            from codd.operational_e2e_audit import _scan_test_evidence
+
+            try:
+                operation_markers = {item.operation for item in _scan_test_evidence(self.project_root, test_dirs=None)}
+            except PathEscapeError:
+                # Extraction can still list the design scenarios. The audit
+                # validates its evidence paths independently before extracting.
+                return
+        if not operation_markers:
+            return
+
+        flat_sources = {}
+        nested_sources = set()
+        for scenario in collection.scenarios:
+            source = scenario.source or ""
+            if not source.endswith(".md.codd.operation_flow"):
+                continue
+            path = source.removesuffix(".codd.operation_flow")
+            flat = path + ".operation_flow"
+            if f"{flat}#{scenario.operation_id}" in operation_markers:
+                flat_sources[source] = flat
+            if f"{source}#{scenario.operation_id}" in operation_markers:
+                nested_sources.add(source)
+
+        # After the mirror is removed, an existing marker can identify its
+        # original spelling. A physical declaration still takes precedence.
+        for source in list(flat_sources):
+            path = source.removesuffix(".codd.operation_flow")
+            metadata = read_frontmatter(path, project_root=self.project_root) or {}
+            if source in nested_sources or "operation_flow" in (codd_block(metadata) or {}):
+                del flat_sources[source]
+        collection.source_operation_flows = [
+            flat_sources.get(source, source) for source in collection.source_operation_flows
+        ]
+        for scenario in collection.scenarios:
+            if scenario.source in flat_sources:
+                scenario.source = flat_sources[scenario.source]
 
     def _parse_screen_flow(self, path: Path) -> list[dict]:
         """Parse route sections, user actions, and route tokens from screen-flow.md."""
@@ -1084,7 +1130,7 @@ def _operation_flows_from_project(project_root: Path) -> list[tuple[str, Any]]:
         flows.append(("codd.yaml.operation_flow", config["operation_flow"]))
 
     for path in _configured_doc_files(project_root, config):
-        payload = _frontmatter_or_yaml_payload(path)
+        payload = _frontmatter_or_yaml_payload(path, design=True)
         if not isinstance(payload, Mapping):
             continue
         source = _display_path(path, project_root)

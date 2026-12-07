@@ -254,10 +254,10 @@ def run_propagate(
             doc_path = resolve_project_path(project_root, doc.path)
             if doc_path is None or not doc_path.exists():
                 continue
-            current_content = doc_path.read_text(encoding="utf-8")
+            current_content = doc_path.read_bytes().decode("utf-8")
             prompt = _build_update_prompt(
                 doc,
-                current_content,
+                current_content.replace("\r\n", "\n"),
                 diff_text,
                 feedback=feedback,
                 coherence_context=coherence_context,
@@ -360,10 +360,10 @@ def run_verify(
             doc_path = resolve_project_path(project_root, doc.path)
             if doc_path is None or not doc_path.exists():
                 continue
-            current_content = doc_path.read_text(encoding="utf-8")
+            current_content = doc_path.read_bytes().decode("utf-8")
             prompt = _build_update_prompt(
                 doc,
-                current_content,
+                current_content.replace("\r\n", "\n"),
                 diff_text,
                 feedback=feedback,
                 coherence_context=coherence_context,

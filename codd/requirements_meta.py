@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import re
 from typing import Any, Mapping
 import warnings
+
+import yaml
 
 
 ALLOWED_UI_PATTERNS = {
@@ -71,6 +74,63 @@ def normalize_operation_flow(
         kept.append(entry)
     normalized["operations"] = kept
     return normalized
+
+
+_YAML_FENCE = re.compile(r"[ \t]*`{3,}(?:yaml|yml)\s*\n(?P<body>.*?)\n`{3,}[ \t]*", re.IGNORECASE | re.DOTALL)
+
+
+def _declares_operation_flow(source: str) -> bool:
+    try:
+        tokens = iter(yaml.scan(source, Loader=yaml.SafeLoader))
+        for token in tokens:
+            if isinstance(token, yaml.tokens.KeyToken):
+                key = next(tokens, None)
+                if isinstance(key, yaml.tokens.ScalarToken) and key.value == "operation_flow":
+                    return True
+    except yaml.YAMLError:
+        # A scanner error can occur before the declaration itself.
+        return bool(re.search(r"""(?m)^[ \t]*(?:operation_flow|"operation_flow"|'operation_flow')[ \t]*:""", source))
+    return False
+
+
+def extract_operation_flow_contract(
+    body: str, *, strict: bool = False,
+) -> tuple[dict[str, Any] | None, slice | None]:
+    """Find a design-time operation_flow YAML block in a generated document body."""
+    from codd.design_consistency import StrictDesignLoader
+
+    loader = StrictDesignLoader if strict else yaml.SafeLoader
+    found = None
+    block = None
+    for fence in _YAML_FENCE.finditer(body):
+        yaml_body = fence.group("body")
+        try:
+            payload = yaml.load(yaml_body, Loader=loader) or {}
+        except (TypeError, ValueError, yaml.YAMLError) as exc:
+            if strict and _declares_operation_flow(yaml_body):
+                if isinstance(exc, ValueError):
+                    raise
+                raise ValueError(f"Invalid operation_flow YAML: {exc}") from exc
+            continue
+        if not isinstance(payload, dict):
+            continue
+        codd_meta = payload.get("codd")
+        entries = [mapping["operation_flow"] for mapping in (payload, codd_meta)
+                   if isinstance(mapping, dict) and "operation_flow" in mapping]
+        if not entries:
+            continue
+        if strict and (found is not None or len(entries) > 1):
+            raise ValueError("Only one operation_flow body declaration is allowed")
+        flow = next((entry for entry in entries if entry is not None), None)
+        normalized = normalize_operation_flow(flow, source="generated_document.operation_flow", strict=strict)
+        if normalized is not None:
+            span = slice(fence.start(), fence.end())
+            if not strict:
+                return normalized, span
+            found, block = normalized, span
+        elif strict:
+            raise ValueError("operation_flow must be a mapping")
+    return found, block
 
 
 def ui_pattern_choices() -> str:

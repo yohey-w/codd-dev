@@ -25,6 +25,7 @@ from codd.discovery import (
     scan_exclude_patterns,
     should_skip_path,
 )
+from codd.frontmatter import design_prompt_excerpt
 from codd.generator import DependencyDocument, _load_project_config, _normalize_conventions
 from codd.design_consistency import enforce_design_consistency
 from codd.languages import resolve_assertion_guidance, resolve_test_framework_guidance
@@ -4222,7 +4223,7 @@ def _build_implementation_prompt(
             for route in route_lines:
                 lines.append(f"- {route}")
             lines.append("")
-        lines.append(screen_flow_content[:SCREEN_FLOW_PROMPT_LIMIT].rstrip())
+        lines.append(design_prompt_excerpt(screen_flow_content, SCREEN_FLOW_PROMPT_LIMIT).rstrip())
         lines.extend(["--- END SCREEN-FLOW ---", ""])
 
     if has_ui and _is_wrapper_task(spec.design_node, " ".join([*spec.output_paths, design_context.content])):

@@ -336,8 +336,10 @@ def build_operational_e2e_audit(
     """Build an operational E2E coverage audit without invoking a vendor agent."""
     project_root = Path(project_root).resolve()
     backend = _normalize_runner_backend(runner_backend)
-    collection = _load_or_extract_operational_scenarios(project_root, scenarios_path=scenarios_path)
     evidence = _scan_test_evidence(project_root, test_dirs=test_dirs)
+    collection = _load_or_extract_operational_scenarios(
+        project_root, scenarios_path=scenarios_path, operation_markers={item.operation for item in evidence},
+    )
     dod_evidence = _scan_dod_evidence(project_root, test_dirs=test_dirs)
     blockers = _scan_blocker_evidence(project_root, test_dirs=test_dirs)
     heuristic_index = _scan_heuristic_text_matches(project_root, collection.scenarios, test_dirs=test_dirs)
@@ -609,6 +611,7 @@ def _load_or_extract_operational_scenarios(
     project_root: Path,
     *,
     scenarios_path: Path | str | None,
+    operation_markers: set[str] | None = None,
 ) -> ScenarioCollection:
     if scenarios_path is not None:
         # ``--scenarios`` (codd e2e audit / workflow-plan) is an operator-DECLARED
@@ -626,7 +629,7 @@ def _load_or_extract_operational_scenarios(
     default_path = project_root / "docs" / "e2e" / "operational-scenarios.md"
     if default_path.exists():
         return load_scenarios_from_markdown(default_path)
-    return ScenarioExtractor(project_root).extract_operational()
+    return ScenarioExtractor(project_root).extract_operational(operation_markers=operation_markers)
 
 
 def _scan_test_evidence(
@@ -671,8 +674,10 @@ def detect_orphan_cover_markers(
     """
 
     project_root = Path(project_root).resolve()
-    collection = _load_or_extract_operational_scenarios(project_root, scenarios_path=scenarios_path)
     evidence = _scan_test_evidence(project_root, test_dirs=test_dirs)
+    collection = _load_or_extract_operational_scenarios(
+        project_root, scenarios_path=scenarios_path, operation_markers={item.operation for item in evidence},
+    )
     return _detect_orphan_cover_markers(evidence, collection.scenarios)
 
 
