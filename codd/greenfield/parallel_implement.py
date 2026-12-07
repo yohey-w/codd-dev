@@ -274,6 +274,21 @@ def _can_copy_git(root: Path) -> bool:
     return Path(top).resolve() == project and Path(hooks).resolve().is_relative_to(project)
 
 
+def _has_external_directory_link(root: Path) -> bool:
+    project = root.resolve()
+    pending = [project]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(entry.path)
+                elif entry.is_symlink():
+                    link = Path(entry.path)
+                    if link.is_dir() and not link.resolve().is_relative_to(project):
+                        return True
+    return False
+
+
 def _copy_project(root: Path, destination: Path) -> None:
     # Keep any hard links *within* a copy, with no shared inode across copies.
     links: dict[tuple[int, int], Path] = {}
@@ -399,7 +414,9 @@ class ParallelImplement:
             return []
         try:
             group = self._select_group(tasks, index)
-            return group if len(group) < 2 or _can_copy_git(self.root) else []
+            if len(group) > 1 and (not _can_copy_git(self.root) or _has_external_directory_link(self.root)):
+                return []
+            return group
         except Exception:
             return []  # The regular task path owns errors and their audit evidence.
 
@@ -564,7 +581,11 @@ class ParallelImplement:
 
             if job is jobs[-1]:
                 self._refresh_dag()
-            self._promote(job, result["writes"])
+            try:
+                self._promote(job, result["writes"])
+            except OSError as exc:
+                self._rerun(job.task.task_id, f"could not promote outputs: {exc}")
+                return
             self._emit(job)
             self.owner.echo(f"[greenfield] implement {job.task.task_id}: {result['detail']}")
 

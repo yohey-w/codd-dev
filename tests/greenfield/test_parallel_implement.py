@@ -119,7 +119,6 @@ if case == "isolation":
     assert link.read_text() == task
     link.write_text("via-link")
     assert Path("local-environment/state").read_text() == "via-link"
-    (Path("outside-link") / task).write_text(task)
     assert not list(scratch.parent.parent.glob("*/project"))
     for index in range(3):
         sibling = scratch.parent.parent / ("task-" + str(index))
@@ -888,23 +887,152 @@ _stage(Path(sys.argv[1]), echo=print)
 
 
 @pytest.mark.usefixtures("requires_bwrap")
-def test_y7_copy_isolates_undeclared_environment_and_link_writes(tmp_path, monkeypatch):
+def test_y7_copy_isolates_undeclared_environment_and_internal_link_writes(tmp_path, monkeypatch):
     root, _ = _fixture(tmp_path / "isolation", 3, "isolation")
     copies = _copies(monkeypatch)
     (root / "ordinary.txt").write_text("original")
     (root / "local-environment").mkdir()
     env = root / "local-environment/state"
     env.write_text("original")
-    external = tmp_path / "external"
-    external.mkdir()
-    (root / "outside-link").symlink_to(external, target_is_directory=True)
     (root / "linked-main").symlink_to(root / "local-environment", target_is_directory=True)
     _stage(root)
     assert len(_outputs(root)) == 3
     assert all(path.read_text() == "original" for path in (env, root / "ordinary.txt"))
-    assert {path.name: path.read_text() for path in external.iterdir()} == {
-        task: task for task in ("first", "second", "third")
-    }
     assert len(copies) == 3
     assert len({copy.parent for copy in copies}) == 3
     assert all(copy.parent.parent != root.parent and not copy.parent.exists() for copy in copies)
+
+
+@pytest.mark.usefixtures("requires_bwrap")
+def test_x11_promotion_permission_error_replays_writable_existing_files(tmp_path, monkeypatch):
+    serial, _ = _fixture(tmp_path / "serial", 1, "success")
+    root, _ = _fixture(tmp_path / "parallel", 3, "success")
+    names = ("first", "second", "third")
+    for project in (serial, root):
+        for name in names:
+            output = project / "checks" / f"{name}.py"
+            output.write_text("PREVIOUS = True\n")
+            output.chmod(0o644)
+        (project / "checks").chmod(0o555)
+
+    if os.geteuid() == 0:
+        replace_file = parallel_implement._replace_file
+
+        def deny_temporary_file(destination, *args):
+            if destination.parent == root / "checks":
+                raise PermissionError("cannot create promotion temporary file")
+            replace_file(destination, *args)
+
+        monkeypatch.setattr(parallel_implement, "_replace_file", deny_temporary_file)
+
+    log = []
+    try:
+        expected = _stage(serial)
+        actual = _stage(root, echo=log.append)
+    finally:
+        for project in (serial, root):
+            (project / "checks").chmod(0o755)
+
+    assert actual["units"] == expected["units"] == dict.fromkeys(names, "done")
+    assert actual["written_files"] == expected["written_files"]
+    assert _outputs(root) == _outputs(serial)
+    assert _completed(log) == list(names)
+    assert sum("re-running serially from first (could not promote outputs:" in line for line in log) == 1
+
+
+@pytest.mark.usefixtures("requires_bwrap")
+def test_x11_partial_promotion_replays_from_the_failed_task(tmp_path, monkeypatch):
+    import errno
+
+    serial, serial_bundle = _fixture(tmp_path / "serial", 1, "success")
+    root, bundle = _fixture(tmp_path / "parallel", 3, "success")
+    extra = "checks/second_extra.py"
+    for task_bundle, project in ((serial_bundle, serial), (bundle, root)):
+        _update_yaml(task_bundle, lambda data: data["tasks"][1]["expected_outputs"].append(extra))
+        engine = project.parent / "fake-engine"
+        engine.write_text(engine.read_text() + f'''
+if task == "second":
+    print("=== FILE: {extra} ===\\nEXTRA = True")
+''')
+
+    replace_file = parallel_implement._replace_file
+    second_outputs = {root / "checks/second.py", root / extra}
+    copies = _copies(monkeypatch)
+    failed = []
+
+    def fail_after_one_output(destination, *args):
+        if destination in second_outputs and any(path.exists() for path in second_outputs):
+            record = pipeline.load_session(root)["stages"]["implement"]
+            assert record["units"] == {"first": "done", "second": "pending", "third": "pending"}
+            assert set(record["written_files"]) == {"first"}
+            assert not (root / "checks/third.py").exists()
+            failed.append(destination)
+            raise OSError(errno.ENOSPC, "synthetic full disk")
+        replace_file(destination, *args)
+
+    monkeypatch.setattr(parallel_implement, "_replace_file", fail_after_one_output)
+    log = []
+    expected = _stage(serial)
+    actual = _stage(root, echo=log.append)
+    assert len(failed) == 1
+    assert len(copies) == 3 and all(not path.exists() for path in copies)
+    assert actual["units"] == expected["units"] == dict.fromkeys(("first", "second", "third"), "done")
+    assert actual["written_files"] == expected["written_files"]
+    assert _outputs(root) == _outputs(serial)
+    assert _completed(log) == ["first", "second", "third"]
+    assert sum("re-running serially from second (could not promote outputs:" in line for line in log) == 1
+
+
+@pytest.mark.parametrize("case", ["extra", "success"], ids=["x5-conflict", "x6-failure"])
+def test_x12_external_directory_lock_runs_serially(tmp_path, case):
+    results = []
+    for concurrency in (1, 3):
+        root, _ = _fixture(tmp_path / str(concurrency), concurrency, case)
+        cache = root.parent / "external-cache"
+        cache.mkdir()
+        (root / "cache").symlink_to(cache, target_is_directory=True)
+        engine = root.parent / "fake-engine"
+        engine.write_text(engine.read_text().replace("start = time.monotonic()", '''
+start = time.monotonic()
+lock = Path("cache/build.lock")
+if task == "second" and worker:
+    while not lock.exists() and time.monotonic() - start < 5:
+        time.sleep(0.02)
+    assert lock.exists()
+    if case == "success":
+        sys.exit("scripted worker failure")
+if task == "third":
+    with lock.open("x") as stream:
+        stream.write("tool owns cache")
+    if worker:
+        time.sleep(2)
+    lock.unlink()
+'''))
+        log = []
+        record = _stage(root, echo=log.append)
+        assert _completed(log) == ["first", "second", "third"]
+        assert all("implement parallel" not in line for line in log)
+        assert not (cache / "build.lock").exists()
+        results.append((record["units"], record["written_files"], _outputs(root)))
+    assert results[0] == results[1]
+
+
+@pytest.mark.parametrize("target", ["external-file", "internal-file", "internal-directory"])
+def test_x12_file_links_and_internal_directory_links_allow_grouping(tmp_path, target):
+    root, _ = _fixture(tmp_path / "fixture", 3, "success")
+    directory = root / "assets"
+    directory.mkdir()
+    (directory / "internal-file").touch()
+    external = tmp_path / "external-file"
+    external.touch()
+    destinations = {
+        "external-file": external,
+        "internal-file": Path("assets/internal-file"),
+        "internal-directory": Path("assets"),
+    }
+    (root / "link").symlink_to(destinations[target])
+    tasks = list(pipeline._default_task_lister(root))
+    units = dict.fromkeys((task.task_id for task in tasks), "pending")
+    owner = pipeline.GreenfieldPipeline()
+    parallel = ParallelImplement(owner, root, {"units": units}, {"implement_concurrency": 3})
+    assert [task.task_id for task, _ in parallel.group(tasks, 0)] == ["first", "second", "third"]
