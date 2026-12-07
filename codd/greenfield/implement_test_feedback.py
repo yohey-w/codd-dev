@@ -460,6 +460,11 @@ def _failure_key(failure):
     return failure["case"], failure["origin"], failure["phase"]
 
 
+def _test_claim_key(failure):
+    return (failure["case"], failure["file"], frozenset(_failure_origins(failure)),
+            failure["phase"], _failure_fingerprint(failure))
+
+
 _EVIDENCE_VARIABLE = re.compile(
     r"(?P<uuid>\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b)|"
     r"(?P<address>(?<=\bat )0x[0-9a-f]+\b)|"
@@ -704,6 +709,11 @@ class _Feedback:
             result.unavailable = _MISSING_SELECTED_CASE
         if purpose == "isolate":
             round_record["isolated_seconds"] += time.monotonic() - started
+        elif purpose == "isolate declined case":
+            # Keep the ordinary budget available if new work appears on resume.
+            round_record["declined_isolated_seconds"] = (
+                round_record.get("declined_isolated_seconds", 0) + time.monotonic() - started
+            )
         # Resolve ownership against the artifacts used to start this run.
         self.restore_test_run(target, excluded_targets)
         for failure in result.failures:
@@ -853,6 +863,22 @@ class _Feedback:
             if len(matches) == 1 and matches[0] in dependencies:
                 owners.add(matches[0])
         return owners
+
+    def test_claim_owner(self, failure, path):
+        file = failure["file"]
+        if not self.in_test_tree(file):
+            return None
+        claimed = Path(path)
+        if claimed.is_absolute() and claimed.is_relative_to(self.root):
+            claimed = claimed.relative_to(self.root)
+        if claimed != Path(file):
+            return None
+        # Require both a declaration and the effective write scope, which
+        # excludes competing declarations and recorded provenance.
+        owner = self.owner({"origin": file})
+        if owner is not None and self.declared[owner].allows(claimed):
+            return owner
+        return None
 
     def body_groups(self, suite, routes):
         reported = defaultdict(set)
@@ -1321,7 +1347,7 @@ class _Feedback:
             self.snapshot.restore(proposed, current=current)
         return proposed, restored
 
-    def attempt(self, round_record, task, failures, suite, unstable, *, body=False):
+    def attempt(self, round_record, task, failures, suite, unstable, *, body=False, handoff=False):
         owner = task.task_id
         before = self.target
         self.snapshot.restore(before)
@@ -1339,6 +1365,8 @@ class _Feedback:
                  "fingerprint": _failure_fingerprint(failure)} for failure in failures
             ],
         }
+        if handoff:
+            attempt["declined_handoff"] = True
         if unstable:
             attempt["unstable_cases"] = unstable
         round_record["attempts"].append(attempt)
@@ -1457,10 +1485,11 @@ class _Feedback:
         following = []
         if failures:
             detail = "\n\n".join(map(_case_failure_detail, failures))
-            handled = {a["owner"] for a in round_record["attempts"] if not a.get("interrupted")}
+            handled = {a["owner"] for a in round_record["attempts"]
+                       if not a.get("interrupted") and not a.get("declined_handoff")}
             # A candidate can change which other owners need isolation. Keep
             # their judgments in order even when this is the only pending owner.
-            if self.outputs.keys() <= handled:
+            if not attempt.get("declined_handoff") and self.outputs.keys() <= handled:
                 replays = self.replay_failure_details(round_record, failures)
                 if replays:
                     feedback += (
@@ -1489,11 +1518,25 @@ class _Feedback:
         attempt.update(decision="declined", verdict="declined", claim=claim,
                        reason=f"outside own outputs: {claim['path']}")
         routes = record.setdefault("claims", [])
-        returned = {_failure_key(f) for f in attempt["returned_failures"] if f["case"] == claim["case"]}
+        reports = [f for f in attempt["returned_failures"] if f["case"] == claim["case"]]
+        returned = {_failure_key(f) for f in reports}
+        paths = (claim["path"],)
         for failure in suite.failures:
             if _failure_key(failure) in returned:
-                for owner in sorted(self.body_owners(failure, (claim["path"],))):
-                    routes.append(self.route(failure, owner, (claim["path"],)))
+                for owner in sorted(self.body_owners(failure, paths)):
+                    routes.append(self.route(failure, owner, paths))
+
+        signatures = {_test_claim_key(f) for f in reports if self.has_helper([f])}
+        matches = [f for f in suite.failures
+                   if _test_claim_key(f) in signatures and self.owner(f) == attempt["owner"]]
+        if len(matches) == 1:
+            [failure] = matches
+            owner = self.test_claim_owner(failure, claim["path"])
+            if owner is not None and owner != attempt["owner"]:
+                routes.append({
+                    **self.route(failure, owner, paths), "recipient": "test",
+                    "file": failure["file"], "phase": failure["phase"], "origins": list(_failure_origins(failure)),
+                })
 
     @staticmethod
     def claim_routes(record):
@@ -1503,7 +1546,42 @@ class _Feedback:
             if attempt["decision"] == "declined" and (claim := attempt.get("claim")):
                 paths[claim["case"]].add(claim["path"])
         return [route if "paths" in route else {**route, "paths": paths[route["case"]]}
-                for route in record.get("claims", ())]
+                for route in record.get("claims", ()) if route.get("recipient") != "test"]
+
+    def next_declined_failure(self, record, suite, interrupted):
+        routes = {_test_claim_key(route): route for route in record.get("claims", ())
+                  if route.get("recipient") == "test" and "origins" in route}
+        if not routes:
+            return None
+        checked = {_test_claim_key(f) for attempt in record["attempts"] if attempt.get("declined_handoff")
+                   for f in attempt["returned_failures"]}
+        checked.update(_test_claim_key(run["unreproduced_claim"]) for run in record["runs"]
+                       if "unreproduced_claim" in run)
+        counts = record["isolated_by_owner"]
+        for failure in suite.failures:
+            remaining = self.timeout - record["isolated_seconds"] - record.get("declined_isolated_seconds", 0)
+            if remaining <= 0:
+                break
+            key = _test_claim_key(failure)
+            route = routes.get(key)
+            if route is None or key in checked:
+                continue
+            owner = route["owner"]
+            if (owner in interrupted or counts.get(owner, 0) >= _MAX_ISOLATED_CASES
+                    or self.test_claim_owner(failure, route["paths"][0]) != owner):
+                continue
+            checked.add(key)
+            counts[owner] = counts.get(owner, 0) + 1
+            record["isolated"] += 1
+            result = self.run_tests(record, "isolate declined case", failure["case"], remaining)
+            if not result.unavailable:
+                for reproduced in result.failures:
+                    if _test_claim_key(reproduced) == key:
+                        return owner, reproduced
+            record["runs"][-1]["unreproduced_claim"] = route
+            if self.environment_dirty:
+                break
+        return None
 
     def only_log_appends(self, before, proposed):
         writes = _writes(before, proposed)
@@ -1545,6 +1623,7 @@ class _Feedback:
             for previous in reversed(prior_round["attempts"]):
                 if (previous["owner"] != attempt["owner"]
                         or previous.get("recipient", "test") != attempt["recipient"]
+                        or previous.get("declined_handoff")
                         or previous["decision"] not in ("accepted", "rejected")
                         or previous.get("interrupted")):
                     continue
@@ -1615,7 +1694,7 @@ class _Feedback:
                     route = self.route(failure, owner, paths)
                     if route not in routes:
                         routes.append(route)
-        if routes:
+        if routes and not attempt.get("declined_handoff"):
             attempt["stalled_routes"] = routes
         return bool(stalled)
 
@@ -1642,7 +1721,7 @@ class _Feedback:
                 continue
             prior_routes = [
                 route for attempt in self.state["rounds"][index - 1]["attempts"]
-                if not attempt.get("candidate_failure_from_screening")
+                if not attempt.get("candidate_failure_from_screening") and not attempt.get("declined_handoff")
                 for route in attempt.get("stalled_routes", ())
             ] if index else []
             problem = self.prepare(record)
@@ -1650,8 +1729,9 @@ class _Feedback:
                 record, f"round {index + 1} suite",
             )
             handled = {(a["owner"], a.get("recipient", "test")) for a in record["attempts"]
-                       if not a.get("interrupted")}
-            interrupted = {a["owner"] for r in self.state["rounds"] for a in r["attempts"] if a.get("interrupted")}
+                       if not a.get("interrupted") and not a.get("declined_handoff")}
+            interrupted = {a["owner"] for r in self.state["rounds"] for a in r["attempts"]
+                           if a.get("interrupted") and not a.get("declined_handoff")}
             body_attempted = defaultdict(set)
             for attempt in record["attempts"]:
                 if attempt.get("recipient") == "body":
@@ -1689,7 +1769,19 @@ class _Feedback:
                 pending = {key: failures for key, failures in pending.items()
                            if (key not in handled or key in claimed_body) and key not in unreproduced}
                 if not pending:
-                    break
+                    handoff = self.next_declined_failure(record, suite, interrupted)
+                    if handoff is not None:
+                        owner, failure = handoff
+                        self.emit(f"redirecting declined case {failure['case']} to test owner {owner}")
+                        suite, _ = self.attempt(record, self.tasks_by_id[owner], [failure], suite, {}, handoff=True)
+                        if record["attempts"][-1]["decision"] == "accepted":
+                            unreproduced.clear()
+                    if self.environment_dirty:
+                        unreproduced.clear()
+                        suite = self.reprovision(record)
+                    elif handoff is None:
+                        break
+                    continue
 
                 (owner, recipient), owned = next(iter(pending.items()))
                 body = recipient == "body"
