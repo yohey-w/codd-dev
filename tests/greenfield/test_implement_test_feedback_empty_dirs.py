@@ -83,17 +83,19 @@ def test_rejects_other_undeclared_changes(project_factory, mutation, outside):
 
 def test_rejects_empty_directory_when_removal_fails(project_factory, monkeypatch):
     pipeline, root = _project(project_factory, 'Path("extra-a").mkdir()\nPath("extra-b").mkdir()')
-    blocked = root / "extra-a"
-    rmdir = Path.rmdir
+    from codd.greenfield import implement_test_feedback as engine
+
+    blocked = Path("extra-a")
+    remove = engine._remove_directory_without_following_links
     removal_attempts = []
 
-    def deny_removal(path):
-        if path == blocked:
-            removal_attempts.append(path)
+    def deny_removal(project, relative):
+        if relative == blocked:
+            removal_attempts.append(relative)
             raise PermissionError("cannot remove the new directory")
-        return rmdir(path)
+        return remove(project, relative)
 
-    monkeypatch.setattr(Path, "rmdir", deny_removal)
+    monkeypatch.setattr(engine, "_remove_directory_without_following_links", deny_removal)
 
     pipeline.run(root)
 
@@ -101,3 +103,41 @@ def test_rejects_empty_directory_when_removal_fails(project_factory, monkeypatch
     assert removal_attempts == [blocked]
     assert (attempt["decision"], attempt["reason"]) == ("rejected", "write outside declared outputs: extra-a")
     assert not list(root.glob("extra-*"))
+
+
+@pytest.mark.parametrize("capture", ["file-writing", "text"])
+@pytest.mark.parametrize("parent_exists", [False, True])
+def test_never_removes_through_a_link_swapped_in_after_the_snapshot(
+    project_factory, tmp_path, monkeypatch, capture, parent_exists,
+):
+    from codd.greenfield import implement_test_feedback as engine
+
+    pipeline, root = _project(project_factory, 'Path("probe/nested").mkdir(parents=True)', capture=capture)
+    if parent_exists:
+        (root / "probe").mkdir()
+    if capture == "file-writing":
+        _file_writer(pipeline, root, monkeypatch)
+    outside = tmp_path / "non-project"
+    victim = outside / "nested"
+    victim.mkdir(parents=True)
+    displaced = tmp_path / "previous-project-directory"
+    original_capture = engine._Snapshot.capture
+    swaps = []
+
+    def capture_then_swap(self, **kwargs):
+        entries = original_capture(self, **kwargs)
+        if self.root == root and "probe/nested" in entries and not swaps:
+            (root / "probe").rename(displaced)
+            (root / "probe").symlink_to(outside, target_is_directory=True)
+            swaps.append(True)
+        return entries
+
+    monkeypatch.setattr(engine._Snapshot, "capture", capture_then_swap)
+    pipeline.run(root)
+
+    assert swaps
+    attempt = _attempt(root)
+    assert attempt["decision"] == "rejected"
+    assert "write outside declared outputs" in attempt["reason"]
+    assert victim.is_dir()
+    assert (displaced / "nested").is_dir()

@@ -436,6 +436,26 @@ class _Suite:
     unreported_launch: bool = False
 
 
+def _remove_directory_without_following_links(root: Path, relative: Path) -> None:
+    """Remove an empty directory, refusing any path component that is a link.
+
+    The directory may have been swapped for a link after the snapshot. Walking
+    by descriptor keeps the removal inside the tree that was scanned.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    if not getattr(os, "O_NOFOLLOW", 0) or not {os.open, os.rmdir} <= os.supports_dir_fd:
+        raise NotImplementedError("descriptor-relative directory removal is unavailable")
+    descriptor = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        for part in relative.parts[:-1]:
+            child = os.open(part, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+        os.rmdir(relative.name, dir_fd=descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def _writes(before, after):
     return {rel: after.get(rel) for rel in before.keys() | after.keys()
             if before.get(rel) != after.get(rel)}
@@ -1355,8 +1375,8 @@ class _Feedback:
             if not stat.S_ISDIR(entry.mode) or self.allowed_change(path, scope, None, entry):
                 continue
             try:
-                (self.root / path).rmdir()
-            except OSError:
+                _remove_directory_without_following_links(self.root, path)
+            except (OSError, NotImplementedError):
                 # The scope check will reject any directory we could not remove.
                 continue
             del proposed[rel]
