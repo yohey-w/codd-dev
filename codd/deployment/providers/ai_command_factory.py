@@ -80,6 +80,12 @@ def get_ai_command(
     return adapter
 
 
+def uses_external_ai_transport(config: Mapping[str, Any] | None) -> bool:
+    """Whether the configured AI transport can run outside the caller's process tree."""
+    section = _section(config)
+    return bool(section.get("enabled") and section.get("transport", "stdio") != "stdio")
+
+
 def _section(config: Mapping[str, Any] | None) -> Mapping[str, Any]:
     raw = config.get("codex_app_server") if isinstance(config, Mapping) else None
     return raw if isinstance(raw, Mapping) else {}
@@ -132,4 +138,4 @@ class _SilentAiCommand:
         return None
 
 
-__all__ = ["get_ai_command"]
+__all__ = ["get_ai_command", "uses_external_ai_transport"]

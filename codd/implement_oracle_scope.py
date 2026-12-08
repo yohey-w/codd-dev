@@ -66,7 +66,7 @@ specifier resolution) lives behind small helpers a Go/Rust adapter can mirror.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Protocol
@@ -823,7 +823,10 @@ def _candidate_module_paths(d: StructuredDiagnostic, project_root: Path) -> list
     return [p for p in dict.fromkeys(out) if p]
 
 
-def _follow_reexports(target_rel: str, symbol: str | None, project_root: Path, *, depth: int) -> list[str]:
+def _follow_reexports(
+    target_rel: str, symbol: str | None, project_root: Path, *, depth: int,
+    is_file: Callable[[Path], bool] = Path.is_file,
+) -> list[str]:
     """Follow ``export { X } from "./real"`` re-export chains, bounded by ``depth``.
 
     A barrel module that re-exports the symbol points at the REAL owner; we add
@@ -849,10 +852,10 @@ def _follow_reexports(target_rel: str, symbol: str | None, project_root: Path, *
             names = re.findall(r"[A-Za-z_$][\w$]*", clause)
             if symbol not in names:
                 continue
-        nxt = _resolve_specifier(target_abs.parent, spec, project_root)
+        nxt = _resolve_specifier(target_abs.parent, spec, project_root, is_file=is_file)
         if nxt and nxt != target_rel:
             out.append(nxt)
-            out.extend(_follow_reexports(nxt, symbol, project_root, depth=depth - 1))
+            out.extend(_follow_reexports(nxt, symbol, project_root, depth=depth - 1, is_file=is_file))
     return list(dict.fromkeys(out))
 
 
@@ -1144,7 +1147,8 @@ def _ts_line(content: str, start: int) -> str:
 
 
 def resolve_local_import_targets(
-    consumer_paths: Sequence[str], project_root: Path
+    consumer_paths: Sequence[str], project_root: Path, *,
+    anticipated_files: frozenset[Path] = frozenset(),
 ) -> list[str]:
     """Producer files the consumer's OWN on-disk files import (the OBSERVED edges).
 
@@ -1164,6 +1168,10 @@ def resolve_local_import_targets(
     """
     root = Path(project_root)
     out: list[str] = []
+
+    def is_file(candidate: Path) -> bool:
+        return candidate in anticipated_files or candidate.is_file()
+
     for rel in consumer_paths:
         norm = _norm(rel)
         if not norm or PurePosixPath(norm).suffix not in _TS_SOURCE_EXTS:
@@ -1176,11 +1184,11 @@ def resolve_local_import_targets(
             spec = m.group("spec")
             if not spec:
                 continue
-            target = _resolve_specifier(abs_path.parent, spec, root)
+            target = _resolve_specifier(abs_path.parent, spec, root, is_file=is_file)
             if target is None or target == norm:
                 continue
             out.append(target)
-            out.extend(_follow_reexports(target, None, root, depth=_REEXPORT_FOLLOW_DEPTH))
+            out.extend(_follow_reexports(target, None, root, depth=_REEXPORT_FOLLOW_DEPTH, is_file=is_file))
     return _dedupe(out)
 
 
@@ -1277,7 +1285,9 @@ def symbol_owners_for_diagnostics(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def _resolve_specifier(base_dir: Path, spec: str, project_root: Path) -> str | None:
+def _resolve_specifier(
+    base_dir: Path, spec: str, project_root: Path, *, is_file: Callable[[Path], bool] = Path.is_file,
+) -> str | None:
     """Resolve a TS import specifier to a project-relative file, or ``None``.
 
     Handles relative (``./x``, ``../x``) specifiers directly and bare specifiers
@@ -1286,14 +1296,16 @@ def _resolve_specifier(base_dir: Path, spec: str, project_root: Path) -> str | N
     ``index.*``. Never returns a path outside the project tree.
     """
     if spec.startswith("."):
-        return _resolve_relative(base_dir, spec, project_root)
-    return _resolve_via_tsconfig_paths(spec, project_root)
+        return _resolve_relative(base_dir, spec, project_root, is_file=is_file)
+    return _resolve_via_tsconfig_paths(spec, project_root, is_file=is_file)
 
 
-def _resolve_relative(base_dir: Path, spec: str, project_root: Path) -> str | None:
+def _resolve_relative(
+    base_dir: Path, spec: str, project_root: Path, *, is_file: Callable[[Path], bool] = Path.is_file,
+) -> str | None:
     raw = (base_dir / spec).resolve()
     for candidate in _candidates_for(raw):
-        if candidate.is_file():
+        if is_file(candidate):
             return _to_relative(candidate, project_root) or None
     return None
 
@@ -1313,7 +1325,9 @@ def _candidates_for(raw: Path) -> list[Path]:
     return candidates
 
 
-def _resolve_via_tsconfig_paths(spec: str, project_root: Path) -> str | None:
+def _resolve_via_tsconfig_paths(
+    spec: str, project_root: Path, *, is_file: Callable[[Path], bool] = Path.is_file,
+) -> str | None:
     """Resolve a bare specifier through tsconfig ``baseUrl``/``paths`` (best-effort).
 
     Reads ``tsconfig.json`` (JSONC-tolerant via the oracle's stripper), applies a
@@ -1338,12 +1352,14 @@ def _resolve_via_tsconfig_paths(spec: str, project_root: Path) -> str | None:
             if rewritten is None:
                 continue
             for rw in rewritten:
-                resolved = _resolve_relative(base_root, "./" + rw if not rw.startswith(".") else rw, project_root)
+                resolved = _resolve_relative(
+                    base_root, "./" + rw if not rw.startswith(".") else rw, project_root, is_file=is_file,
+                )
                 if resolved:
                     return resolved
     # 2. bare baseUrl-relative resolution.
     if isinstance(base_url, str) and base_url.strip():
-        resolved = _resolve_relative(base_root, "./" + spec, project_root)
+        resolved = _resolve_relative(base_root, "./" + spec, project_root, is_file=is_file)
         if resolved:
             return resolved
     return None
