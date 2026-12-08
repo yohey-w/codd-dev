@@ -462,6 +462,11 @@ _E2E_COPY_COVERAGE = (
     "are present, forbidden actions/links/copy patterns are absent, and any actor-specific wording "
     "matches the design."
 )
+_WEB_E2E_DOMAIN_DECOMPOSITION = (
+    "- MECE domain decomposition: Split E2E tests into non-overlapping behavioral domains. "
+    "Each file owns exactly one domain."
+)
+_E2E_OUTPUT_FILE_MAPPING = "- Output file mapping: Specify a table mapping each domain to its output file path"
 
 
 def _python_http_e2e_doc_lines() -> list[str]:
@@ -584,6 +589,11 @@ def _build_test_doc_block(
 
     if modality == "browser" and harness.runner == "pytest_http":
         lines.extend(_python_http_e2e_doc_lines())
+        file_layout = (
+            _WEB_E2E_DOMAIN_DECOMPOSITION,
+            _E2E_OUTPUT_FILE_MAPPING
+            + " under `tests/e2e/`, using pytest-convention Python filenames `test_<domain>.py` (NOT `.spec.ts`).",
+        )
     elif modality == "browser":
         lines.extend(
             [
@@ -608,6 +618,10 @@ def _build_test_doc_block(
                 "trust is scoped to that certificate and the loopback origin.",
             ]
         )
+        file_layout = (
+            _WEB_E2E_DOMAIN_DECOMPOSITION,
+            _E2E_OUTPUT_FILE_MAPPING + " under `tests/e2e/`.",
+        )
     elif modality == "cli":
         lines.extend(
             [
@@ -624,6 +638,11 @@ def _build_test_doc_block(
                 _E2E_DATA_CONDITIONS,
                 "- Specify the shared E2E helpers directory for CLI scenarios.",
             ]
+        )
+        file_layout = (
+            "- MECE domain decomposition: Split end-to-end CLI tests into non-overlapping behavioral domains "
+            "(one command or coherent command-group per domain file).",
+            _E2E_OUTPUT_FILE_MAPPING + ".",
         )
     elif modality == "device":
         lines.extend(
@@ -644,6 +663,11 @@ def _build_test_doc_block(
                 "- Specify the shared E2E helpers directory for on-device scenarios.",
             ]
         )
+        file_layout = (
+            "- MECE domain decomposition: Split on-device E2E tests into non-overlapping behavioral domains. "
+            "Each file owns exactly one domain.",
+            _E2E_OUTPUT_FILE_MAPPING + ".",
+        )
     else:  # "none"
         lines.extend(
             [
@@ -656,7 +680,10 @@ def _build_test_doc_block(
                 "- Generation markers: All generated files must include a `@generated-from:` and `@generated-by: codd propagate` header (language-appropriate comment). Manual tests marked `@manual` must be preserved on regeneration.",
             ]
         )
+        file_layout = ()
 
+    if is_canonical:
+        lines.extend(file_layout)
     return lines
 
 
