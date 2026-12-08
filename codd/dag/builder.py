@@ -17,6 +17,7 @@ from typing import Any, Callable
 import yaml
 
 from codd.config import load_project_config
+from codd.design_consistency import strip_behavior_anchors
 from codd.discovery import scan_exclude_patterns as shared_scan_exclude_patterns
 from codd.parsing._shared import (
     CPP_INCLUDE_RE as _SHARED_CPP_INCLUDE_RE,
@@ -682,7 +683,7 @@ def _add_plan_tasks(dag: DAG, project_root: Path, settings: dict[str, Any]) -> N
     if plan_path is None or not plan_path.is_file():
         return
 
-    content = plan_path.read_text(encoding="utf-8", errors="ignore")
+    content = strip_behavior_anchors(plan_path.read_text(encoding="utf-8", errors="ignore"))
     matches = list(PLAN_HEADER_RE.finditer(content))
     plan_rel = _relative_id(plan_path, project_root)
 

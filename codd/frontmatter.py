@@ -266,8 +266,12 @@ def render_frontmatter(mapping: dict[str, Any]) -> str:
     return f"---\n{yaml.safe_dump(mapping, allow_unicode=True, sort_keys=False)}---\n"
 
 
-def design_reader_text(text: str) -> str:
-    """Give text readers the metadata that generation previously wrote to disk."""
+def design_reader_text(text: str, *, preserve_behavior_anchors: bool = False) -> str:
+    """Present design text and the metadata formerly written to disk."""
+    if not preserve_behavior_anchors:
+        from codd.design_consistency import strip_behavior_anchors
+
+        text = strip_behavior_anchors(text)
     try:
         parsed = parse_frontmatter(text)
     except Exception:
@@ -287,6 +291,9 @@ def design_reader_text(text: str) -> str:
 
 
 def design_prompt_excerpt(text: str, limit: int) -> str:
+    from codd.design_consistency import strip_behavior_anchors
+
+    text = strip_behavior_anchors(text)
     if len(text) <= limit:
         return text
     try:

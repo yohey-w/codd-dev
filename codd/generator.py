@@ -25,12 +25,15 @@ from codd.ai_invoke import (
 )
 from codd.config import load_project_config
 from codd.design_consistency import (
+    BEHAVIOR_ANCHOR_ID,
+    BehaviorCase,
     CONTRACT_GUIDANCE,
     DesignConsistencyError,
     DesignDisagreement,
     _contract_blocks,
     _depends_on,
     StrictDesignLoader,
+    behavior_prose_lines,
     design_consistency_disabled,
     enforce_design_consistency,
     has_behavior_contract,
@@ -40,6 +43,7 @@ from codd.design_consistency import (
     is_behavior_owner_document,
     is_managed_behavior_document,
     parse_behavior_contract,
+    strip_behavior_anchors,
     validate_document_role,
     validate_operation_flow_update,
     without_behavior_contract,
@@ -858,7 +862,7 @@ _RECONCILIATION_GUIDANCE = (
     "State provisional decisions in the body when requirements leave a choice open, and align boundary cases.\n"
     "Clear resolved disagreements and do not report the same missing support again.\n"
     "Keep missing support in unresolved only when an explicit requirement needs it.\n"
-    "Preserve that requirement and cite its source and relevant text in the unresolved quote from the body.\n"
+    "Preserve that requirement and cite its source and relevant text in the body passage marked by the unresolved anchor.\n"
     + _VERIFICATION_CONDITION_GUIDANCE
 )
 
@@ -898,7 +902,10 @@ class _DesignRewrite:
             end += 2 if body.startswith("\r\n", end) else 1
             source = body[start:end]
         numbered = "\n".join(f"{number}: {line}" for number, line in enumerate(lines, 1))
-        context = "\n\n".join(f"{doc.path}:\n{design_reader_text(doc.content)}" for doc in dependencies)
+        context = "\n\n".join(
+            f"{doc.path}:\n{design_reader_text(doc.content, preserve_behavior_anchors=True)}"
+            for doc in dependencies
+        )
         dependency_paths = {doc.path for doc in dependencies}
         requirements = "\n\n".join(
             f"{doc.path}:\n{doc.content}" for doc in self.requirements if doc.path not in dependency_paths
@@ -980,7 +987,7 @@ class _DesignRewrite:
             f"Reported disagreements:\n{self.reasons}\n\nFixed dependency documents:\n{context}\n\n"
             f"{_RECONCILIATION_GUIDANCE}\n\n"
             "Select only the individual lines that must change or be removed to resolve these disagreements, "
-            "including affected table rows and codd-behavior declarations. Also select positions for any "
+            "including affected table rows, anchors and codd-behavior declarations. Also select positions for any "
             "necessary new lines, such as the provisional decision and boundary declarations. Preserve all "
             "other decisions, wording, formatting and declarations. Return a JSON object with exactly the "
             "integer lists replace_lines and insert_after. Numbering starts at 1; use 0 in insert_after to "
@@ -1271,10 +1278,20 @@ def _generate_one_artifact(
             if declaration is not None:
                 validate_declared_test_environment(declaration, environment_language)
 
+    def reference_feedback() -> str:
+        if not (managed or check_emitted_contract):
+            return ""
+        catalog = _behavior_case_catalog(
+            project_root, artifact, _load_wave_artifacts(config, include_behavior_ownership=True), drafts=drafts,
+        )
+        references = [case["case_ref"] for peer in catalog for case in peer["cases"] if "case_ref" in case]
+        return f"Available owner case_ref values: {references}."
+
     if rewrite is not None:
         assert drafts is not None
         text = rewrite.draft(
-            artifact, dependency_documents, resolved_ai_command, feedback, project_root,
+            artifact, dependency_documents, resolved_ai_command,
+            "\n".join(filter(None, [feedback, reference_feedback()])), project_root,
             test_environment_guidance=environment_guidance,
         )
         enforce_design_consistency(project_root, config, candidate=(artifact.output, text), drafts=drafts)
@@ -1326,7 +1343,7 @@ def _generate_one_artifact(
         conventions=combined_conventions,
         ai_command=resolved_ai_command,
         project_root=project_root,
-        feedback=feedback,
+        feedback="\n".join(filter(None, [feedback, reference_feedback()])) if feedback else None,
         max_retries=body_max_retries,
         capabilities=capabilities,
         project_language=project_language,
@@ -1335,6 +1352,7 @@ def _generate_one_artifact(
         validate_body=check_candidate if managed or check_emitted_contract or role is not None else None,
         operation_flow_owner_elsewhere=operation_flow_owner_elsewhere,
         test_environment_guidance=environment_guidance,
+        behavior_retry_feedback=reference_feedback,
     )
     if drafts is not None:
         drafts[artifact.output] = render(body)
@@ -1594,7 +1612,7 @@ def _reconcile_upstream_design(
         return skip(f"Could not read requirement documents: {exc}")
 
     def body(text: str) -> str:
-        return without_behavior_contract(parse_frontmatter(text).body).strip()
+        return strip_behavior_anchors(without_behavior_contract(parse_frontmatter(text).body)).strip()
 
     def context(outputs: set[str]) -> tuple[WaveArtifact, ...]:
         return tuple(by_output[output] for output in sorted(outputs, key=rank.__getitem__))
@@ -1779,17 +1797,100 @@ def design_reconciliation_notice(project_root: Path) -> str | None:
     return notice
 
 
+def _behavior_case_catalog(
+    project_root: Path, artifact: WaveArtifact, artifacts: list[WaveArtifact], *,
+    drafts: dict[str, str | None] | None = None, include_legacy: bool = False,
+) -> list[dict[str, Any]]:
+    dependencies = {item.node_id: [edge["id"] for edge in item.depends_on] for item in artifacts}
+    drafts = drafts if drafts is not None else {}
+    catalog: list[dict[str, Any]] = []
+    for item in artifacts:
+        if item.node_id == artifact.node_id or not is_behavior_owner_document(item.output):
+            continue
+        reachable = _depends_on(artifact.node_id, item.node_id, dependencies)
+        if not (reachable or (include_legacy and set(item.modules).intersection(artifact.modules))):
+            continue
+        try:
+            if item.output in drafts:
+                content = drafts[item.output]
+            else:
+                peer = resolve_project_path(project_root, item.output)
+                content = peer.read_text(encoding="utf-8") if peer is not None and peer.is_file() else None
+            contract = parse_behavior_contract(content, item.output) if content is not None else None
+        except (OSError, ValueError):
+            continue  # Stale peer evidence is reported by the project check.
+        if contract is None:
+            continue
+        cases = []
+        for case in contract.cases:
+            if not isinstance(case, BehaviorCase) or case.spec not in contract.owns:
+                continue
+            entry = {
+                "spec": case.spec, "surface": case.key[0], "input_json": case.key[1],
+                "conditions_json": case.key[2], "outcome": case.outcome,
+            }
+            if reachable and case.case_id is not None:
+                entry["case_ref"] = f"{case.spec}#{case.case_id}"
+            elif not include_legacy:
+                continue
+            cases.append(entry)
+        if cases:
+            catalog.append({"document": item.output, "cases": cases})
+    return catalog
+
+
+def _insert_extracted_anchors(source: str, placements: Any) -> str:
+    """Insert tags at AI-selected lines in the original, without copying any prose."""
+    if not isinstance(placements, dict) or placements.keys() != {"anchors"} or not isinstance(placements["anchors"], dict):
+        raise ValueError("expected an anchors mapping after the behavior block")
+    prose = dict(behavior_prose_lines(source))
+    lines = source.splitlines(keepends=True)
+    insertions: dict[int, dict[int, list[str]]] = {}
+    for anchor, position in placements["anchors"].items():
+        if not isinstance(anchor, str) or not BEHAVIOR_ANCHOR_ID.fullmatch(anchor):
+            raise ValueError(f"invalid behavior anchor id {anchor!r}")
+        if (isinstance(position, list) and len(position) == 2
+                and all(type(value) is int for value in position)):
+            number, cell = position
+        elif type(position) is int:
+            number, cell = position, None
+        else:
+            raise ValueError(f"{anchor}: expected a line number or [line, cell]")
+        line = prose.get(number, "")
+        if not line.strip() or re.match(r"^\s*#", line):
+            raise ValueError(f"{anchor}: line {number} must contain supporting prose outside headings and code fences")
+        if line.lstrip().startswith("|"):
+            delimiters = list(re.finditer(r"(?<!\\)\|", line))
+            if cell is None or not 2 <= cell <= len(delimiters):
+                raise ValueError(f"{anchor}: choose a prose cell after the first column on line {number}")
+            start = delimiters[cell - 1].end()
+            end = delimiters[cell].start() if cell < len(delimiters) else len(line)
+            if not line[start:end].strip():
+                raise ValueError(f"{anchor}: cell {cell} on line {number} has no supporting prose")
+            offset = end - len(line[start:end].lstrip())
+        else:
+            if cell is not None:
+                raise ValueError(f"{anchor}: line {number} is not a table row")
+            prefix = re.match(r"^[ \t]*(?:>[ \t]*)*(?:(?:[-+*]|\d+[.)])[ \t]+)?", line)
+            assert prefix is not None
+            offset = prefix.end()
+        insertions.setdefault(number, {}).setdefault(offset, []).append(f'<a id="{anchor}"></a>')
+    for number, offsets in insertions.items():
+        line = lines[number - 1]
+        for offset, tags in sorted(offsets.items(), reverse=True):
+            line = line[:offset] + "".join(tags) + line[offset:]
+        lines[number - 1] = line
+    return "".join(lines)
+
+
 def reconcile_design_artifact(
     project_root: Path, node_id: str, *, ai_command: str | None = None, force: bool = False,
     feedback: str | None = None,
 ) -> Path:
-    """Extract quote-backed declarations from ONE existing document without rewriting it."""
+    """Attach declarations and anchors to one existing document."""
     config = _load_project_config(project_root)
-    artifacts = [
-        item for item in _load_wave_artifacts(config, include_behavior_ownership=True)
-        if is_behavior_document(item.output)
-    ]
-    matches = [item for item in artifacts if item.node_id == node_id]
+    artifacts = _load_wave_artifacts(config, include_behavior_ownership=True)
+    matches = [item for item in artifacts if item.node_id == node_id and is_behavior_document(item.output)]
     if len(matches) != 1:
         raise ValueError(f"expected one planned design or test document for {node_id!r}")
     artifact = matches[0]
@@ -1799,34 +1900,10 @@ def reconcile_design_artifact(
     original = path.read_bytes().decode("utf-8")
     source = without_behavior_contract(original)
     if source != original and not force:
-        raise ValueError(f"{artifact.output}: declarations already exist. Use --force to refresh just the block.")
-
-    # Read the neighbor declarations, not their full prose. They let the model
-    # map different spellings to the same owner/surface and align concrete cases.
-    neighbors = {entry["id"] for entry in artifact.depends_on}
-    catalog: list[dict[str, Any]] = []
-    for item in artifacts:
-        if item.node_id == node_id or (
-            item.node_id not in neighbors and not set(item.modules).intersection(artifact.modules)
-        ):
-            continue
-        peer = resolve_project_path(project_root, item.output)
-        if peer is None or not peer.is_file():
-            continue
-        try:
-            contract = parse_behavior_contract(peer.read_text(encoding="utf-8"), item.output)
-        except ValueError:
-            continue  # Stale peer evidence is reported by the project check.
-        if contract is not None:
-            catalog.append({
-                "document": item.output,
-                "owns": list(contract.owns),
-                "cases": [
-                    {"spec": case.spec, "surface": case.key[0], "input_json": case.key[1],
-                     "conditions_json": case.key[2], "outcome": case.outcome}
-                    for case in contract.cases
-                ],
-            })
+        raise ValueError(f"{artifact.output}: declarations already exist. Use --force to refresh the block and its anchors.")
+    plain_source = strip_behavior_anchors(source) if source != original else source
+    numbered = "\n".join(f"{number}: {line}" for number, line in enumerate(plain_source.splitlines(), 1))
+    catalog = _behavior_case_catalog(project_root, artifact, artifacts, include_legacy=True)
 
     if not is_behavior_owner_document(artifact.output):
         ownership = "Emit owns: {}. This document applies or tests upstream specifications. VB ids are separate."
@@ -1840,10 +1917,15 @@ def reconcile_design_artifact(
         f"{ownership}\n"
         "Keep the existing text as evidence. An opposing assertion in this document "
         "must be preserved even if a neighboring document says otherwise. "
-        "Return only one codd-behavior fenced block, without editing the document.\n\n"
+        "Return one codd-behavior fenced block followed by an unfenced YAML mapping named anchors. "
+        "For each local anchor id, give its supporting line number from the numbered source. "
+        "For a table use [line, cell] with a 1-based cell number after the first column. "
+        "For example, anchors: {b-spec-id: 7, b-c1: [12, 3]}. Use anchors: {} when empty. "
+        "CoDD will insert the tags. Do not return any of the existing text or propose edits.\n\n"
         f"Prioritize these review questions before selecting other boundary cases:\n{feedback or '(none)'}\n\n"
         f"Existing neighbor declarations:\n{yaml.safe_dump(catalog, allow_unicode=True)}\n"
-        f"--- BEGIN SOURCE {artifact.output} ---\n{source}\n--- END SOURCE ---\n"
+        f"--- BEGIN SOURCE {artifact.output} ---\n{plain_source}\n--- END SOURCE ---\n\n"
+        f"Numbered source for anchor placement:\n{numbered}\n"
     )
     command = _resolve_ai_command(config, ai_command, command_name="generate")
     newline = "\r\n" if "\r\n" in source else "\n"
@@ -1852,20 +1934,35 @@ def reconcile_design_artifact(
     retries = _body_max_retries(config)
     operation_flow_owner_elsewhere = has_other_operation_flow_owner(config, artifact.output)
     for attempt in range(retries + 1):
-        block = _invoke_ai_command(command, prompt).strip()
+        response = _invoke_ai_command(command, prompt).strip()
         try:
-            if not re.fullmatch(r"```codd-behavior[ \t]*\n(?:(?!^```)[\s\S])*\n```", block, flags=re.MULTILINE):
+            blocks = _contract_blocks(response)
+            if len(blocks) != 1 or blocks[0][0] != 0:
                 raise ValueError(f"{artifact.output}: expected one fenced codd-behavior block from AI")
-            updated = f"{source}{separator}{block.replace(chr(10), newline)}{newline}"
+            _, last = blocks[0]
+            lines = response.splitlines()
+            block = newline.join(lines[:last + 1]) + newline
+            if last == len(lines) - 1:
+                # Keep accepting the historical block-only extraction response.
+                updated = f"{source}{separator}{block}"
+            else:
+                placements = yaml.load("\n".join(lines[last + 1:]), Loader=StrictDesignLoader)
+                anchored = _insert_extracted_anchors(plain_source, placements)
+                if anchored.endswith(("\n", "\r")) and _contract_blocks(anchored + block):
+                    updated = anchored + block
+                else:
+                    body = parse_frontmatter(anchored).body
+                    start = len(anchored) - len(body)
+                    updated = anchored[:start] + block + body
             validate_document_role(
                 artifact, updated, required=True,
                 operation_flow_owner_elsewhere=operation_flow_owner_elsewhere,
             )
             break
-        except ValueError as exc:
+        except (ValueError, yaml.YAMLError) as exc:
             if attempt == retries:
-                raise
-            prompt = f"{base_prompt}\nPrevious extraction rejected: {exc}\nReturn only the corrected codd-behavior block.\n"
+                raise ValueError(str(exc)) from exc
+            prompt = f"{base_prompt}\nPrevious extraction rejected: {exc}\nCorrect the block and anchor placements.\n"
     if path.read_bytes().decode("utf-8") != original:
         raise ValueError(f"{artifact.output}: document changed during extraction; run again")
     protect_requirement_appendix(project_root, [path])
@@ -2363,6 +2460,7 @@ def _generate_document_body(
     operation_flow_owner_elsewhere: bool = False,
     contract_is_required: Callable[[], bool] | None = None,
     test_environment_guidance: tuple[str, ...] = (),
+    behavior_retry_feedback: Callable[[], str] | None = None,
 ) -> str:
     """Generate one document body with a bounded validation-feedback retry loop.
 
@@ -2377,15 +2475,16 @@ def _generate_document_body(
     last_error: ValueError | None = None
     retry_limit = max(0, max_retries)
     for attempt in range(retry_limit + 1):
+        required_contract = contract_is_required() if contract_is_required else False
         prompt = _build_generation_prompt(
             artifact, dependency_documents, conventions,
             feedback=current_feedback, capabilities=capabilities,
             project_language=project_language,
             layout_placement=layout_placement,
-            behavior_contract=behavior_contract,
+            behavior_contract=behavior_contract or required_contract,
             operation_flow_owner_elsewhere=operation_flow_owner_elsewhere,
             # A declaration in a generated body can make subsequent attempts strict.
-            strict_operation_flow=contract_is_required() if contract_is_required else False,
+            strict_operation_flow=required_contract,
             test_environment_guidance=test_environment_guidance,
         )
         prompt = _inject_project_context(prompt, project_root)
@@ -2410,6 +2509,10 @@ def _generate_document_body(
                 raise
             last_error = exc
             current_feedback = _combine_retry_feedback(feedback, exc)
+            if behavior_retry_feedback and (behavior_contract or (contract_is_required and contract_is_required())):
+                available = behavior_retry_feedback()
+                if available and available not in current_feedback:
+                    current_feedback += f"\n{available}"
     assert last_error is not None
     raise last_error
 
@@ -2597,7 +2700,10 @@ def _build_generation_prompt(
     elif doc_type == "design" and not reference_operation_flow:
         operation_model = build_operational_behavior_model_block(capabilities)
     lines.extend(operation_model)
-    dependency_texts = [(document, design_reader_text(document.content)) for document in dependency_documents]
+    dependency_texts = [
+        (document, design_reader_text(document.content, preserve_behavior_anchors=True))
+        for document in dependency_documents
+    ]
     # A dependency can name the field even when the model block is absent.
     if strict_operation_flow and (
         any("`ui_pattern`" in line for line in operation_model)
@@ -3106,6 +3212,7 @@ def _normalize_section_headings(body: str) -> str:
 
 
 def _validate_generated_body(title: str, body: str, *, output_path: str | None = None) -> None:
+    body = strip_behavior_anchors(body)
     if not SECTION_HEADING_RE.search(body):
         raise ValueError(f"AI command returned unstructured summary for {title!r}; missing section headings")
 

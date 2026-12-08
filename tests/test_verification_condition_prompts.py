@@ -62,7 +62,7 @@ def test_design_generation_prompt_traces_verification_conditions():
     _assert_verification_guidance(prompt)
     assert boundary in prompt
     assert "enumerate ALL verifiable behaviors from the dependency design documents" in prompt
-    assert "Copy the owner's exact spec id, surface name, input and conditions" in prompt
+    assert "copy only the exact case_ref (owner's spec and case id joined with #) and state this document's own outcome" in prompt
 
 
 def test_design_reconciliation_prompt_traces_verification_conditions(tmp_path, monkeypatch):

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field, replace
+from itertools import chain
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -21,23 +22,34 @@ if TYPE_CHECKING:
 
 CONTRACT_FENCE = re.compile(r"(?m)^[ \t]*```codd-behavior[ \t]*$")
 MARKDOWN_FENCE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+_ID = r"[A-Za-z0-9][A-Za-z0-9_-]*"
+BEHAVIOR_ANCHOR_ID = re.compile(rf"b-{_ID}")
+_ANCHOR_TOKEN = re.compile(
+    rf'(?P<ticks>`+)[^`].*?(?<!`)(?P=ticks)(?!`)|<!--.*?(?:-->|$)|'
+    rf'(?<!\\)<a id="(?P<anchor>{BEHAVIOR_ANCHOR_ID.pattern})"></a>'
+)
+_CASE_REFERENCE = re.compile(rf"({_ID})#({BEHAVIOR_ANCHOR_ID.pattern})")
 CONTRACT_GUIDANCE = """Behavior ownership and concrete examples:
 - For specifications shared across documents, use stable ids and one design owner per specification. Other documents cite that owner and describe its application, integration, or test evidence. Test documents can own VB ids, not the system behavior.
 - Under an existing section, emit exactly one fenced `codd-behavior` block with this YAML shape:
-  owns: {spec-id: "verbatim passage where this document defines the decision"}
+  owns: [spec-id]
   cases:
-    - spec: spec-id
+    - id: b-c1
+      spec: spec-id
       surface: "the public command, API, or operation, without arguments"
       input: ["one concrete argument"]
       conditions: {actor: "example actor", state: "example state"}
       outcome: accept
-      quote: "verbatim passage stating the case and its expected outcome in this document"
+    - id: b-r1
+      case_ref: "other-spec#b-c2"
+      outcome: reject
   unresolved:
     - documents: ["docs/design/first.md", "docs/design/second.md"]
-      quote: "verbatim passage reporting an unresolved disagreement about behavior"
-- Record concrete accept/reject boundary cases whose classification matters across documents. Copy the owner's exact spec id, surface name, input and conditions for the same case. Always use a list for input, including [] for no arguments. Include every distinguishing condition, and use {} only for unconditional examples. Use JSON-compatible YAML types and quote strings. Do not repeat the entire design or test matrix.
-- Quote the shortest clear support from this document outside the block. A general rule may support a concrete comparison if its application to that input and conditions is explicit and unambiguous. Do not guess. References that merely report another document's decision as disputed or historical are not this document's assertions.
-- Before choosing examples, inspect all notes about a reported disagreement, open design decision, or a hold pending design reconciliation. Record every such unresolved disagreement between design documents in unresolved, even if one side seems preferable or the example cannot yet be normalized. Give the actual two document paths and quote the local passage that reports the disagreement. Omit resolved history and hypothetical future disagreements. Use unresolved: [] if there are no such disagreements.
+      id: b-u1
+- Place one HTML anchor at the start of the supporting sentence in the body: <a id="b-spec-id"></a> for an owned specification, or <a id="b-c1"></a>, <a id="b-r1"></a>, or <a id="b-u1"></a> for the corresponding id above. Keep anchors outside headings, ID cells, and code fences. In a table, put the anchor in the cell with the supporting prose. Use short, distinct ids within this document (ASCII letters, digits, hyphens and underscores after b-). Preserve existing owned case ids for the same cases when revising a document.
+- For your own concrete accept/reject boundaries, use a list for input (including []) and include every distinguishing condition ({} for unconditional examples). Use JSON-compatible YAML types and quote strings. Do not repeat the entire design or test matrix.
+- For a case owned elsewhere, copy only the exact case_ref (owner's spec and case id joined with #) and state this document's own outcome. If there is no matching owned case to reference, omit the case declaration. Never invent a reference or copy the owner's input, conditions, or operation. A general rule may support a case if its application is explicit and unambiguous. Do not guess or count disputed or historical decisions as local assertions.
+- Record every unresolved disagreement between design documents, even if one side seems preferable or the case cannot yet be normalized. Give the actual document paths and anchor the local passage reporting the disagreement. Omit resolved history and hypothetical future disagreements. Use unresolved: [] when there are none.
 - Use owns: {} or cases: [] where genuinely empty. Do not omit the block. Do not make up decisions or use the block to paper over a conflict in the source text."""
 
 
@@ -49,6 +61,7 @@ class BehaviorCase:
     path: str
     location: str
     quote: str
+    case_id: str | None = None
 
     @property
     def comparison_key(self) -> tuple[str, str, str]:
@@ -64,10 +77,23 @@ class BehaviorCase:
         return f"{names} with input {sample} and conditions {conditions}"
 
 
+@dataclass(frozen=True)
+class BehaviorReference:
+    spec: str
+    target_id: str
+    outcome: str
+    path: str
+    location: str
+    quote: str
+
+    def describe(self) -> str:
+        return f"{self.spec}#{self.target_id}"
+
+
 @dataclass
 class BehaviorContract:
     owns: dict[str, str] = field(default_factory=dict)
-    cases: list[BehaviorCase] = field(default_factory=list)
+    cases: list[BehaviorCase | BehaviorReference] = field(default_factory=list)
     operations: dict[str, str] = field(default_factory=dict)
     unresolved: list[tuple[str, tuple[str, ...], str]] = field(default_factory=list)
 
@@ -275,8 +301,59 @@ def _exact_value(value: Any) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False)
 
 
+def strip_behavior_anchors(text: str) -> str:
+    """Read Markdown without the invisible markers used by behavior declarations."""
+    if '<a id="b-' not in text:
+        return text
+    lines = text.splitlines(keepends=True)
+    for number, _ in behavior_prose_lines(text):
+        lines[number - 1] = _ANCHOR_TOKEN.sub(
+            lambda match: "" if match["anchor"] else match[0], lines[number - 1],
+        )
+    return "".join(lines)
+
+
+def behavior_prose_lines(text: str) -> Iterator[tuple[int, str]]:
+    """Yield body lines with their document line numbers, outside fenced code."""
+    from codd.frontmatter import parse_frontmatter
+
+    body = parse_frontmatter(text).body
+    offset = len(text.splitlines()) - len(body.splitlines())
+    opened = None
+    for number, line in enumerate(body.splitlines(), offset + 1):
+        fence = MARKDOWN_FENCE.fullmatch(line)
+        if fence:
+            marker, tail = fence.groups()
+            if opened is None:
+                opened = marker
+            elif marker.startswith(opened) and not tail.strip():
+                opened = None
+        elif opened is None:
+            yield number, line
+
+
+_PARAGRAPH_START = re.compile(r"^\s*(?:#{1,6}\s|\||(?:[-+*]|\d+[.)])\s|>)")
+
+
+def _anchor_paragraph(prose: dict[int, str], number: int) -> str:
+    def line(index: int) -> str:
+        return strip_behavior_anchors(prose.get(index, "")).strip()
+
+    if line(number).startswith("|"):
+        return line(number)
+    start = end = number
+    while line(start - 1) and not _PARAGRAPH_START.match(line(start)):
+        if line(start - 1).startswith(("#", "|")):
+            break
+        start -= 1
+    while line(end + 1) and not _PARAGRAPH_START.match(line(end + 1)):
+        end += 1
+    return "\n".join(line(index) for index in range(start, end + 1))
+
+
 def parse_behavior_contract(text: str, path: str) -> BehaviorContract | None:
-    text = design_reader_text(text)
+    original = text
+    text = design_reader_text(text, preserve_behavior_anchors=True)
     try:
         blocks = _contract_blocks(text)
     except ValueError as exc:
@@ -287,29 +364,76 @@ def parse_behavior_contract(text: str, path: str) -> BehaviorContract | None:
         raise ValueError(f"{path}:{blocks[1][0] + 1}: only one codd-behavior block is allowed")
     first, last = blocks[0]
     lines = text.splitlines()
-    source = "\n".join([*lines[:first], *([""] * (last - first + 1)), *lines[last + 1:]])
+    block_line = first + 1
+    raw_source = "\n".join([*lines[:first], *([""] * (last - first + 1)), *lines[last + 1:]])
+    source = strip_behavior_anchors(raw_source)
 
-    def location(quote: Any) -> str:
+    def quoted_location(quote: Any) -> str:
         quote = _string(quote, "quote")
-        index = source.find(quote)
+        evidence = source if quote in source else raw_source
+        index = evidence.find(quote)
         if index < 0:
             raise ValueError(f"quote is absent from document text outside the block: {quote!r}")
-        return f"{path}:{source.count(chr(10), 0, index) + 1}"
+        return f"{path}:{evidence.count(chr(10), 0, index) + 1}"
+
+    prose: dict[int, str] = {}
+    anchors: dict[str, list[int]] = {}
+    used: set[str] = set()
+    anchor_errors: list[str] = []
+
+    def anchored_evidence(value: Any) -> tuple[str, str]:
+        nonlocal block_line
+        if not used:
+            # Legacy quotations can match the compatibility mirror, but an
+            # anchor must identify a physical line in the Markdown file.
+            block_line = first + 1 + len(original.splitlines()) - len(lines)
+            prose.update(behavior_prose_lines(original))
+            for number, line in prose.items():
+                for match in _ANCHOR_TOKEN.finditer(line):
+                    if match["anchor"]:
+                        anchors.setdefault(match["anchor"], []).append(number)
+        anchor = _string(value, "id")
+        if not BEHAVIOR_ANCHOR_ID.fullmatch(anchor):
+            raise ValueError(f"invalid behavior anchor id {anchor!r}; use b- followed by letters, digits, hyphens or underscores")
+        if anchor in used:
+            anchor_errors.append(f"duplicate declaration id {anchor!r}")
+        used.add(anchor)
+        locations = anchors.get(anchor, [])
+        if len(locations) != 1:
+            detail = ", ".join(f"{path}:{line}" for line in locations) or "none"
+            anchor_errors.append(f'anchor <a id="{anchor}"></a> must occur once in the body; found {len(locations)} ({detail})')
+            return f"{path}:{block_line}", ""
+        number = locations[0]
+        return f"{path}:{number}", _anchor_paragraph(prose, number)
 
     try:
         data = yaml.load("\n".join(lines[first + 1:last]), Loader=StrictDesignLoader)
         if not isinstance(data, dict) or set(data) - {"owns", "cases", "unresolved"} or not {"owns", "cases"} <= data.keys():
             raise ValueError("codd-behavior requires 'owns' and 'cases', with optional 'unresolved'")
-        if not isinstance(data["owns"], dict) or not isinstance(data["cases"], list):
-            raise ValueError("owns must be a mapping and cases must be a list")
-        contract = BehaviorContract(
-            owns={_string(spec, "spec"): location(quote) for spec, quote in data["owns"].items()},
-        )
+        ownership = data["owns"]
+        if not isinstance(ownership, (dict, list)) or not isinstance(data["cases"], list):
+            raise ValueError("owns must be a list of specification ids or a legacy mapping, and cases must be a list")
+        contract = BehaviorContract()
+        if isinstance(ownership, dict):
+            contract.owns = {_string(spec, "spec"): quoted_location(quote) for spec, quote in ownership.items()}
+        else:
+            for value in ownership:
+                spec = _string(value, "spec")
+                contract.owns[spec], _ = anchored_evidence(f"b-{spec}")
         for case in data["cases"]:
-            if not isinstance(case, dict) or set(case) != {
-                "spec", "surface", "input", "conditions", "outcome", "quote",
-            }:
-                raise ValueError("each case requires spec, surface, input, conditions, outcome and quote")
+            fields = set(case) if isinstance(case, dict) else set()
+            if fields == {"id", "case_ref", "outcome"}:
+                ref = _CASE_REFERENCE.fullmatch(_string(case["case_ref"], "case_ref"))
+                if not ref:
+                    raise ValueError(f"invalid case_ref {case['case_ref']!r}; use spec-id#b-case-id")
+                if case["outcome"] not in ("accept", "reject"):
+                    raise ValueError("outcome must be accept or reject")
+                location, passage = anchored_evidence(case["id"])
+                contract.cases.append(BehaviorReference(*ref.groups(), case["outcome"], path, location, passage))
+                continue
+            core = {"spec", "surface", "input", "conditions", "outcome"}
+            if fields not in (core | {"id"}, core | {"quote"}):
+                raise ValueError("each case requires id, case_ref and outcome, or spec, surface, input, conditions, outcome and id (legacy: quote)")
             if case["outcome"] not in ("accept", "reject") or not isinstance(case["conditions"], dict):
                 raise ValueError("outcome must be accept or reject and conditions must be a mapping")
             surface = _string(case["surface"], "surface")
@@ -318,30 +442,46 @@ def parse_behavior_contract(text: str, path: str) -> BehaviorContract | None:
                     f"input must be a list for {surface!r} with input {case['input']!r} "
                     f"and conditions {_exact_value(case['conditions'])}"
                 )
+            spec = _string(case["spec"], "spec")
+            case_id = case.get("id")
+            if "id" in case:
+                if spec not in contract.owns:
+                    raise ValueError(f"case id {case_id!r} requires a locally owned spec; use case_ref for {spec!r}")
+                location, passage = anchored_evidence(case_id)
+            else:
+                passage = case["quote"]
+                location = quoted_location(passage)
             contract.cases.append(BehaviorCase(
-                spec=_string(case["spec"], "spec"),
+                spec=spec,
                 key=(surface, _exact_value(case["input"]), _exact_value(case["conditions"])),
                 outcome=case["outcome"],
                 path=path,
-                location=location(case["quote"]),
-                quote=case["quote"],
+                location=location,
+                quote=passage,
+                case_id=case_id,
             ))
         unresolved = data.get("unresolved", [])
         if not isinstance(unresolved, list):
             raise ValueError("unresolved must be a list")
         for dispute in unresolved:
-            if not isinstance(dispute, dict) or set(dispute) != {"documents", "quote"}:
-                raise ValueError("each unresolved dispute requires documents and quote")
+            if not isinstance(dispute, dict) or set(dispute) not in ({"documents", "id"}, {"documents", "quote"}):
+                raise ValueError("each unresolved dispute requires documents and id (legacy: quote)")
             documents = dispute["documents"]
             if not isinstance(documents, list) or any(not isinstance(doc, str) for doc in documents):
                 raise ValueError("unresolved documents must be a list of wave output paths")
             if len(set(documents)) < 2 or any(not is_behavior_document(doc) for doc in documents):
                 raise ValueError("unresolved disputes require at least two distinct design document paths")
-            quote = dispute["quote"]
-            contract.unresolved.append((location(quote), tuple(documents), quote))
+            if "id" in dispute:
+                location, passage = anchored_evidence(dispute["id"])
+            else:
+                passage = dispute["quote"]
+                location = quoted_location(passage)
+            contract.unresolved.append((location, tuple(documents), passage))
+        if anchor_errors:
+            raise ValueError("; ".join(anchor_errors))
         return contract
     except (ValueError, TypeError, yaml.YAMLError, RecursionError) as exc:
-        raise ValueError(f"{path}:{first + 1}: invalid codd-behavior block: {exc}") from exc
+        raise ValueError(f"{path}:{block_line}: invalid codd-behavior block: {exc}") from exc
 
 
 def without_behavior_contract(text: str) -> str:
@@ -483,6 +623,9 @@ def enforce_design_consistency(
     owners: dict[str, dict[str, str]] = {}
     operations: dict[str, str] = {}
     cases: dict[tuple[str, str, str], list[BehaviorCase]] = {}
+    declarations: list[BehaviorCase | BehaviorReference] = []
+    owned_cases: dict[tuple[str, str], BehaviorCase] = {}
+    validated: set[str] = set()
     output_paths = {artifact.output for artifact in artifacts}
     operation_flow_owners = _operation_flow_owner_paths(config)
     for artifact, content in documents:
@@ -504,6 +647,7 @@ def enforce_design_consistency(
             continue
         if contract is None:
             continue
+        validated.add(artifact.output)
         for spec, location in contract.owns.items():
             owners.setdefault(spec, {})[artifact.output] = location
         if artifact.owns_operation_flow is True:
@@ -511,8 +655,10 @@ def enforce_design_consistency(
                 previous = operations.setdefault(operation, location)
                 if previous != location and (not candidate_path or candidate_path in {previous, location}):
                     errors.append(f"{previous} and {location}: both own operation_flow id {operation!r}")
+        declarations.extend(contract.cases)
         for case in contract.cases:
-            cases.setdefault(case.comparison_key, []).append(case)
+            if isinstance(case, BehaviorCase) and case.case_id is not None:
+                owned_cases.setdefault((case.spec, case.case_id), case)
         for location, paths, quote in contract.unresolved:
             if candidate_path and artifact.output != candidate_path:
                 continue
@@ -522,6 +668,37 @@ def enforce_design_consistency(
             else:
                 errors.append(f"{location}: unresolved disagreement between {' and '.join(paths)}:\n    {quote}")
                 disagreements.append(DesignDisagreement(artifact.output, paths, quote))
+
+    planned_owners = _planned_spec_owners(wave_artifacts)
+    pending_outputs = {
+        artifact.output for artifact, content in documents
+        if (not complete and artifact.output not in validated) or (allow_missing and content is None)
+    }
+    pending_references: list[BehaviorReference] = []
+    reference_errors: list[str] = []
+    for declaration in declarations:
+        case = declaration
+        if isinstance(declaration, BehaviorReference):
+            owner = owned_cases.get((declaration.spec, declaration.target_id))
+            sources = planned_owners.get(declaration.spec, set())
+            declared = owners.get(declaration.spec, {})
+            if owner is None and not declared and len(sources) == 1 and sources <= pending_outputs:
+                pending_references.append(declaration)
+                continue
+            if owner is None or declaration.path == owner.path:
+                if not candidate_path or candidate_path in ({declaration.path} | sources | set(declared)):
+                    message = (
+                        f"{declaration.location}: case_ref {declaration.describe()!r} "
+                        "must name an existing case in another document that owns the specification"
+                    )
+                    (reference_errors if declaration.path == candidate_path else errors).append(message)
+                continue
+            case = replace(
+                owner, path=declaration.path, location=declaration.location,
+                outcome=declaration.outcome, quote=declaration.quote, case_id=None,
+            )
+        cases.setdefault(case.comparison_key, []).append(case)
+
     for spec, claims in owners.items():
         if len(claims) > 1 and (not candidate_path or candidate_path in claims):
             one = candidate_path or next(iter(claims))
@@ -589,14 +766,15 @@ def enforce_design_consistency(
     repair_feedback: dict[str, str] = {}
     if (complete or candidate_path) and not design_consistency_disabled(config):
         dependency_details, repair_feedback = _check_case_dependencies(
-            wave_artifacts, owners,
-            (case for claims in cases.values() for case in claims if not candidate_path or case.path == candidate_path),
+            wave_artifacts, owners, planned_owners,
+            (case for case in chain(chain.from_iterable(cases.values()), pending_references)
+             if not candidate_path or case.path == candidate_path),
             candidate=candidate_path is not None,
             required=consistency_required(config),
         )
-    if errors or dependency_details:
+    if errors or reference_errors or dependency_details:
         raise DesignConsistencyError(
-            errors + (list(repair_feedback.values()) if candidate_path else dependency_details),
+            errors + reference_errors + (list(repair_feedback.values()) if candidate_path else dependency_details),
             retry_candidate=retry_candidate,
             dependency_repairs=repair_feedback if complete and not errors else None,
             disagreements=disagreements,
@@ -615,24 +793,30 @@ _DEPENDENCY_REWRITE_GUIDANCE = (
     "The wave_config is fixed for this rewrite. For each issue below, remove the case and its local outcome "
     "assertion and cite the owner for the decision. Keep cases supported by existing dependencies or this "
     "document's own specifications. Keep the codd-behavior block, using cases: [] if no cases remain. "
-    "Preserve any unresolved disagreements."
+    "Use only owned case ids reachable through the existing dependencies; omit a declaration when there is "
+    "no matching owned case. Remove the anchor of any removed declaration and preserve unresolved disagreements."
 )
+
+
+def _planned_spec_owners(artifacts: list[WaveArtifact]) -> dict[str, set[str]]:
+    owners: dict[str, set[str]] = {}
+    for artifact in artifacts:
+        if is_behavior_owner_document(artifact.output):
+            for spec in artifact.behavior_owners or ():
+                owners.setdefault(spec, set()).add(artifact.output)
+    return owners
 
 
 def _check_case_dependencies(
     artifacts: list[WaveArtifact],
     owners: dict[str, dict[str, str]],
-    cases: Iterator[BehaviorCase],
+    planned_owners: dict[str, set[str]],
+    cases: Iterable[BehaviorCase | BehaviorReference],
     *,
     candidate: bool,
     required: bool,
 ) -> tuple[list[str], dict[str, str]]:
     """Find consumers that cannot reach the owner through the planned dependencies."""
-    planned_owners: dict[str, set[str]] = {}
-    for artifact in artifacts:
-        if is_behavior_owner_document(artifact.output):
-            for spec in artifact.behavior_owners or ():
-                planned_owners.setdefault(spec, set()).add(artifact.output)
     dependencies = {artifact.node_id: [entry["id"] for entry in artifact.depends_on] for artifact in artifacts}
     nodes = {artifact.output: artifact.node_id for artifact in artifacts}
     details = []

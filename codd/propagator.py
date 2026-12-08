@@ -13,6 +13,7 @@ from typing import Any
 
 from codd._git_helper import _diff_files, _resolve_base_ref
 from codd.config import find_codd_dir, load_project_config
+from codd.design_consistency import has_behavior_contract, strip_behavior_anchors
 from codd.path_safety import resolve_project_path
 from codd.coherence_engine import DriftEvent, EventBus, Orchestrator, use_coherence_bus
 from codd.confidence import classify_band as _confidence_classify_band
@@ -1033,7 +1034,7 @@ def _clean_yaml_value(value: str) -> str:
 
 
 def _parse_markdown_token_row(line: str) -> tuple[str, str] | None:
-    stripped = line.strip()
+    stripped = strip_behavior_anchors(line).strip()
     if not stripped.startswith("|") or stripped.count("|") < 3:
         return None
     cells = [cell.strip() for cell in stripped.strip("|").split("|")]
@@ -1842,6 +1843,12 @@ def _build_update_prompt(
         "--- END CODE DIFF ---",
         "",
     ]
+
+    if has_behavior_contract(current_content):
+        lines.append(
+            "Keep unaffected behavior declarations and anchors. When changing a declared case, keep its "
+            "supporting sentence and local outcome aligned. Preserve owner case ids for unchanged cases."
+        )
 
     if feedback:
         lines.extend([

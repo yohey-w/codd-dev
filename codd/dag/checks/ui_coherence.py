@@ -10,6 +10,7 @@ from typing import Any, Mapping
 from codd.dag import DAG, Node
 from codd.dag.checks import DagCheck, register_dag_check
 from codd.dag.checks._one_to_many_detection import detect_one_to_many_relations
+from codd.design_consistency import strip_behavior_anchors
 from codd.path_safety import PathEscapeError, resolve_project_path
 from codd.requirements_meta import operation_flow_operations
 
@@ -320,7 +321,7 @@ def _prose_evidence_blocks(text: str) -> list[str]:
             blocks.append(" ".join(paragraph))
             paragraph.clear()
 
-    for raw_line in _without_frontmatter(text).splitlines():
+    for raw_line in strip_behavior_anchors(_without_frontmatter(text)).splitlines():
         line = raw_line.strip()
         if FENCE_RE.match(line):
             flush_paragraph()
