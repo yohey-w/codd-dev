@@ -51,6 +51,9 @@ anti-false-green coherence concern, never weakened silently or by default.
 from __future__ import annotations
 
 import ast
+import importlib
+import importlib.util
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
@@ -420,6 +423,23 @@ def _is_test_file(rel_test_path: str) -> bool:
     return name.startswith("test_") or name.endswith("_test.py")
 
 
+def _standard_library_provides(module: str | None, level: int, symbol: str) -> bool:
+    """Whether an absolute import is satisfied by the standard library.
+
+    Bare leaf keys let a helper such as ``helpers/http.py`` match ``from http
+    import HTTPStatus``. That import does not fail at collection, so it is not
+    a missing helper symbol.
+    """
+    if level or not module or module.partition(".")[0] not in sys.stdlib_module_names:
+        return False
+    try:
+        if hasattr(importlib.import_module(module), symbol):
+            return True
+        return importlib.util.find_spec(f"{module}.{symbol}") is not None
+    except Exception:
+        return False
+
+
 def _imports_from_intree(tree: ast.AST) -> list[tuple[str | None, int, list[str], int]]:
     """Collect ``from X import a, b`` sites: (module, level, names, lineno).
 
@@ -517,7 +537,10 @@ def check_test_import_coherence(
                 checked_imports += 1
                 if provided is _UNKNOWN:
                     continue  # undecidable target → conservatively do not flag
-                missing = [n for n in names if n not in provided]
+                missing = [
+                    n for n in names
+                    if n not in provided and not _standard_library_provides(module, level, n)
+                ]
                 for symbol in missing:
                     findings.append(
                         TestImportCoherenceFinding(
