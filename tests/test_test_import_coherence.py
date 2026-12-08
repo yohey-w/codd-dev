@@ -91,6 +91,22 @@ class TestCoherentPasses:
         result = _check(tmp_path)
         assert result.passed, result.summary()
 
+    def test_importing_a_module_from_its_package_is_coherent(self, tmp_path):
+        # ``from package import module`` loads the module file; the package need not re-export it.
+        _base(tmp_path)
+        helpers = tmp_path / "tests" / "e2e" / "helpers"
+        (helpers / "nested").mkdir(parents=True)
+        (tmp_path / "tests" / "e2e" / "__init__.py").write_text("")
+        (helpers / "__init__.py").write_text("from .support import server\n__all__ = ['server']\n")
+        (helpers / "support.py").write_text("def server():\n    return None\n")
+        (helpers / "nested" / "__init__.py").write_text("")
+        (tmp_path / "tests" / "e2e" / "test_y.py").write_text(
+            "from tests.e2e.helpers import nested, server, support\n\n\n"
+            "def test_a():\n    assert support.server() is server() is None and nested\n"
+        )
+        result = _check(tmp_path)
+        assert result.passed, result.summary()
+
     def test_aliased_reexport_is_provided(self, tmp_path):
         _base(tmp_path)
         helpers = tmp_path / "tests" / "helpers"
@@ -165,6 +181,30 @@ class TestIncoherentFails:
         msg = result.findings[0].message
         assert "combined_output" in msg and "helpers" in msg
         assert "test_x.py" in result.findings[0].path
+
+    def test_a_module_elsewhere_does_not_satisfy_a_package_import(self, tmp_path):
+        # Only a module inside the imported package counts; a same-named one elsewhere does not.
+        _base(tmp_path)
+        helpers = tmp_path / "tests" / "helpers"
+        helpers.mkdir()
+        (helpers / "__init__.py").write_text("def load():\n    return 1\n")
+        (tmp_path / "tests" / "support.py").write_text("def other():\n    return 2\n")
+        (tmp_path / "tests" / "test_y.py").write_text(
+            "from helpers import load, support\n\n\ndef test_a():\n    assert load() == 1\n"
+        )
+        result = _check(tmp_path)
+        assert not result.passed
+        assert _symbols(result) == ["support"]
+
+    def test_a_plain_module_has_no_submodules(self, tmp_path):
+        _base(tmp_path)
+        (tmp_path / "tests" / "helpers.py").write_text("def load():\n    return 1\n")
+        (tmp_path / "tests" / "test_y.py").write_text(
+            "from helpers import load, extra\n\n\ndef test_a():\n    assert load() == 1\n"
+        )
+        result = _check(tmp_path)
+        assert not result.passed
+        assert _symbols(result) == ["extra"]
 
     def test_helper_init_missing_reexport_fails(self, tmp_path):
         _base(tmp_path)
