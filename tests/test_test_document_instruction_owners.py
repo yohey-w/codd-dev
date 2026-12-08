@@ -75,8 +75,9 @@ def test_generate_acceptance_document_accepts_three_sections(tmp_path, monkeypat
     ("mode", "decomposition", "mapping_suffix"),
     [
         ("http", "Split E2E tests into non-overlapping behavioral domains. Each file owns exactly one domain.",
-         ", using pytest-convention Python filenames `test_<domain>.py` (NOT `.spec.ts`)."),
-        ("browser", "Split E2E tests into non-overlapping behavioral domains. Each file owns exactly one domain.", "."),
+         " under `tests/e2e/`, using pytest-convention Python filenames `test_<domain>.py` (NOT `.spec.ts`)."),
+        ("browser", "Split E2E tests into non-overlapping behavioral domains. Each file owns exactly one domain.",
+         " under `tests/e2e/`."),
         ("cli", "Split end-to-end CLI tests into non-overlapping behavioral domains "
          "(one command or coherent command-group per domain file).", "."),
         ("device", "Split on-device E2E tests into non-overlapping behavioral domains. Each file owns exactly one domain.", "."),
@@ -98,14 +99,8 @@ def test_e2e_file_mapping_belongs_to_test_strategy(mode, decomposition, mapping_
     if decomposition:
         expected.extend([
             f"- MECE domain decomposition: {decomposition}",
-            "- Output file mapping: Specify a table mapping each domain to its output file path "
-            f"under `tests/e2e/`{mapping_suffix}",
+            f"- Output file mapping: Specify a table mapping each domain to its output file path{mapping_suffix}",
         ])
-    if mode == "browser":
-        expected.append(
-            "- Output file naming: API integration tests → `tests/e2e/<domain>.spec.ts`, "
-            "browser tests → `tests/e2e/<domain>.browser.spec.ts`."
-        )
 
     strategy = generator._build_generation_prompt(STRATEGY, [], [], capabilities=capabilities)
     acceptance = generator._build_generation_prompt(ACCEPTANCE, [], [], capabilities=capabilities)

@@ -462,7 +462,7 @@ _WEB_E2E_DOMAIN_DECOMPOSITION = (
     "- MECE domain decomposition: Split E2E tests into non-overlapping behavioral domains. "
     "Each file owns exactly one domain."
 )
-_E2E_OUTPUT_FILE_MAPPING = "- Output file mapping: Specify a table mapping each domain to its output file path under `tests/e2e/`"
+_E2E_OUTPUT_FILE_MAPPING = "- Output file mapping: Specify a table mapping each domain to its output file path"
 
 
 def _python_http_e2e_doc_lines() -> list[str]:
@@ -587,7 +587,8 @@ def _build_test_doc_block(
         lines.extend(_python_http_e2e_doc_lines())
         file_layout = (
             _WEB_E2E_DOMAIN_DECOMPOSITION,
-            _E2E_OUTPUT_FILE_MAPPING + ", using pytest-convention Python filenames `test_<domain>.py` (NOT `.spec.ts`).",
+            _E2E_OUTPUT_FILE_MAPPING
+            + " under `tests/e2e/`, using pytest-convention Python filenames `test_<domain>.py` (NOT `.spec.ts`).",
         )
     elif modality == "browser":
         lines.extend(
@@ -615,9 +616,7 @@ def _build_test_doc_block(
         )
         file_layout = (
             _WEB_E2E_DOMAIN_DECOMPOSITION,
-            _E2E_OUTPUT_FILE_MAPPING + ".",
-            "- Output file naming: API integration tests → `tests/e2e/<domain>.spec.ts`, "
-            "browser tests → `tests/e2e/<domain>.browser.spec.ts`.",
+            _E2E_OUTPUT_FILE_MAPPING + " under `tests/e2e/`.",
         )
     elif modality == "cli":
         lines.extend(
