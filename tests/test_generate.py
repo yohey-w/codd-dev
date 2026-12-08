@@ -494,7 +494,7 @@ def test_unmanaged_generation_prompts_match_legacy_bytes(tmp_path, mock_ai_cli):
     assert [hashlib.sha256(prompt.encode("utf-8")).hexdigest() for prompt in prompts] == [
         "e3d31e09da3aca3b83717c25fdc0e248ce344557c9a06b9cdf650eeec447d5a5",
         "7cab6971bd23163534fc1ddb3abd3b38b9dad2159d36475af6a66842453ebb32",
-        "0b9516fa43b0f55c184535588a6fe13e07cf3c287d7a6270df09a982b229d4e1",
+        "5ef904f00c85d3184ab650e95162cd8e924cd15a1dde495dbc233ae3e0358a77",
         "218ef7a057dbc9c377e5e3f6484d5b033fab8a577ad2f5258c3d271b6e5614fc",
     ]
 
@@ -515,7 +515,7 @@ def test_explicitly_disabled_generation_prompts_match_legacy_bytes(tmp_path, moc
 
     # Matches d943740 with the W43 verification guidance added.
     assert hashlib.sha256(mock_ai_cli[2]["input"].encode("utf-8")).hexdigest() == (
-        "eebd22622ad213bd38b69eab2c22e9ddac118560f7844e68454b8432383e5a19"
+        "2c2bfae39e9c018b4fbb1eebd61ef0b966e7c9dee72c81569c99ac459d42a208"
     )
 
 
@@ -1284,7 +1284,7 @@ def test_render_document_strips_markdown_fences_from_test_code():
     assert "import" in result
 
 
-def test_render_document_lifts_operation_flow_yaml_block_into_frontmatter():
+def test_render_document_keeps_operation_flow_yaml_block_in_body():
     artifact = generator_module.WaveArtifact(
         wave=2,
         node_id="design:operations",
@@ -1315,10 +1315,9 @@ operation_flow:
     result = generator_module._render_document(artifact, [], [], body)
     frontmatter = yaml.safe_load(result.split("---", 2)[1])
 
-    operation = frontmatter["codd"]["operation_flow"]["operations"][0]
-    assert operation["id"] == "assign_item"
-    assert operation["actor"] == "operator"
-    assert operation["expected_outcomes"] == ["assignment persists"]
+    assert "operation_flow" not in frontmatter["codd"]
+    assert frontmatter["codd"]["depends_on"] == artifact.depends_on
+    assert result.split("---", 2)[2].lstrip("\n") == body
 
 
 @pytest.mark.parametrize(

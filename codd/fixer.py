@@ -25,6 +25,7 @@ from codd.dag.impact import (
     find_impl_candidates as _shared_find_impl_candidates,
     is_test_path as _shared_is_test_path,
 )
+from codd.frontmatter import design_reader_text
 from codd.generator import _invoke_ai_command, _resolve_ai_command
 from codd.scanner import _extract_frontmatter
 from codd.test_detection import detect_test_command
@@ -626,6 +627,7 @@ def _build_fix_context(
     max_chars = 30000  # ~7500 tokens
 
     for doc_path, doc_content in unique_docs:
+        doc_content = design_reader_text(doc_content)
         if total_chars + len(doc_content) > max_chars:
             # Truncate this doc
             remaining = max_chars - total_chars

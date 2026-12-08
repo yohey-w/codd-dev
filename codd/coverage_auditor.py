@@ -10,6 +10,7 @@ import re
 from typing import Any, Literal
 
 from codd.config import load_project_config
+from codd.frontmatter import design_reader_text
 from codd.path_safety import resolve_project_path as _resolve_project_path
 
 try:
@@ -755,7 +756,7 @@ def _iter_project_text(project_root: Path) -> list[str]:
         if path.name == "coverage_audit_report.md":
             continue
         try:
-            texts.append(path.read_text(encoding="utf-8", errors="ignore"))
+            texts.append(design_reader_text(path.read_text(encoding="utf-8", errors="ignore")))
         except OSError:
             continue
     return texts
