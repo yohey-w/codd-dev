@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from codd.config import find_codd_dir, load_project_config
+from codd.design_consistency import validate_operation_flow_update
 from codd.graph import CEG
 from codd.path_safety import resolve_project_path
 from codd.propagation_common import parse_frontmatter_diff, render_updated_doc_content
@@ -16,7 +17,6 @@ from codd.propagator import (
     _invoke_ai_command,
     _resolve_ai_command,
     _sanitize_update_body,
-    _write_updated_doc,
 )
 
 
@@ -69,6 +69,7 @@ def require_propagate(
             affected_docs,
             ceg,
             ai_command=ai_command,
+            apply=apply,
         )
     finally:
         ceg.close()
@@ -186,6 +187,8 @@ def _generate_update_proposals(
     affected_nodes: list[dict],
     ceg: CEG,
     ai_command: str | None = None,
+    *,
+    apply: bool = False,
 ) -> list[dict[str, Any]]:
     """Generate AI update proposals for affected design documents."""
     if not affected_nodes:
@@ -217,6 +220,9 @@ def _generate_update_proposals(
             )
             raw_body = _invoke_ai_command(resolved_ai_command, prompt)
             proposal_body = _sanitize_update_body(raw_body)
+            if apply:
+                updated = _render_updated_doc_content(current_content, proposal_body)
+                validate_operation_flow_update(current_content, updated, str(doc_path))
         except Exception as exc:
             display = _display_path(project_root, doc_path)
             print(f"Warning: proposal generation failed for {display}: {exc}")
@@ -245,11 +251,8 @@ def _apply_proposals(project_root: Path, proposals: list[dict[str, Any]]) -> int
     for proposal in proposals:
         doc_path = Path(proposal["path"])
         try:
-            _write_updated_doc(
-                doc_path,
-                str(proposal["original"]),
-                str(proposal["proposal"]),
-            )
+            updated = _render_updated_doc_content(str(proposal["original"]), str(proposal["proposal"]))
+            doc_path.write_text(updated, encoding="utf-8")
         except Exception as exc:
             print(f"Warning: apply failed for {_display_path(project_root, doc_path)}: {exc}")
             continue
@@ -307,11 +310,7 @@ def _format_changes_for_prompt(changes: list[dict]) -> str:
 
 
 def _render_updated_doc_content(original_content: str, new_body: str) -> str:
-    """Render the document content that _write_updated_doc would write.
-
-    Delegates to the shared renderer so the preview can never drift from
-    what ``--apply`` (via ``_write_updated_doc``) actually writes.
-    """
+    """Use the same renderer for proposal validation, preview, and application."""
     return render_updated_doc_content(original_content, new_body)
 
 

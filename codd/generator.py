@@ -2093,7 +2093,7 @@ def _existing_operation_flow_mirror(path: Path | None) -> bool:
         return False
     try:
         return path.is_file() and has_operation_flow_mirror(read_frontmatter(path, strict=True) or {})
-    except (OSError, RecursionError, ValueError):
+    except Exception:
         return True
 
 

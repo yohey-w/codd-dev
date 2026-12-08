@@ -5,7 +5,7 @@ from click.testing import CliRunner
 import pytest
 import yaml
 
-from codd import propagator
+from codd import propagator, require_propagate
 from codd.cli import main
 from codd.design_consistency import validate_document_role
 from codd.drift import run_drift
@@ -15,6 +15,7 @@ from codd.fix.design_updater import DesignUpdateError, apply_update, update_desi
 from codd.fix.phenomenon_parser import PhenomenonAnalysis
 from codd.frontmatter import design_operation_flow, design_reader_text, parse_frontmatter
 from codd.generator import WaveArtifact, _DesignRewrite, _render_document, generate_wave
+from codd.graph import CEG
 from codd.greenfield.pipeline import GreenfieldPipeline
 from codd.implementer import ImplementSpec, _select_screen_flow_routes_for_spec
 from codd.llm.criteria_expander import _operations_from_frontmatter
@@ -131,20 +132,39 @@ def test_rewrites_can_remove_the_last_operation(tmp_path, monkeypatch, writer):
     assert validate_document_role(ARTIFACT, saved, required=True).operations == {}
 
 
-@pytest.mark.parametrize(("replacement", "message"), [
-    ("", "rewrite must retain"),
-    (_fence({"operations": [{"route": "/paper"}]}), "require a stable id"),
-    (_fence({"operations": [{"id": "print"}, {"id": "print"}]}), "duplicate operation_flow id"),
-    (_fence(FLOW) * 2, "Only one operation_flow body declaration"),
-])
-def test_rewrites_use_the_gate_to_reject_invalid_declarations(tmp_path, replacement, message):
+def test_fix_rejects_a_missing_body_declaration(tmp_path):
     original = _render_document(ARTIFACT, [], [], PROSE + _fence(FLOW))
     path = _write(tmp_path / ARTIFACT.output, original)
 
-    with pytest.raises(DesignUpdateError, match=message):
-        _fix(path, _render_document(ARTIFACT, [], [], PROSE + replacement))
+    with pytest.raises(DesignUpdateError, match="rewrite must retain"):
+        _fix(path, _render_document(ARTIFACT, [], [], PROSE))
 
     assert path.read_text() == original
+
+
+@pytest.mark.parametrize("writer", ["propagate", "fix"])
+@pytest.mark.parametrize(("replacement", "message"), [
+    pytest.param(_fence({"operations": [{"route": "/paper"}]}), "require a stable id", id="missing-id"),
+    pytest.param(_fence({"operations": [{"id": "print"}, {"id": "print"}]}), "duplicate operation_flow id",
+                 id="duplicate-id"),
+    pytest.param(_fence(FLOW) * 2, "Only one operation_flow body declaration", id="two-fences"),
+    pytest.param(_fence(FLOW) + "\n```yaml\nrequested_date: 2026-02-30\n```\n",
+                 "day is out of range", id="invalid-date-example"),
+])
+def test_rewrites_save_readable_declarations_and_leave_strict_checks_to_the_gate(tmp_path, writer, replacement, message):
+    original = _render_document(ARTIFACT, [], [], PROSE + ROLE + _fence(FLOW))
+    path = _write(tmp_path / ARTIFACT.output, original)
+    body = PROSE + ROLE + replacement
+    proposed = _render_document(ARTIFACT, [], [], body)
+    if writer == "propagate":
+        propagator._write_updated_doc(path, original, body)
+    else:
+        apply_update(_fix(path, proposed))
+
+    saved = path.read_text()
+    assert saved == proposed
+    with pytest.raises(ValueError, match=message):
+        validate_document_role(ARTIFACT, saved, required=True)
 
 
 @pytest.mark.parametrize("mode", ["update", "verify", "greenfield"])
@@ -191,6 +211,76 @@ def test_propagation_stops_on_unusable_response(tmp_path, monkeypatch, mode, unu
         assert message in result.output
     assert len(calls) == 2
     assert [path.read_text() != original for path in paths] == [True, False, False]
+
+
+@pytest.mark.parametrize("unusable", ["empty-response", "lost-flow"])
+def test_require_apply_skips_only_the_unusable_proposal(tmp_path, monkeypatch, unusable):
+    _project(tmp_path)
+    original = _render_document(ARTIFACT, [], [], PROSE + _fence(FLOW))
+    paths = [_write(tmp_path / f"docs/design/doc-{index}.md", original) for index in range(1, 4)]
+    requirement = "docs/requirements/printing.md"
+    ceg = CEG(tmp_path / "codd/scan")
+    try:
+        ceg.upsert_node("req:printing", "requirement", path=requirement)
+        for path in paths:
+            node_id = f"design:{path.stem}"
+            ceg.upsert_node(node_id, "design", path=path.relative_to(tmp_path).as_posix())
+            ceg.add_edge(node_id, "req:printing", "depends_on", "traceability")
+    finally:
+        ceg.close()
+
+    changes = [{"file": requirement, "field": "status", "old": "draft", "new": "approved"}]
+    monkeypatch.setattr(require_propagate, "_detect_requirements_changes", lambda *_: changes)
+    revised = PROSE.replace("sheet", "document") + _fence(FLOW)
+    responses = iter([revised, "" if unusable == "empty-response" else PROSE, revised])
+    monkeypatch.setattr(require_propagate, "_invoke_ai_command", lambda *_: next(responses))
+
+    result = CliRunner().invoke(main, ["require", "--propagate", "--apply", "--path", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert "Warning: proposal generation failed for docs/design/doc-2.md" in result.output
+    assert "2 proposal(s) applied." in result.output
+    expected = _render_document(ARTIFACT, [], [], revised)
+    assert [path.read_text() for path in paths] == [expected, original, expected]
+
+
+def test_generate_accepts_a_quote_from_the_serialized_flow_without_writing_the_mirror(tmp_path, monkeypatch):
+    _project(tmp_path, wave_config={1: [{
+        "node_id": ARTIFACT.node_id, "output": ARTIFACT.output, "title": ARTIFACT.title,
+        "behavior_owners": ["P-1"], "owns_operation_flow": True,
+    }]})
+    declaration = r'operation_flow: {operations: [{id: print, expected_outcomes: ["Print after \u0070ayment"]}]}'
+    body = PROSE + f"```yaml\n{declaration}\n```\n\n" + ROLE.replace("{}", "{P-1: Print after payment}")
+    calls = []
+
+    def fake_response(*args):
+        calls.append(args)
+        return body
+
+    monkeypatch.setattr("codd.generator._invoke_ai_command", fake_response)
+    result = CliRunner().invoke(main, ["generate", "--wave", "1", "--path", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert len(calls) == 1
+    saved = (tmp_path / ARTIFACT.output).read_text()
+    assert "operation_flow" not in parse_frontmatter(saved).mapping["codd"]
+    assert declaration in saved
+
+
+def test_legacy_screen_validation_ignores_deep_frontmatter(tmp_path):
+    _project(tmp_path)
+    text = _render_document(ARTIFACT, [], [], PROSE + "Use `/paper`.\n" + _fence(FLOW),
+                            keep_operation_flow_mirror=True)
+    deep_yaml = "[" * 700 + "leaf" + "]" * 700
+    text = text.replace("\n---\n", f"\nexample: {deep_yaml}\n---\n", 1)
+    screen = _write(tmp_path / "docs/extracted/screen-flow.md", text)
+    _write(tmp_path / "src/app/paper/page.tsx", "export default function Page() { return null; }\n")
+
+    result = CliRunner().invoke(main, ["validate", "--screen-flow", "--path", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert parse_screen_flow_routes(screen) == ["/paper"]
+    assert design_reader_text(text) == text
 
 
 @pytest.mark.parametrize(("route", "comment", "pattern"), [

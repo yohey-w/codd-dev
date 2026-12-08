@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
+from codd.frontmatter import design_reader_text
 from codd.path_safety import resolve_project_path
 
 if TYPE_CHECKING:
@@ -275,6 +276,7 @@ def _exact_value(value: Any) -> str:
 
 
 def parse_behavior_contract(text: str, path: str) -> BehaviorContract | None:
+    text = design_reader_text(text)
     try:
         blocks = _contract_blocks(text)
     except ValueError as exc:
@@ -354,20 +356,6 @@ def without_behavior_contract(text: str) -> str:
     return "".join([*lines[:first], *lines[last + 1:]])
 
 
-def _operation_flow_index(flow: Any, output: str) -> dict[str, str]:
-    from codd.requirements_meta import operation_flow_operations
-
-    operations: dict[str, str] = {}
-    for operation in operation_flow_operations(flow):
-        operation_id = operation.get("id")
-        if not isinstance(operation_id, str) or not operation_id.strip():
-            raise ValueError(f"{output}: owned operation_flow entries require a stable id")
-        if operation_id in operations:
-            raise ValueError(f"{output}: duplicate operation_flow id {operation_id!r}")
-        operations[operation_id] = output
-    return operations
-
-
 def validate_operation_flow_update(before: ParsedFrontmatter | str, after: str, output: str) -> None:
     """Check that the complete document to be saved still exposes its body declaration."""
     from codd.frontmatter import design_operation_flow
@@ -376,10 +364,9 @@ def validate_operation_flow_update(before: ParsedFrontmatter | str, after: str, 
     if original is None or original[0] is None:
         return
 
-    proposed = design_operation_flow(after, strict=True)
-    if proposed is None or (flow := proposed[0]) is None:
+    proposed = design_operation_flow(after)
+    if proposed is None or proposed[0] is None:
         raise ValueError(f"{output}: rewrite must retain the operation_flow body declaration")
-    _operation_flow_index(flow, output)
 
 
 def validate_document_role(
@@ -387,7 +374,7 @@ def validate_document_role(
 ) -> BehaviorContract | None:
     from codd.frontmatter import codd_block, design_operation_flow, parse_frontmatter
     from codd.generator import _extract_operation_flow_contract
-    from codd.requirements_meta import normalize_operation_flow
+    from codd.requirements_meta import normalize_operation_flow, operation_flow_operations
 
     contract = parse_behavior_contract(text, artifact.output)
     if contract is None:
@@ -426,7 +413,13 @@ def validate_document_role(
         raise ValueError(f"{artifact.output}: this document owns operation_flow but declares no operations")
     if body_flow is not None and metadata_flow is not None and body_flow != metadata_flow:
         raise ValueError(f"{artifact.output}: operation_flow in frontmatter differs from the body")
-    contract.operations.update(_operation_flow_index(body_flow or metadata_flow, artifact.output))
+    for operation in operation_flow_operations(body_flow or metadata_flow):
+        operation_id = operation.get("id")
+        if not isinstance(operation_id, str) or not operation_id.strip():
+            raise ValueError(f"{artifact.output}: owned operation_flow entries require a stable id")
+        if operation_id in contract.operations:
+            raise ValueError(f"{artifact.output}: duplicate operation_flow id {operation_id!r}")
+        contract.operations[operation_id] = artifact.output
     return contract
 
 

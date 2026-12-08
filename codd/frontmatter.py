@@ -238,7 +238,7 @@ def design_operation_flow(
     if isinstance(document, str):
         try:
             document = parse_frontmatter(document)
-        except ValueError:
+        except Exception:
             return None
     metadata = codd_block(document.mapping) or {}
     doc_type = metadata.get("type")
@@ -269,7 +269,7 @@ def design_reader_text(text: str) -> str:
     """Give text readers the metadata that generation previously wrote to disk."""
     try:
         parsed = parse_frontmatter(text)
-    except ValueError:
+    except Exception:
         return text
     declaration = design_operation_flow(parsed)
     if declaration is None or (flow := declaration[0]) is None:
@@ -287,7 +287,7 @@ def design_prompt_excerpt(text: str, limit: int) -> str:
         return text
     try:
         parsed = parse_frontmatter(text)
-    except ValueError:
+    except Exception:
         return text[:limit]
     declaration = design_operation_flow(parsed)
     if declaration is None or (fence := declaration[1]) is None:
