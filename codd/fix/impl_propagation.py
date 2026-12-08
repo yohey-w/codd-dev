@@ -313,6 +313,7 @@ def run_impl_propagation(
     for attempt_num in range(1, max_attempts + 1):
         prompt = _build_impl_update_prompt(
             project_root,
+            config=config,
             phenomenon_text=phenomenon_text,
             applied=applied,
             file_paths=[*impl_paths, *test_paths],
@@ -695,6 +696,7 @@ def _restore_snapshot(
 def _build_impl_update_prompt(
     project_root: Path,
     *,
+    config: dict[str, Any],
     phenomenon_text: str,
     applied: list[tuple[str, DesignUpdate]],
     file_paths: list[str],
@@ -729,12 +731,16 @@ def _build_impl_update_prompt(
     if session_block:
         session_block += "\n"
 
-    template = load_template("impl_update.txt")
-    return render_template(
-        template,
+    from codd.generator import _resolve_generation_capabilities
+    from codd.implementer import _test_writing_guidance
+
+    prompt = render_template(
+        load_template("impl_update.txt"),
         phenomenon_text=phenomenon_text.strip(),
         design_diff=design_diff,
         allowed_files="\n".join(f"- {path}" for path in sorted(allowed_set)) or "(none)",
         current_files="\n\n".join(file_sections) or "(none)",
         session_state=session_block,
     )
+    modality = _resolve_generation_capabilities(config, project_root).e2e_modality
+    return prompt + "\n" + _test_writing_guidance(modality)
