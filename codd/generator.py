@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 import yaml
 
+from codd.acceptance_evidence import acceptance_settings
 from codd.ai_invoke import (
     DEFAULT_AI_COMMAND,
     invoke_ai,
@@ -62,6 +63,7 @@ from codd.project_types import (
     validate_declared_test_environment,
 )
 from codd.requirement_appendix import protect_requirement_appendix, with_requirement_appendix
+from codd.requirement_reconciliation import discover_requirement_docs
 from codd.requirements_meta import normalize_operation_flow, ui_pattern_choices
 from codd.test_environment import (
     EnvironmentDocumentRole,
@@ -72,6 +74,7 @@ from codd.test_environment import (
 from codd.verifiable_behavior_audit import (
     VB_BLOCKER_SCOPE_GUIDANCE,
     VB_TEST_EXECUTION_GUIDANCE,
+    discover_vb_documents,
     is_canonical_vb_doc,
 )
 
@@ -392,6 +395,7 @@ _TEST_DOC_CANONICAL_VB_HEAD = [
     "Design-to-test traceability (CRITICAL — this is the CANONICAL verifiable-behavior registry):",
     "- This document is the single canonical owner of the verifiable-behavior (VB) id namespace for the project. Declare EVERY verifiable behavior here exactly once; no other test document may declare VB ids.",
     "- Before defining test scenarios, enumerate ALL verifiable behaviors from the dependency design documents. A verifiable behavior is any system action, state transition, or output that the design specifies and that can be asserted in a test.",
+    "- Also enumerate verifiable behaviors directly from the requirements documents, including requirements that no dependency design document covers.",
     "- Every verifiable behavior must map to at least one test scenario — if a design document specifies a transition chain (e.g. action → intermediate state → final state), each link in the chain requires a separate assertion.",
     "- Include a traceability section that lists each verifiable behavior and its corresponding test scenario(s). Flag any behavior that lacks coverage.",
     "- Write that traceability section as a Markdown table whose FIRST column is a stable verifiable-behavior id of the form `VB-<id>` (e.g. `VB-01`, `VB-AUTH-02`), one row per verifiable behavior. Header wording and language are free; CoDD machine-parses the `VB-` id in the first cell (`codd test audit`), so never merge multiple behaviors into one row and never omit the id column.",
@@ -878,6 +882,11 @@ _VERIFICATION_CONDITION_GUIDANCE = (
     "within those conditions."
 )
 
+_NO_VERIFICATION_CONDITIONS_GUIDANCE = (
+    "Do not write verification conditions or test viewpoints in this document because they belong "
+    "in the test strategy's verifiable-behavior table."
+)
+
 
 _RECONCILIATION_GUIDANCE = (
     "Earlier designs are authoritative, including what they leave undefined.\n"
@@ -886,8 +895,18 @@ _RECONCILIATION_GUIDANCE = (
     "Clear resolved disagreements and do not report the same missing support again.\n"
     "Keep missing support in unresolved only when an explicit requirement needs it.\n"
     "Preserve that requirement and cite its source and relevant text in the unresolved quote from the body.\n"
-    + _VERIFICATION_CONDITION_GUIDANCE
 )
+
+
+def _verification_guidance(omit_verification_conditions: bool) -> str:
+    return (
+        _NO_VERIFICATION_CONDITIONS_GUIDANCE if omit_verification_conditions
+        else _VERIFICATION_CONDITION_GUIDANCE
+    )
+
+
+def _reconciliation_guidance(omit_verification_conditions: bool) -> str:
+    return _RECONCILIATION_GUIDANCE + _verification_guidance(omit_verification_conditions)
 
 
 @dataclass
@@ -911,6 +930,7 @@ class _DesignRewrite:
         self, artifact: WaveArtifact, dependencies: list[DependencyDocument],
         ai_command: str, feedback: str | None, project_root: Path, *,
         test_environment_guidance: tuple[str, ...] = (),
+        omit_verification_conditions: bool = False,
     ) -> str:
         original = parse_frontmatter(self.before, yaml_loader=StrictDesignLoader)
         body = original.body
@@ -935,7 +955,10 @@ class _DesignRewrite:
         context = with_requirement_appendix(context, project_root)
         if self.scope is None:
             self.selecting_scope = True
-            self.scope = self._select_scope(artifact, lines, len(prefix.splitlines()), numbered, context, ai_command)
+            self.scope = self._select_scope(
+                artifact, lines, len(prefix.splitlines()), numbered, context, ai_command,
+                omit_verification_conditions=omit_verification_conditions,
+            )
             self.selecting_scope = False
         replace_lines, insert_after = self.scope
         ownership_scope = "\n".join(_required_artifact_scope_guidance(artifact))
@@ -947,7 +970,8 @@ class _DesignRewrite:
         prompt = _inject_lexicon(
             f"Reconcile the Markdown document at {artifact.output}.\nNode ID: {artifact.node_id}\n"
             f"Reported disagreements:\n{self.reasons}\n\nFixed dependency documents:\n{context}\n\n"
-            f"{feedback or ''}\n\n{CONTRACT_GUIDANCE}\n\n{_RECONCILIATION_GUIDANCE}\n\n"
+            f"{feedback or ''}\n\n{CONTRACT_GUIDANCE}\n\n"
+            f"{_reconciliation_guidance(omit_verification_conditions)}\n\n"
             "Return the full Markdown body, preserving every line outside the approved edit scope verbatim. "
             "Within the approved lines, retain clauses unrelated to the disagreement. "
             "Keep the existing ownership and any declaration unrelated to these disagreements. "
@@ -987,6 +1011,7 @@ class _DesignRewrite:
 
     def _select_scope(
         self, artifact: WaveArtifact, lines: list[str], line_offset: int, numbered: str, context: str, ai_command: str,
+        *, omit_verification_conditions: bool = False,
     ) -> tuple[set[int], set[int]]:
         # When the whole document makes just one declared claim in one prose
         # line, that line and its declaration already locate the only decision.
@@ -1005,7 +1030,7 @@ class _DesignRewrite:
         response = _invoke_ai_command(ai_command, (
             f"Select reconciliation edit locations in {artifact.output}.\n"
             f"Reported disagreements:\n{self.reasons}\n\nFixed dependency documents:\n{context}\n\n"
-            f"{_RECONCILIATION_GUIDANCE}\n\n"
+            f"{_reconciliation_guidance(omit_verification_conditions)}\n\n"
             "Select only the individual lines that must change or be removed to resolve these disagreements, "
             "including affected table rows and codd-behavior declarations. Also select positions for any "
             "necessary new lines, such as the provisional decision and boundary declarations. Preserve all "
@@ -1266,6 +1291,7 @@ def _generate_one_artifact(
         managed and artifact.owns_operation_flow is False
         and has_other_operation_flow_owner(config, artifact.output)
     )
+    omit_verification_conditions = _omit_verification_conditions(project_root, config, artifact.output)
     # Cited peers use their planned paths even if a pre-existing file shadows
     # their node id. Additional context does not change the rendered dependencies.
     dependency_documents = _load_dependency_documents(
@@ -1303,6 +1329,7 @@ def _generate_one_artifact(
         text = rewrite.draft(
             artifact, dependency_documents, resolved_ai_command, feedback, project_root,
             test_environment_guidance=environment_guidance,
+            omit_verification_conditions=omit_verification_conditions,
         )
         enforce_design_consistency(project_root, config, candidate=(artifact.output, text), drafts=drafts)
         try:
@@ -1362,6 +1389,7 @@ def _generate_one_artifact(
         validate_body=check_candidate if managed or check_emitted_contract or role is not None else None,
         operation_flow_owner_elsewhere=operation_flow_owner_elsewhere,
         test_environment_guidance=environment_guidance,
+        omit_verification_conditions=omit_verification_conditions,
     )
     if drafts is not None:
         drafts[artifact.output] = render(body)
@@ -2304,6 +2332,46 @@ def _infer_doc_type(output_path: str) -> str:
     return "document"
 
 
+def _omit_verification_conditions(project_root: Path, config: dict[str, Any], output: str) -> bool:
+    if _infer_doc_type(output) not in {"design", "plan", "governance", "operations"}:
+        return False
+
+    # Any doubt keeps the original guidance.
+    try:
+        target = resolve_project_path(project_root, output)
+        if target is None:
+            return False
+
+        # Ask the readers the way the audits do, defaults included.
+        acceptance_docs = acceptance_settings(config).docs
+        discovery_config: dict[str, Any] = dict(config)
+        if acceptance_docs:
+            overlay = dict(discovery_config.get("requirement_reconciliation") or {})
+            overlay["docs"] = list(acceptance_docs)
+            discovery_config["requirement_reconciliation"] = overlay
+        read_docs = (
+            *discover_requirement_docs(project_root, discovery_config),
+            *discover_vb_documents(project_root, config=config),
+        )
+        if target in read_docs:
+            return False
+        if target.exists():
+            return target.is_file() and not any(doc.exists() and target.samefile(doc) for doc in read_docs)
+
+        # The readers cannot discover a pending file. Keep the original
+        # guidance if it could become a configured file or be read under a pin.
+        coverage = config.get("test_coverage")
+        coverage_docs = coverage.get("docs") if isinstance(coverage, dict) else None
+        coverage_docs = coverage_docs if isinstance(coverage_docs, list) else []
+        return not any(
+            target.is_relative_to(path)
+            for entry in (*acceptance_docs, *coverage_docs)
+            if (path := resolve_project_path(project_root, entry)) is not None
+        )
+    except Exception:
+        return False
+
+
 # RF4: resolution lives in codd.ai_invoke. The historical private name is kept
 # because many modules (require, restore, propagator, fixer, planner, cli, ...)
 # import it from here.
@@ -2390,6 +2458,7 @@ def _generate_document_body(
     operation_flow_owner_elsewhere: bool = False,
     contract_is_required: Callable[[], bool] | None = None,
     test_environment_guidance: tuple[str, ...] = (),
+    *, omit_verification_conditions: bool = False,
 ) -> str:
     """Generate one document body with a bounded validation-feedback retry loop.
 
@@ -2414,6 +2483,7 @@ def _generate_document_body(
             # A declaration in a generated body can make subsequent attempts strict.
             strict_operation_flow=contract_is_required() if contract_is_required else False,
             test_environment_guidance=test_environment_guidance,
+            omit_verification_conditions=omit_verification_conditions,
         )
         prompt = _inject_project_context(prompt, project_root)
         try:
@@ -2497,6 +2567,7 @@ def _build_generation_prompt(
     operation_flow_owner_elsewhere: bool = False,
     strict_operation_flow: bool | None = None,
     test_environment_guidance: tuple[str, ...] = (),
+    *, omit_verification_conditions: bool = False,
 ) -> str:
     if capabilities is None:
         capabilities = WEB_FALLBACK_CAPABILITIES
@@ -2586,7 +2657,7 @@ def _build_generation_prompt(
             "Before finalizing, self-check that every capability and constraint mentioned in the depends_on documents is represented in the document body.",
         ])
     lines.extend([
-        _VERIFICATION_CONDITION_GUIDANCE,
+        _verification_guidance(omit_verification_conditions),
         "Use concrete tool names, framework names, services, table names, endpoints, thresholds, counts, and timelines wherever applicable.",
         "Never use vague placeholders such as '推奨なし', '要検討', or 'TBD'.",
         f"Prefer a structure that covers: {preferred_sections}.",
@@ -2674,9 +2745,11 @@ def _build_generation_prompt(
     if conventions:
         lines.extend(["", "Non-negotiable conventions:"])
         if behavior_contract:
+            verification_measure = "" if omit_verification_conditions else " and verification measure"
             lines.extend([
                 "- These are release-blocking constraints.",
-                "- For each listed convention and invariant, give the local concrete design and verification measure or cite its owning section and explain the local consequence. Do not omit any listed item.",
+                f"- For each listed convention and invariant, give the local concrete design{verification_measure} "
+                "or cite its owning section and explain the local consequence. Do not omit any listed item.",
             ])
         else:
             lines.extend([
