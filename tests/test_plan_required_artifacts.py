@@ -155,7 +155,7 @@ def test_unselected_lineup_plan_and_generate_prompt_bytes(tmp_path, monkeypatch)
     generator.generate_wave(tmp_path, 1, ai_command="mock-ai")
     assert [sha256(prompt.encode()).hexdigest() for prompt in prompts] == [
         "2332483f8fd749676b4724d82f8e85111e4fcf17936caa7ab8dec58cecf08d24",
-        "6e5bbee0b50719da85841288372b4461b22e0efca4879f5c3095c985e64e2b4f",
+        "0f0ebedaefb6b28c0a4ea70d702342437cf41ac43bc6b84f89e2c6517759ff4d",
     ]
 
 

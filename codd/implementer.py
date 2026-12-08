@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -25,6 +26,7 @@ from codd.discovery import (
     scan_exclude_patterns,
     should_skip_path,
 )
+from codd.frontmatter import design_prompt_excerpt, design_reader_text
 from codd.generator import DependencyDocument, _load_project_config, _normalize_conventions
 from codd.design_consistency import enforce_design_consistency
 from codd.languages import resolve_assertion_guidance, resolve_test_framework_guidance
@@ -937,25 +939,10 @@ class Implementer:
         if not self._single_attempt:
             _create_output_paths(self.project_root, spec.output_paths)
 
-        design_context = _load_design_context(self.project_root, self.config, spec.design_node)
-        node_paths = build_document_node_path_map(self.project_root, self.config)
-        node_paths[design_context.node_id] = design_context.path
-        node_paths[design_context.path.as_posix()] = design_context.path
-
-        explicit_dependencies = list(spec.dependency_design_nodes)
-        design_dependencies = [entry["id"] for entry in design_context.depends_on if isinstance(entry.get("id"), str)]
-        dependency_documents, document_conventions = _collect_dependency_documents(
-            self.project_root,
-            _ordered_unique([*explicit_dependencies, *design_dependencies]),
-            node_paths,
-            self.config,
+        design_context, dependency_documents, document_conventions, node_paths = _implementation_documents(
+            self.project_root, self.config, spec,
         )
-        design_document = DependencyDocument(
-            node_id=design_context.node_id,
-            path=design_context.path,
-            content=design_context.content,
-        )
-        all_documents = _dedupe_documents([design_document, *dependency_documents])
+        all_documents = _implementation_step_documents(design_context, dependency_documents)
 
         combined_conventions = _merge_conventions(
             _normalize_conventions(self.config.get("conventions", [])),
@@ -1944,8 +1931,10 @@ def _ensure_inside_project(project_root: Path, path: Path, label: str) -> None:
         raise ValueError(f"{label} must stay within the project: {path}") from exc
 
 
-def _load_design_context(project_root: Path, config: dict[str, Any], design_node: str) -> DesignContext:
-    path = _resolve_design_path(project_root, config, design_node)
+def _load_design_context(
+    project_root: Path, config: dict[str, Any], design_node: str, *, audit: bool = True,
+) -> DesignContext:
+    path = _resolve_design_path(project_root, config, design_node, **({} if audit else {"audit": False}))
     codd = _extract_frontmatter(path) or {}
     content = path.read_text(encoding="utf-8")
     return DesignContext(
@@ -1958,7 +1947,8 @@ def _load_design_context(project_root: Path, config: dict[str, Any], design_node
 
 
 def _resolve_design_path(
-    project_root: Path, config: dict[str, Any], design_node: str, *, index: DocumentReferenceIndex | None = None,
+    project_root: Path, config: dict[str, Any], design_node: str, *,
+    index: DocumentReferenceIndex | None = None, audit: bool = True,
 ) -> Path:
     """Resolve a ``source_design_doc`` reference to its canonical file path.
 
@@ -1989,22 +1979,18 @@ def _resolve_design_path(
             allow_recovery=True,
         )
     except ReferenceResolutionError as exc:
-        record_resolution_failure(
-            project_root,
-            str(design_node),
-            stage="implement_read",
-            ref_kind="source_design_doc",
-            producer=None,
-            error=exc,
-        )
+        if audit:
+            record_resolution_failure(
+                project_root, str(design_node), stage="implement_read",
+                ref_kind="source_design_doc", producer=None, error=exc,
+            )
         raise FileNotFoundError(f"design document not found: {design_node}") from exc
 
-    record_reference_resolution_event(
-        project_root,
-        binding,
-        stage="implement_read",
-        status="recovered" if binding.recovered else "exact",
-    )
+    if audit:
+        record_reference_resolution_event(
+            project_root, binding, stage="implement_read",
+            status="recovered" if binding.recovered else "exact",
+        )
     if binding.canonical_path is None:  # pragma: no cover - documents always have a path
         raise FileNotFoundError(f"design document not found: {design_node}")
     return project_root / binding.canonical_path
@@ -2192,6 +2178,8 @@ def _cited_step_design_context(
         except (OSError, UnicodeDecodeError):
             incomplete = True
             continue
+        if len(content) <= budget:
+            content = design_reader_text(content)
         if len(content) > budget:
             incomplete = True
             continue
@@ -2308,6 +2296,15 @@ def _render_existing_expected_output_content(
     ]
 
 
+class _ImplementationStepsNeedPreparation(RuntimeError):
+    """The regular path would perform an additional step derivation."""
+
+
+# None on the regular path. A worker's first invocation uses the prepared
+# cache. On a re-drive the usual cache rules determine whether it can continue.
+_prepared_step_reads: ContextVar[int | None] = ContextVar("prepared_impl_step_reads", default=None)
+
+
 def _load_or_derive_implementation_steps(
     config: dict[str, Any],
     spec: ImplementSpec,
@@ -2315,6 +2312,7 @@ def _load_or_derive_implementation_steps(
     project_root: Path,
     *,
     derive: bool = True,
+    cache_dir: Path | None = None,
 ) -> list[Any]:
     from codd.deployment.providers.ai_command import SubprocessAiCommand
     from codd.llm.best_practice_augmenter import SubprocessAiCommandBestPracticeAugmenter
@@ -2329,11 +2327,18 @@ def _load_or_derive_implementation_steps(
     )
 
     context = {"project_root": project_root, "config": config, "project_context": {"project": config.get("project", {})}}
+    if cache_dir is not None:
+        context["cache_dir"] = cache_dir
     cache_path = impl_step_cache_path(spec, context)
     record = read_impl_step_cache(cache_path)
     steps = list(record.steps) if record is not None else []
     if not derive:
         return steps
+    prepared_reads = _prepared_step_reads.get()
+    if prepared_reads is not None:
+        _prepared_step_reads.set(prepared_reads + 1)
+        if prepared_reads == 0:
+            return steps
     explicit = [step for step in steps if not step.inferred]
     implicit = [step for step in steps if step.inferred]
     nodes = _dependency_documents_as_nodes(dependency_documents)
@@ -2352,6 +2357,8 @@ def _load_or_derive_implementation_steps(
             derive_command = base_command.strip()
 
     if not explicit and derive_command and nodes:
+        if prepared_reads is not None:
+            raise _ImplementationStepsNeedPreparation
         deriver = SubprocessAiCommandImplStepDeriver(
             SubprocessAiCommand(command=derive_command, project_root=project_root, config=config),
         )
@@ -2367,6 +2374,8 @@ def _load_or_derive_implementation_steps(
 
     augment_command = _ai_command_from_config(config, "best_practice_augment")
     if explicit and not implicit and augment_command and _best_practice_augment_enabled(config):
+        if prepared_reads is not None:
+            raise _ImplementationStepsNeedPreparation
         augmenter = SubprocessAiCommandBestPracticeAugmenter(
             SubprocessAiCommand(command=augment_command, project_root=project_root, config=config),
         )
@@ -2579,13 +2588,14 @@ def _select_screen_flow_routes_for_spec(
     if not routes:
         return []
 
-    relevant = [route for route in routes if _route_matches_spec(route, spec, design_content)]
+    searchable_design = design_reader_text(design_content)
+    relevant = [route for route in routes if _route_matches_spec(route, spec, searchable_design)]
     return relevant or routes[:20]
 
 
 def _parse_screen_flow_routes_from_text(screen_flow_content: str) -> list[str]:
     routes: list[str] = []
-    for match in _ROUTE_TOKEN_RE.finditer(screen_flow_content):
+    for match in _ROUTE_TOKEN_RE.finditer(design_reader_text(screen_flow_content)):
         route = _normalize_screen_flow_route(match.group(0))
         if route and route not in routes:
             routes.append(route)
@@ -2624,7 +2634,7 @@ def _normalize_route_segment(segment: str) -> str:
 
 
 def _skip_generation_enabled(design_content: str) -> bool:
-    return bool(_SKIP_GENERATION_RE.search(design_content))
+    return bool(_SKIP_GENERATION_RE.search(design_reader_text(design_content)))
 
 
 def _zero_generated_files_error(
@@ -2721,7 +2731,7 @@ def _candidate_generated_paths(spec: ImplementSpec, language: Any, design_conten
         spec.design_node,
         " ".join(spec.output_paths),
         " ".join(spec.dependency_design_nodes),
-        design_content,
+        design_reader_text(design_content),
     ]
     for field in fields:
         for match in re.findall(r"[\w@./-]+\.(?:tsx|jsx|vue|svelte|swift|kt|dart)\b", field or "", re.IGNORECASE):
@@ -2744,8 +2754,31 @@ def _candidate_generated_paths(spec: ImplementSpec, language: Any, design_conten
 def _spec_looks_ui_facing(spec: ImplementSpec, design_content: str) -> bool:
     return _is_ui_task(
         spec.design_node,
-        " ".join([*spec.output_paths, *spec.dependency_design_nodes, design_content]),
+        " ".join([*spec.output_paths, *spec.dependency_design_nodes, design_reader_text(design_content)]),
     )
+
+
+def _implementation_documents(
+    project_root: Path, config: dict[str, Any], spec: ImplementSpec, *, audit: bool = True,
+) -> tuple[DesignContext, list[DependencyDocument], list[dict[str, Any]], dict[str, Path]]:
+    audit_options = {} if audit else {"audit": False}
+    design = _load_design_context(project_root, config, spec.design_node, **audit_options)
+    node_paths = build_document_node_path_map(project_root, config)
+    node_paths[design.node_id] = design.path
+    node_paths[design.path.as_posix()] = design.path
+    design_dependencies = [entry["id"] for entry in design.depends_on if isinstance(entry.get("id"), str)]
+    documents, conventions = _collect_dependency_documents(
+        project_root, _ordered_unique([*spec.dependency_design_nodes, *design_dependencies]),
+        node_paths, config, **audit_options,
+    )
+    return design, documents, conventions, node_paths
+
+
+def _implementation_step_documents(
+    design: DesignContext, dependencies: list[DependencyDocument],
+) -> list[DependencyDocument]:
+    document = DependencyDocument(node_id=design.node_id, path=design.path, content=design.content)
+    return _dedupe_documents([document, *dependencies])
 
 
 def _collect_dependency_documents(
@@ -2753,6 +2786,8 @@ def _collect_dependency_documents(
     initial_node_ids: list[str],
     node_paths: dict[str, Path],
     config: dict[str, Any] | None = None,
+    *,
+    audit: bool = True,
 ) -> tuple[list[DependencyDocument], list[dict[str, Any]]]:
     documents: list[DependencyDocument] = []
     conventions: list[dict[str, Any]] = []
@@ -2771,7 +2806,7 @@ def _collect_dependency_documents(
         resolved_node_id = node_id
         if rel_path is None:
             try:
-                context = _load_design_context(project_root, config or {}, node_id)
+                context = _load_design_context(project_root, config or {}, node_id, **({} if audit else {"audit": False}))
             except (FileNotFoundError, ValueError):
                 if node_id in required_node_ids:
                     missing.append(node_id)
@@ -3359,46 +3394,26 @@ def _render_dependency_artifact_files(
     return "\n\n".join(sections)
 
 
-def _dependency_artifact_files_context(
+@dataclass
+class _DependencyArtifactSelection:
+    tier1: list[str]
+    tier2: list[str]
+    direct_dependencies: list[str]
+    tier1_declared: dict[str, set[str]]
+    outputs_by_id: dict[str, list[str]]
+    unmatched_plan_task: bool
+
+
+def _select_dependency_artifact_outputs(
     project_root: Path,
     config: dict[str, Any],
     dependency_documents: list[DependencyDocument],
-    spec: "ImplementSpec | None" = None,
-    *, coverage: _DependencyArtifactCoverage | None = None,
-    full_prompt_files: set[Path] | None = None,
-) -> str | None:
-    """On-disk content of the files this task's producers wrote — the binding
-    import contract (PART 2).
-
-    THREE UNIONED producer sources, rendered under a TWO-TIER budget (Fable5 S3
-    Root B ruling adds the observed-import source + the distance-1 signature floor
-    on top of the ts-v9 FIX-1 union):
-
-    0. **Observed imports (highest priority, distance-1).** The producer files THIS
-       task's OWN on-disk files actually import — measured at repair time, so an
-       UNDECLARED import edge (the plan missed it) still delivers the surface.
-    1. **Task-graph closure (primary).** The planner's task-level ``dependencies``
-       production graph: the approved task matching ``spec`` (its
-       ``source_design_doc`` + ``expected_outputs``) → the TRANSITIVE closure of
-       its ``dependencies`` (nearest-first, breadth-first) → those tasks'
-       ``expected_outputs``. This is the CORRECT production edge set (a barrel's
-       edge list omits ``ast`` but reaches it transitively via
-       ``parser_entrypoint → grammar_descent → ast``); the design-elaboration
-       closure below missed it entirely, so a consumer never saw its producers'
-       real surface at first pass OR at rerun.
-    2. **Design-elaboration closure (legacy, preserved).** The derived tasks whose
-       ``source_design_doc`` is one of this task's dependency design nodes
-       (``dependency_documents`` — the transitive ``depends_on`` closure).
-
-    Language-blind (full content via :func:`_render_dependency_artifact_files`, no
-    symbol extraction until the budget forces a name-level degrade). Returns
-    ``None`` when neither source yields an existing producer file — a strict no-op
-    that stays byte-identical for the edge-less shape (no ``spec`` deps and no
-    dependency documents ⇒ the legacy behavior exactly).
-    """
-    if not dependency_documents and spec is None:
-        return None
-
+    spec: ImplementSpec | None,
+    *,
+    match_outputs: bool = False,
+    anticipated_files: frozenset[Path] = frozenset(),
+) -> _DependencyArtifactSelection:
+    """Select producer declarations before reading the selected files from disk."""
     from codd.llm.plan_deriver import iter_derived_task_records
 
     node_paths = build_document_node_path_map(project_root, config)
@@ -3444,7 +3459,7 @@ def _dependency_artifact_files_context(
     # output match before routing to a command that relies on prompt coverage.
     matching_outputs = (
         {project_root / path for path in (spec.expected_outputs or spec.output_paths)}
-        if coverage is not None and spec is not None else set()
+        if match_outputs and spec is not None else set()
     )
     matched_task = False
 
@@ -3509,7 +3524,8 @@ def _dependency_artifact_files_context(
             from codd.implement_oracle_scope import resolve_local_import_targets
 
             observed_targets = resolve_local_import_targets(
-                [str(output) for output in spec.expected_outputs], project_root
+                [str(output) for output in spec.expected_outputs], project_root,
+                **({"anticipated_files": anticipated_files} if anticipated_files else {}),
             )
         except Exception:  # pragma: no cover - defensive: never fail the prompt build
             observed_targets = []
@@ -3550,6 +3566,57 @@ def _dependency_artifact_files_context(
             tier2_set.add(output)
             tier2.append(output)
 
+    return _DependencyArtifactSelection(
+        tier1, tier2, direct_dependencies, tier1_declared, outputs_by_id,
+        bool(plan_records) and not matched_task,
+    )
+
+
+def _dependency_artifact_files_context(
+    project_root: Path,
+    config: dict[str, Any],
+    dependency_documents: list[DependencyDocument],
+    spec: "ImplementSpec | None" = None,
+    *, coverage: _DependencyArtifactCoverage | None = None,
+    full_prompt_files: set[Path] | None = None,
+) -> str | None:
+    """On-disk content of the files this task's producers wrote — the binding
+    import contract (PART 2).
+
+    THREE UNIONED producer sources, rendered under a TWO-TIER budget (Fable5 S3
+    Root B ruling adds the observed-import source + the distance-1 signature floor
+    on top of the ts-v9 FIX-1 union):
+
+    0. **Observed imports (highest priority, distance-1).** The producer files THIS
+       task's OWN on-disk files actually import — measured at repair time, so an
+       UNDECLARED import edge (the plan missed it) still delivers the surface.
+    1. **Task-graph closure (primary).** The planner's task-level ``dependencies``
+       production graph: the approved task matching ``spec`` (its
+       ``source_design_doc`` + ``expected_outputs``) → the TRANSITIVE closure of
+       its ``dependencies`` (nearest-first, breadth-first) → those tasks'
+       ``expected_outputs``. This is the CORRECT production edge set (a barrel's
+       edge list omits ``ast`` but reaches it transitively via
+       ``parser_entrypoint → grammar_descent → ast``); the design-elaboration
+       closure below missed it entirely, so a consumer never saw its producers'
+       real surface at first pass OR at rerun.
+    2. **Design-elaboration closure (legacy, preserved).** The derived tasks whose
+       ``source_design_doc`` is one of this task's dependency design nodes
+       (``dependency_documents`` — the transitive ``depends_on`` closure).
+
+    Language-blind (full content via :func:`_render_dependency_artifact_files`, no
+    symbol extraction until the budget forces a name-level degrade). Returns
+    ``None`` when neither source yields an existing producer file — a strict no-op
+    that stays byte-identical for the edge-less shape (no ``spec`` deps and no
+    dependency documents ⇒ the legacy behavior exactly).
+    """
+    if not dependency_documents and spec is None:
+        return None
+
+    selected = _select_dependency_artifact_outputs(
+        project_root, config, dependency_documents, spec, match_outputs=coverage is not None,
+    )
+    tier2 = selected.tier2
+
     # Two-tier budget: Tier-1 (distance-1) full content, degrading to signatures on
     # overflow but NEVER below (with telemetry); Tier-2 gets the remaining budget
     # under the existing full→names→paths ladder. Byte-identical to the shipped
@@ -3561,8 +3628,8 @@ def _dependency_artifact_files_context(
     incomplete_directories: set[str] = set()
     expanded_paths: set[Path] = set()
     tier1_files = list(_read_dependency_artifacts(
-        project_root, tier1, incomplete_tier1, declared_producers=tier1_declared,
-        outputs_by_id=outputs_by_id,
+        project_root, selected.tier1, incomplete_tier1, declared_producers=selected.tier1_declared,
+        outputs_by_id=selected.outputs_by_id,
         exclude_patterns=scan_exclude_patterns(config), expanded_paths=expanded_paths,
         incomplete_directories=incomplete_directories,
     ))
@@ -3584,10 +3651,10 @@ def _dependency_artifact_files_context(
         # Existing-output coverage handles files this task owns. Leave the
         # rendered prompt and its budget accounting intact for all commands.
         own_outputs = {project_root / path for path in (*spec.expected_outputs, *spec.output_paths)}
-        coverage.unmatched_plan_task = bool(plan_records) and not matched_task
+        coverage.unmatched_plan_task = selected.unmatched_plan_task
         coverage.incomplete_near_dependencies = (
             bool(incomplete_directories)
-            or any(dep_id not in outputs_by_id for dep_id in direct_dependencies)
+            or any(dep_id not in selected.outputs_by_id for dep_id in selected.direct_dependencies)
             or any(project_root / path not in own_outputs for path in incomplete_tier1 or ())
         )
         coverage.incomplete_distant_artifacts = len(
@@ -4148,7 +4215,7 @@ def _build_implementation_prompt(
         "ABSOLUTE PROHIBITION: Outputting prose, planning notes, TODO markers, or files outside the requested output paths is a CRITICAL ERROR.",
         "",
         "Design document content:",
-        design_context.content.rstrip(),
+        design_reader_text(design_context.content).rstrip(),
     ])
 
     if spec.dependency_design_nodes:
@@ -4262,7 +4329,7 @@ def _build_implementation_prompt(
         lines.extend(
             [
                 f"--- BEGIN DEPENDENCY {document.path.as_posix()} ({document.node_id}) ---",
-                document.content.rstrip(),
+                design_reader_text(document.content).rstrip(),
                 f"--- END DEPENDENCY {document.path.as_posix()} ---",
                 "",
             ]
@@ -4295,10 +4362,12 @@ def _build_implementation_prompt(
             for route in route_lines:
                 lines.append(f"- {route}")
             lines.append("")
-        lines.append(screen_flow_content[:SCREEN_FLOW_PROMPT_LIMIT].rstrip())
+        lines.append(design_prompt_excerpt(screen_flow_content, SCREEN_FLOW_PROMPT_LIMIT).rstrip())
         lines.extend(["--- END SCREEN-FLOW ---", ""])
 
-    if has_ui and _is_wrapper_task(spec.design_node, " ".join([*spec.output_paths, design_context.content])):
+    if has_ui and _is_wrapper_task(
+        spec.design_node, " ".join([*spec.output_paths, design_reader_text(design_context.content)]),
+    ):
         lines.extend(
             [
                 "--- WRAPPER COMPONENT RULES ---",

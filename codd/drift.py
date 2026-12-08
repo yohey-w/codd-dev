@@ -9,6 +9,7 @@ from typing import Any, Sequence
 
 from codd.coherence_adapters import drift_entry_to_event
 from codd.coherence_engine import DriftEvent, EventBus
+from codd.frontmatter import design_reader_text
 from codd.path_safety import require_project_path, resolve_project_path
 
 
@@ -362,7 +363,7 @@ def _extract_defined_design_tokens(design_md_path: Path) -> set[str]:
 
 def _extract_defined_design_tokens_fallback(design_md_path: Path) -> set[str]:
     try:
-        text = design_md_path.read_text(encoding="utf-8", errors="ignore")
+        text = design_reader_text(design_md_path.read_text(encoding="utf-8", errors="ignore"))
     except OSError:
         return set()
 

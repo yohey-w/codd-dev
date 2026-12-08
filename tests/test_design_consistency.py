@@ -1756,7 +1756,7 @@ def test_mixed_reports_rewrite_in_wave_order(tmp_path, monkeypatch):
     assert [(entry["rewritten"], entry["quote"]) for entry in entries] == [(PEER, DISPUTE), (CONSUMER, self_dispute)]
 
 
-def test_reconciliation_updates_the_operation_flow_mirror(tmp_path, monkeypatch):
+def test_reconciliation_updates_operation_flow_in_body(tmp_path, monkeypatch):
     from codd.frontmatter import parse_frontmatter
 
     project = _project(tmp_path)
@@ -1802,7 +1802,9 @@ def test_reconciliation_updates_the_operation_flow_mirror(tmp_path, monkeypatch)
     assert calls == ["generate", "scope", "rewrite"]
     enforce_design_consistency(project, config, complete=True)
     document = parse_frontmatter((project / output).read_text(encoding="utf-8"))
-    assert document.mapping["codd"]["operation_flow"]["operations"][0]["expected_outcomes"] == ["generic rejection"]
+    assert "operation_flow" not in document.mapping
+    assert "operation_flow" not in document.mapping["codd"]
+    assert "- id: show-result\n      expected_outcomes: [generic rejection]\n```" in document.body
     assert decision in document.body
     assert not (project / RECONCILIATION_FAILURES).exists()
 

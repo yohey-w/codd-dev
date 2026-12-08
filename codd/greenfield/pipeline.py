@@ -1060,6 +1060,10 @@ class GreenfieldPipeline:
             rounds = config_section.get("implement_test_feedback_rounds", 1)
             resolved["implement_test_feedback"] = True
             resolved["implement_test_feedback_rounds"] = 1 if rounds is None else rounds
+        concurrency = config_section.get("implement_concurrency", 1)
+        if type(concurrency) is not int or concurrency != 1:
+            # Keep the default out of the session to preserve its serialized form.
+            resolved["implement_concurrency"] = concurrency
         return resolved
 
     # ── notifications (notify-only, never blocking) ─────────
@@ -1854,10 +1858,24 @@ class GreenfieldPipeline:
         # coherence gates remain the authorities on whether the build is certifiable.
         self._ensure_test_runner(project_root)
 
+        parallel_until = 0
+        parallel = None
+        concurrency = options.get("implement_concurrency", 1)
+        if type(concurrency) is not int or concurrency != 1:
+            from codd.greenfield.parallel_implement import ParallelImplement
+
+            parallel = ParallelImplement(self, project_root, record, options)
         implement_config = None
-        for task in tasks:
+        for index, task in enumerate(tasks):
             if record["units"][task.task_id] == STATUS_DONE:
                 continue
+            if parallel is not None and index >= parallel_until:
+                group = parallel.group(tasks, index)
+                if len(group) > 1:
+                    parallel_until = index + len(group)
+                    parallel.run(group)
+                    if record["units"][task.task_id] == STATUS_DONE:
+                        continue
             written_files: dict[str, FileWrite] = {}
             runner = self.implement_task_runner or partial(
                 self._default_implement_task_runner, written_files=written_files,
@@ -3443,6 +3461,7 @@ class GreenfieldPipeline:
         chunk_size: int | None,
         timeout_per_chunk: int,
         written_files: dict[str, FileWrite] | None = None,
+        prepared_steps: tuple[list[str], int] | None = None,
     ) -> str:
         from codd.config import load_project_config
         from codd.implementer import implement_tasks
@@ -3466,10 +3485,13 @@ class GreenfieldPipeline:
                 "(no authored artifact; release gate enforced at verify)"
             )
 
-        output_paths = list(task.output_paths) if task.output_paths else _output_paths_for_task(config, task)
-        approved = _derive_and_approve_steps(
-            project_root, config, task, output_paths, ai_command=ai_command, echo=self.echo
-        )
+        if prepared_steps is None:
+            output_paths = list(task.output_paths) if task.output_paths else _output_paths_for_task(config, task)
+            approved = _derive_and_approve_steps(
+                project_root, config, task, output_paths, ai_command=ai_command, echo=self.echo
+            )
+        else:
+            output_paths, approved = prepared_steps
 
         if chunk_size:
             import codd.cli as cli_module
@@ -5167,6 +5189,7 @@ def _derive_and_approve_steps(
     *,
     ai_command: str | None,
     echo: Callable[[str], None],
+    cache_dir: Path | None = None,
 ) -> int:
     """``codd implement plan --task T`` + ``codd implement steps --task T --approve --all``.
 
@@ -5193,11 +5216,14 @@ def _derive_and_approve_steps(
         nodes = cli_module._plan_design_doc_nodes(project_root, ())
         command = ai_command or cli_module._impl_step_command(config)
         deriver = deriver_cls(get_ai_command(config, project_root, command_override=command))
+        cache_context = {"project_root": project_root}
+        if cache_dir is not None:
+            cache_context["cache_dir"] = cache_dir
         deriver.derive_steps(
             spec,
             nodes,
             {
-                "project_root": project_root,
+                **cache_context,
                 "force": False,
                 "dry_run": False,
                 "write_cache": True,
@@ -5205,7 +5231,7 @@ def _derive_and_approve_steps(
                 "project_context": {"project": config.get("project", {})},
             },
         )
-        cache_path = impl_step_cache_path(spec, {"project_root": project_root})
+        cache_path = impl_step_cache_path(spec, cache_context)
         if read_impl_step_cache(cache_path) is None:
             return 0
         return approve_cached_impl_steps(cache_path, approve_all=True)

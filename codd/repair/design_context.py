@@ -27,6 +27,7 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable
 
+from codd.frontmatter import design_reader_text
 from codd.path_safety import resolve_project_path
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -251,7 +252,7 @@ def design_closure_documents(
         body = _read_body(project_root, node)
         if not body:
             continue
-        truncated = body[:remaining]
+        truncated = design_reader_text(body)[:remaining]
         remaining -= len(truncated)
         docs.append((_node_path(node) or nid, truncated))
     return docs

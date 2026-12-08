@@ -11,9 +11,11 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
+from codd.frontmatter import design_reader_text
 from codd.path_safety import resolve_project_path
 
 if TYPE_CHECKING:
+    from codd.frontmatter import ParsedFrontmatter
     from codd.generator import WaveArtifact
 
 
@@ -274,6 +276,7 @@ def _exact_value(value: Any) -> str:
 
 
 def parse_behavior_contract(text: str, path: str) -> BehaviorContract | None:
+    text = design_reader_text(text)
     try:
         blocks = _contract_blocks(text)
     except ValueError as exc:
@@ -353,10 +356,23 @@ def without_behavior_contract(text: str) -> str:
     return "".join([*lines[:first], *lines[last + 1:]])
 
 
+def validate_operation_flow_update(before: ParsedFrontmatter | str, after: str, output: str) -> None:
+    """Check that the complete document to be saved still exposes its body declaration."""
+    from codd.frontmatter import design_operation_flow
+
+    original = design_operation_flow(before)
+    if original is None or original[0] is None:
+        return
+
+    proposed = design_operation_flow(after)
+    if proposed is None or proposed[0] is None:
+        raise ValueError(f"{output}: rewrite must retain the operation_flow body declaration")
+
+
 def validate_document_role(
     artifact: WaveArtifact, text: str, *, required: bool, operation_flow_owner_elsewhere: bool = False,
 ) -> BehaviorContract | None:
-    from codd.frontmatter import codd_block, parse_frontmatter
+    from codd.frontmatter import codd_block, design_operation_flow, parse_frontmatter
     from codd.generator import _extract_operation_flow_contract
     from codd.requirements_meta import normalize_operation_flow, operation_flow_operations
 
@@ -379,7 +395,9 @@ def validate_document_role(
     if frontmatter.error:
         raise ValueError(f"{artifact.output}: {frontmatter.error_message}")
     try:
-        body_flow = _extract_operation_flow_contract(frontmatter.body, strict=True)
+        declaration = design_operation_flow(frontmatter, strict=True)
+        body_flow = (_extract_operation_flow_contract(frontmatter.body, strict=True)
+                     if declaration is None else declaration[0])
     except ValueError as exc:
         raise ValueError(f"{artifact.output}: {exc}") from exc
     metadata_flow = normalize_operation_flow(

@@ -39,6 +39,44 @@ class _Trial:
 
 _session: ContextVar[_Session | None] = ContextVar("ai_usage_session", default=None)
 _trial: ContextVar[_Trial | None] = ContextVar("ai_usage_trial", default=None)
+_buffer: ContextVar[list[dict] | None] = ContextVar("ai_usage_buffer", default=None)
+_buffer_stage: ContextVar[str | None] = ContextVar("ai_usage_buffer_stage", default=None)
+
+
+@contextmanager
+def buffer_usage(*, stage: str | None = None):
+    """Hold events for ordered delivery without changing routing or attempt indices."""
+    events: list[dict] = []
+    token = _buffer.set(events)
+    stage_token = _buffer_stage.set(stage)
+    try:
+        yield events
+    finally:
+        _buffer_stage.reset(stage_token)
+        _buffer.reset(token)
+
+
+def current_usage_stage() -> str:
+    import click
+
+    ctx = click.get_current_context(silent=True)
+    names = []
+    while ctx is not None and ctx.parent is not None:
+        if ctx.info_name:
+            names.append(ctx.info_name)
+        ctx = ctx.parent
+    return " ".join(reversed(names))
+
+
+def append_buffered_usage(project_root: Path, events: list[dict]) -> None:
+    if not events:
+        return
+    try:
+        if (path := resolve_usage_log(project_root=project_root)) is not None:
+            for event in events:
+                _append(path, event)
+    except Exception:
+        pass  # Recording must never change the AI call's result.
 
 
 def resolve_usage_log(config: Mapping[str, Any] | None = None, project_root=None) -> Path | None:
@@ -79,15 +117,9 @@ def usage_session(config=None, project_root=None, stage: str | None = None):
             path = resolve_usage_log(config, project_root)
             if path is not None:
                 if stage is None:
-                    import click
-
-                    ctx = click.get_current_context(silent=True)
-                    names = []
-                    while ctx is not None and ctx.parent is not None:
-                        if ctx.info_name:
-                            names.append(ctx.info_name)
-                        ctx = ctx.parent
-                    stage = " ".join(reversed(names))
+                    stage = _buffer_stage.get()
+                    if stage is None:
+                        stage = current_usage_stage()
                 token = _session.set(_Session(path, stage or ""))
         except Exception:
             pass  # Recording must never change the AI call's result.
@@ -113,6 +145,9 @@ def command_metadata(command, model: str | None = None) -> tuple[str, str]:
 
 
 def _append(path: Path, record: dict) -> None:
+    if (events := _buffer.get()) is not None:
+        events.append(record)
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(record, ensure_ascii=True) + "\n")

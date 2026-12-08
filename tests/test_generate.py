@@ -494,7 +494,7 @@ def test_unmanaged_generation_prompts_match_legacy_bytes(tmp_path, mock_ai_cli):
     assert [hashlib.sha256(prompt.encode("utf-8")).hexdigest() for prompt in prompts] == [
         "e3d31e09da3aca3b83717c25fdc0e248ce344557c9a06b9cdf650eeec447d5a5",
         "6a0fee70eb4c0805a2e4ceedeedc5c9ae6de13d8aae2d0a7c5bfa47d01ab6402",
-        "826b2b07de2befcdd3c245de61062936bf2a9ac19704187fb23c158ce3c1aa1b",
+        "cf0206fedf3df71768ab37e563913ad23c3a8b765330c025b3e10d6082286649",
         "6ed6b6f9cd34175e54314a02bdd8e7272275a2dc937f30ff33b724d23c3cbc1d",
     ]
 
@@ -515,7 +515,7 @@ def test_explicitly_disabled_generation_prompts_match_legacy_bytes(tmp_path, moc
 
     # Opting out of design consistency still routes verification conditions to the test strategy.
     assert hashlib.sha256(mock_ai_cli[2]["input"].encode("utf-8")).hexdigest() == (
-        "a79456af4d4695ec770924c5a3549e7ca8895ade6d935487faa5ad12918392bf"
+        "5ff2443732faa5c8358b08033cbc722f8aae485efe7b606f8053e8bb6beea69d"
     )
 
 
@@ -1284,7 +1284,7 @@ def test_render_document_strips_markdown_fences_from_test_code():
     assert "import" in result
 
 
-def test_render_document_lifts_operation_flow_yaml_block_into_frontmatter():
+def test_render_document_keeps_operation_flow_yaml_block_in_body():
     artifact = generator_module.WaveArtifact(
         wave=2,
         node_id="design:operations",
@@ -1315,10 +1315,9 @@ operation_flow:
     result = generator_module._render_document(artifact, [], [], body)
     frontmatter = yaml.safe_load(result.split("---", 2)[1])
 
-    operation = frontmatter["codd"]["operation_flow"]["operations"][0]
-    assert operation["id"] == "assign_item"
-    assert operation["actor"] == "operator"
-    assert operation["expected_outcomes"] == ["assignment persists"]
+    assert "operation_flow" not in frontmatter["codd"]
+    assert frontmatter["codd"]["depends_on"] == artifact.depends_on
+    assert result.split("---", 2)[2].lstrip("\n") == body
 
 
 @pytest.mark.parametrize(

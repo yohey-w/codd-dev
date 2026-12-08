@@ -68,7 +68,7 @@ APPENDIX = (
 BASELINE = {
     "prompt:elicit": "01e238f4a4d36403d89a6d845de6de58462fff331bcc289abe4d94d89c5a70cf",
     "prompt:plan": "08df635a92f757161394bd294359d5f2e3a3d0dd7311e46644090898eb8fb8af",
-    "prompt:generate": "6631cccae0e1862c451f3bd1f6bb552ae12b4c0191cdfbe0e30f76184c1321f0",
+    "prompt:generate": "0b864ac6c2a8eda2fcfb70469e38ae2cae75c5c100d89dede3c7bbd5bb301415",
     "codd/codd.yaml": "99e3da4b619e9935dfee0562ab50269b350f299d02c0d219a5ad04401efce8ae",
     "docs/design/reservations.md": "4a34d0c2f68f023ee5f2a4268f84091ee1c93236266de63b9c78951a47ed57c4",
     "docs/requirements/requirements.md": "b6284e2bf91f8758d9ae6ff08182872a9a2a6914e635806fae13d43b11382000",
@@ -122,7 +122,7 @@ def quiet_later_stages(monkeypatch):
 
 @pytest.mark.parametrize("entrypoint", ["individual", "greenfield"])
 def test_without_opt_in_keeps_baseline(tmp_path, monkeypatch, quiet_later_stages, entrypoint):
-    # Keep the baseline outside the generation prompt's verification guidance.
+    # Match main at 99a8785 with the W43 guidance in the generation prompt.
     project = make_project(tmp_path / "reading-room")
     monkeypatch.setattr(apply, "_utc_timestamp", lambda: "2026-01-02T03:04:05Z")
     monkeypatch.setattr(pipeline, "_utc_now", lambda: "2026-01-02T03:04:05Z")

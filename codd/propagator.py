@@ -17,6 +17,7 @@ from codd.path_safety import resolve_project_path
 from codd.coherence_engine import DriftEvent, EventBus, Orchestrator, use_coherence_bus
 from codd.confidence import classify_band as _confidence_classify_band
 from codd.confidence import thresholds_from_config
+from codd.design_consistency import validate_operation_flow_update
 from codd.fixup_drift_strategies import FixProposal, get_strategy
 from codd.generator import (
     _invoke_ai_command,
@@ -1912,6 +1913,6 @@ def _sanitize_update_body(body: str) -> str:
 
 def _write_updated_doc(doc_path: Path, original_content: str, new_body: str) -> None:
     """Replace the body of a design document while preserving frontmatter."""
-    doc_path.write_text(
-        render_updated_doc_content(original_content, new_body), encoding="utf-8"
-    )
+    updated = render_updated_doc_content(original_content, new_body)
+    validate_operation_flow_update(original_content, updated, str(doc_path))
+    doc_path.write_text(updated, encoding="utf-8")

@@ -17,6 +17,7 @@ from codd.config import load_project_config
 from codd.dag import Node
 from codd.deployment.providers.ai_command import SubprocessAiCommand
 from codd.deployment.providers.ai_command_factory import get_ai_command
+from codd.frontmatter import design_reader_text, has_operation_flow_mirror, with_design_operation_flow
 from codd.path_safety import resolve_project_path
 from codd.requirements_meta import normalize_operation_flow, operation_flow_operations
 
@@ -683,7 +684,7 @@ def _design_doc_records(design_docs: list[Node], context: Mapping[str, Any]) -> 
                 "id": node.id,
                 "kind": node.kind,
                 "path": node.path,
-                "content": _node_content(node, project_root),
+                "content": design_reader_text(_node_content(node, project_root)),
                 "attributes": {key: value for key, value in node.attributes.items() if key != "content"},
             }
         )
@@ -767,6 +768,8 @@ def _operations_from_frontmatter(content: str) -> list[dict[str, Any]]:
         return []
     if not isinstance(payload, Mapping):
         return []
+    if not has_operation_flow_mirror(payload):
+        payload = with_design_operation_flow(content, payload)
     codd_meta = payload.get("codd")
     if not isinstance(codd_meta, Mapping):
         codd_meta = {}
