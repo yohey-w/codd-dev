@@ -1258,6 +1258,7 @@ def test_test_generation_prompt_omits_e2e_rule_for_browser_modality():
     assert "E2E no-runtime-import contract" not in prompt
     # The shared test-helper symbol rule (ungated) is still present.
     assert "Test-helper import coherence" in prompt
+    assert prompt.count("avoid a name that the standard library or a project dependency already uses") == 1
 
 
 def _test_authoring_prompt(feedback: str | None = None) -> str:
