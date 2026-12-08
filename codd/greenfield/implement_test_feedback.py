@@ -1347,6 +1347,20 @@ class _Feedback:
             self.snapshot.restore(proposed, current=current)
         return proposed, restored
 
+    def remove_empty_outside_directories(self, scope, before, proposed):
+        # Remove children first. rmdir also checks for contents omitted by the snapshot.
+        for rel in sorted(proposed.keys() - before.keys(), reverse=True):
+            entry = proposed[rel]
+            path = Path(rel)
+            if not stat.S_ISDIR(entry.mode) or self.allowed_change(path, scope, None, entry):
+                continue
+            try:
+                (self.root / path).rmdir()
+            except OSError:
+                # The scope check will reject any directory we could not remove.
+                continue
+            del proposed[rel]
+
     def attempt(self, round_record, task, failures, suite, unstable, *, body=False, handoff=False):
         owner = task.task_id
         before = self.target
@@ -1406,6 +1420,8 @@ class _Feedback:
                     if restored:
                         attempt["restored_test_runtime_paths"] = restored
                         attempt["restored_test_runtime_count"] = len(restored)
+                if evaluate:
+                    self.remove_empty_outside_directories(scope, before, proposed)
                 if evaluate and not body and self.only_log_appends(before, proposed):
                     claim = self.read_claim(claim_file, case_ids)
                 if evaluate and reason is None and claim is None:
