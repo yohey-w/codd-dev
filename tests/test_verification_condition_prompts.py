@@ -3,7 +3,9 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 
+from codd import generator
 from codd.elicit.decisions import _decision_prompt
 from codd.elicit.finding import Finding
 from codd.generator import DependencyDocument, WaveArtifact, _DesignRewrite, _build_generation_prompt
@@ -78,7 +80,8 @@ def test_design_generation_prompt_traces_verification_conditions():
     assert "Copy the owner's exact spec id, surface name, input and conditions" in prompt
 
 
-def test_design_reconciliation_prompt_traces_verification_conditions(tmp_path, monkeypatch):
+@pytest.mark.parametrize("opt_in", [{}, {"omit_verification_conditions": True}], ids=["default", "omit"])
+def test_design_reconciliation_prompt_traces_verification_conditions(tmp_path, monkeypatch, opt_in):
     dependency = DependencyDocument(
         "design:parser", Path("docs/design/parser.md"), "The parser reports only whether it accepted the file."
     )
@@ -106,11 +109,15 @@ def test_design_reconciliation_prompt_traces_verification_conditions(tmp_path, m
 
     monkeypatch.setattr("codd.generator._invoke_ai_command", fake_invoke)
 
-    assert rewrite.draft(DESIGN, [dependency], "fake-ai", None, tmp_path) == after
+    assert rewrite.draft(DESIGN, [dependency], "fake-ai", None, tmp_path, **opt_in) == after
     assert len(prompts) == 2
     for prompt in prompts:
-        assert prompt.count(NO_VERIFICATION_GUIDANCE) == 1
-        assert all(line not in prompt for line in VERIFICATION_GUIDANCE.splitlines())
+        if opt_in:
+            assert prompt.count(NO_VERIFICATION_GUIDANCE) == 1
+            assert all(line not in prompt for line in VERIFICATION_GUIDANCE.splitlines())
+        else:
+            _assert_verification_guidance(prompt)
+            assert NO_VERIFICATION_GUIDANCE not in prompt
         assert dependency.content in prompt
         assert new_rule not in prompt
         assert (
@@ -120,29 +127,73 @@ def test_design_reconciliation_prompt_traces_verification_conditions(tmp_path, m
 
 
 @pytest.mark.parametrize(
-    "output",
+    ("output", "omit"),
     [
-        "docs/requirements/import.md", "docs/design/import.md", "docs/detailed_design/import.md",
-        "docs/plan/import.md", "docs/governance/import.md", "docs/operations/import.md", "docs/other/import.md",
-        STRATEGY_OUTPUT, REFERENCE_OUTPUT,
+        ("docs/requirements/import.md", False), ("docs/requirements.md", False), ("REQUIREMENTS.md", False),
+        ("docs/design/import.md", True), ("docs/detailed_design/import.md", True),
+        ("docs/plan/import.md", True), ("docs/governance/import.md", True), ("docs/operations/import.md", True),
+        ("docs/other/import.md", False), (STRATEGY_OUTPUT, False), (REFERENCE_OUTPUT, False),
     ],
 )
-def test_generation_routes_verification_guidance_by_document_type(output):
+def test_generation_routes_verification_guidance_by_document_type(output, omit, tmp_path):
     conventions = [{"targets": ["import"], "reason": "Reject invalid records."}]
-    prompt = _build_generation_prompt(replace(DESIGN, output=output), [REQUIREMENTS], conventions, behavior_contract=True)
+    artifact = replace(DESIGN, output=output)
+    baseline = _build_generation_prompt(artifact, [REQUIREMENTS], conventions, behavior_contract=True)
+    _assert_verification_guidance(baseline)
+    assert NO_VERIFICATION_GUIDANCE not in baseline
+    assert "and verification measure" in baseline
+    prompt = _build_generation_prompt(
+        artifact, [REQUIREMENTS], conventions, behavior_contract=True,
+        omit_verification_conditions=generator._omit_verification_conditions(tmp_path, {}, output),
+    )
 
-    expected = "give the local concrete design or cite its owning section"
-    if output in {STRATEGY_OUTPUT, REFERENCE_OUTPUT, "docs/requirements/import.md"}:
-        _assert_verification_guidance(prompt)
-        assert NO_VERIFICATION_GUIDANCE not in prompt
-        expected = "give the local concrete design and verification measure or cite its owning section"
-    else:
+    if omit:
         assert prompt.count(NO_VERIFICATION_GUIDANCE) == 1
         assert all(line not in prompt for line in VERIFICATION_GUIDANCE.splitlines())
-        assert "and verification measure" not in prompt
-    assert expected in prompt
+        assert prompt == baseline.replace(VERIFICATION_GUIDANCE, NO_VERIFICATION_GUIDANCE).replace(
+            " and verification measure", "",
+        )
+    else:
+        assert prompt == baseline
     assert prompt.count(REQUIREMENTS_VB_GUIDANCE) == (1 if output == STRATEGY_OUTPUT else 0)
     assert "Reject invalid records." in prompt
+
+
+@pytest.mark.parametrize("section", ["acceptance_evidence", "requirement_reconciliation", "test_coverage"])
+@pytest.mark.parametrize("pin", ["docs/design/../design/import.md", "docs/design", STRATEGY_OUTPUT])
+@pytest.mark.parametrize("on_disk", [False, True], ids=["pending", "existing"])
+def test_configured_evidence_controls_generation_guidance(tmp_path, monkeypatch, section, pin, on_disk):
+    config_path = tmp_path / "codd/codd.yaml"
+    config_path.parent.mkdir()
+    config_path.write_text(yaml.safe_dump({
+        "generate": {"design_consistency": False},
+        "wave_config": {"1": [{"node_id": DESIGN.node_id, "output": DESIGN.output, "title": DESIGN.title}]},
+        section: {"docs": [pin]},
+    }), encoding="utf-8")
+    output = tmp_path / DESIGN.output
+    body = "## Overview\n\nAn empty import succeeds.\n"
+    if on_disk:
+        output.parent.mkdir(parents=True)
+        output.write_text(body, encoding="utf-8")
+    prompts = []
+
+    def fake_invoke(command, prompt):
+        assert command == "fake-ai"
+        prompts.append(prompt)
+        return body
+
+    monkeypatch.setattr(generator, "_invoke_ai_command", fake_invoke)
+    [result] = generator.generate_wave(tmp_path, 1, force=True, ai_command="fake-ai")
+
+    assert result.status == "generated"
+    assert prompts
+    for prompt in prompts:
+        if pin == STRATEGY_OUTPUT:
+            assert prompt.count(NO_VERIFICATION_GUIDANCE) == 1
+            assert all(line not in prompt for line in VERIFICATION_GUIDANCE.splitlines())
+        else:
+            _assert_verification_guidance(prompt)
+            assert NO_VERIFICATION_GUIDANCE not in prompt
 
 
 @pytest.mark.parametrize("output", [STRATEGY_OUTPUT, REFERENCE_OUTPUT])
