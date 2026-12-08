@@ -10,6 +10,7 @@ from typing import Any
 
 import yaml
 
+from codd.design_consistency import strip_behavior_anchors
 from codd.frontmatter import apply_aliases, as_list as _as_list, parse_frontmatter, with_design_operation_flow
 from codd.path_safety import resolve_project_path
 from codd.requirements_meta import normalize_operation_flow
@@ -196,7 +197,7 @@ def extract_design_doc_metadata(
         # whose node_id cannot be read would otherwise silently drop a node.
         raise parsed.exception
     frontmatter: dict[str, Any] = parsed.mapping
-    body = parsed.body
+    body = strip_behavior_anchors(parsed.body)
 
     frontmatter = resolve_frontmatter_aliases(frontmatter, frontmatter_alias)
     frontmatter = with_design_operation_flow(parsed, frontmatter)

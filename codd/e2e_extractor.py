@@ -10,6 +10,7 @@ from typing import Any, Mapping, Optional
 import yaml
 
 from codd.action_outcome import canonical_action_verb
+from codd.design_consistency import strip_behavior_anchors
 from codd.frontmatter import design_reader_text, frontmatter_or_yaml_payload as _frontmatter_or_yaml_payload
 from codd.path_safety import resolve_project_path
 from codd.requirements_meta import (
@@ -378,7 +379,7 @@ class ScenarioExtractor:
 
     def _parse_requirements(self, path: Path) -> list[dict]:
         """Parse user stories and acceptance criteria from requirements.md."""
-        text = _strip_frontmatter(path.read_text(encoding="utf-8"))
+        text = _strip_frontmatter(strip_behavior_anchors(path.read_text(encoding="utf-8")))
         requirements = []
 
         for title, body in _iter_markdown_sections(text):

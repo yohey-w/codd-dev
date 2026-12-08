@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from codd.deployment.providers.ai_command import AiCommandError
+from codd.design_consistency import strip_behavior_anchors
 from codd.elicit.decisions import _MAX_ATTEMPTS, _ai_failure_message
 from codd.elicit.engine import ElicitEngine
 from codd.elicit.finding import Finding
@@ -101,7 +102,7 @@ def design_documents(project_root: Path) -> dict[str, str]:
             raise ValueError(f"Design document is outside the project: {artifact.output}")
         relative = confined.relative_to(project_root).as_posix()
         if relative not in documents:
-            documents[relative] = confined.read_text(encoding="utf-8")
+            documents[relative] = strip_behavior_anchors(confined.read_text(encoding="utf-8"))
     return documents
 
 
