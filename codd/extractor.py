@@ -20,6 +20,7 @@ import yaml
 
 from codd.bridge import load_bridge_registry
 from codd.discovery import DEFAULT_IGNORED_DIRS, default_exclude_patterns
+from codd.frontmatter import design_reader_text
 from codd.parsing import (
     AnsibleExtractor,
     BuildDepsExtractor,
@@ -1270,7 +1271,7 @@ class DocumentUrlLinker:
 
     def extract_urls(self, text: str, node_id: str = "") -> DocumentUrlLinkInfo:
         """Extract and normalize URLs from document text."""
-        raw = self._pattern.findall(text)
+        raw = self._pattern.findall(design_reader_text(text))
         normalized = sorted(set(self._normalize_url(url) for url in raw if url))
         return DocumentUrlLinkInfo(node_id=node_id, urls=normalized)
 

@@ -16,6 +16,7 @@ import yaml
 
 from codd.dag import Node
 from codd.deployment.providers.ai_command import AiCommandError, SubprocessAiCommand
+from codd.frontmatter import design_reader_text
 
 
 VModelLayer = Literal["requirement", "basic", "detailed"]
@@ -491,7 +492,7 @@ def design_doc_bundle(design_docs: list[Node], project_context: Mapping[str, Any
     project_root = Path(str(project_context.get("project_root") or Path.cwd())).resolve()
     parts: list[str] = []
     for node in design_docs:
-        content = _node_content(node, project_root)
+        content = design_reader_text(_node_content(node, project_root))
         layer = declarative_v_model_layer(node)
         header = {
             "id": node.id,

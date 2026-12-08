@@ -26,6 +26,7 @@ from codd.discovery import (
     scan_exclude_patterns,
     should_skip_path,
 )
+from codd.frontmatter import design_prompt_excerpt, design_reader_text
 from codd.generator import DependencyDocument, _load_project_config, _normalize_conventions
 from codd.design_consistency import enforce_design_consistency
 from codd.languages import resolve_assertion_guidance, resolve_test_framework_guidance
@@ -2177,6 +2178,8 @@ def _cited_step_design_context(
         except (OSError, UnicodeDecodeError):
             incomplete = True
             continue
+        if len(content) <= budget:
+            content = design_reader_text(content)
         if len(content) > budget:
             incomplete = True
             continue
@@ -2585,13 +2588,14 @@ def _select_screen_flow_routes_for_spec(
     if not routes:
         return []
 
-    relevant = [route for route in routes if _route_matches_spec(route, spec, design_content)]
+    searchable_design = design_reader_text(design_content)
+    relevant = [route for route in routes if _route_matches_spec(route, spec, searchable_design)]
     return relevant or routes[:20]
 
 
 def _parse_screen_flow_routes_from_text(screen_flow_content: str) -> list[str]:
     routes: list[str] = []
-    for match in _ROUTE_TOKEN_RE.finditer(screen_flow_content):
+    for match in _ROUTE_TOKEN_RE.finditer(design_reader_text(screen_flow_content)):
         route = _normalize_screen_flow_route(match.group(0))
         if route and route not in routes:
             routes.append(route)
@@ -2630,7 +2634,7 @@ def _normalize_route_segment(segment: str) -> str:
 
 
 def _skip_generation_enabled(design_content: str) -> bool:
-    return bool(_SKIP_GENERATION_RE.search(design_content))
+    return bool(_SKIP_GENERATION_RE.search(design_reader_text(design_content)))
 
 
 def _zero_generated_files_error(
@@ -2727,7 +2731,7 @@ def _candidate_generated_paths(spec: ImplementSpec, language: Any, design_conten
         spec.design_node,
         " ".join(spec.output_paths),
         " ".join(spec.dependency_design_nodes),
-        design_content,
+        design_reader_text(design_content),
     ]
     for field in fields:
         for match in re.findall(r"[\w@./-]+\.(?:tsx|jsx|vue|svelte|swift|kt|dart)\b", field or "", re.IGNORECASE):
@@ -2750,7 +2754,7 @@ def _candidate_generated_paths(spec: ImplementSpec, language: Any, design_conten
 def _spec_looks_ui_facing(spec: ImplementSpec, design_content: str) -> bool:
     return _is_ui_task(
         spec.design_node,
-        " ".join([*spec.output_paths, *spec.dependency_design_nodes, design_content]),
+        " ".join([*spec.output_paths, *spec.dependency_design_nodes, design_reader_text(design_content)]),
     )
 
 
@@ -4211,7 +4215,7 @@ def _build_implementation_prompt(
         "ABSOLUTE PROHIBITION: Outputting prose, planning notes, TODO markers, or files outside the requested output paths is a CRITICAL ERROR.",
         "",
         "Design document content:",
-        design_context.content.rstrip(),
+        design_reader_text(design_context.content).rstrip(),
     ])
 
     if spec.dependency_design_nodes:
@@ -4325,7 +4329,7 @@ def _build_implementation_prompt(
         lines.extend(
             [
                 f"--- BEGIN DEPENDENCY {document.path.as_posix()} ({document.node_id}) ---",
-                document.content.rstrip(),
+                design_reader_text(document.content).rstrip(),
                 f"--- END DEPENDENCY {document.path.as_posix()} ---",
                 "",
             ]
@@ -4358,10 +4362,12 @@ def _build_implementation_prompt(
             for route in route_lines:
                 lines.append(f"- {route}")
             lines.append("")
-        lines.append(screen_flow_content[:SCREEN_FLOW_PROMPT_LIMIT].rstrip())
+        lines.append(design_prompt_excerpt(screen_flow_content, SCREEN_FLOW_PROMPT_LIMIT).rstrip())
         lines.extend(["--- END SCREEN-FLOW ---", ""])
 
-    if has_ui and _is_wrapper_task(spec.design_node, " ".join([*spec.output_paths, design_context.content])):
+    if has_ui and _is_wrapper_task(
+        spec.design_node, " ".join([*spec.output_paths, design_reader_text(design_context.content)]),
+    ):
         lines.extend(
             [
                 "--- WRAPPER COMPONENT RULES ---",

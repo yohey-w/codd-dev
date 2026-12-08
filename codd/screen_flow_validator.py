@@ -8,6 +8,7 @@ import re
 from typing import Any
 
 from codd.coherence_engine import DriftEvent, EventBus
+from codd.frontmatter import design_reader_text
 
 
 @dataclass(frozen=True)
@@ -51,7 +52,7 @@ def parse_screen_flow_routes(screen_flow_path: Path) -> list[str]:
     if not screen_flow_path.exists():
         return []
 
-    text = screen_flow_path.read_text(encoding="utf-8", errors="ignore")
+    text = design_reader_text(screen_flow_path.read_text(encoding="utf-8", errors="ignore"))
     routes: list[str] = []
     for pattern in (_ROUTE_HEADING_RE, _ROUTE_FIELD_RE, _ROUTE_LIST_RE):
         routes.extend(_normalize_route(match.group("route")) for match in pattern.finditer(text))

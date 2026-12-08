@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from codd.design_consistency import validate_operation_flow_update
 from codd.fix.phenomenon_parser import PhenomenonAnalysis
 from codd.fix.templates_loader import load_template, render_template
 from codd.frontmatter import parse_frontmatter
@@ -98,6 +99,11 @@ def update_design_doc(
     _assert_codd_metadata_preserved(original_block, proposed)
     if not allow_delete:
         _assert_no_required_section_removed(original, proposed)
+
+    try:
+        validate_operation_flow_update(original, proposed, str(target_path))
+    except ValueError as exc:
+        raise DesignUpdateError(str(exc)) from exc
 
     diff = _make_diff(target_path, original, proposed)
     changed = original != proposed

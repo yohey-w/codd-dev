@@ -43,6 +43,7 @@ from codd.generator import (
     GenerationResult,
     WaveArtifact,
     _build_depended_by_map,
+    _existing_operation_flow_mirror,
     _invoke_ai_command,
     _is_detailed_design_output,
     _load_wave_artifacts,
@@ -59,6 +60,7 @@ from codd.git_evidence import (
     detect_supersession_chains,
 )
 from codd.iac_nfr import NfrCandidate, derive_iac_nfrs
+from codd.path_safety import resolve_project_path
 from codd.planner import ExtractedDocument, _load_extracted_documents
 from codd.project_types import ProjectCapabilities
 
@@ -206,6 +208,9 @@ def restore_wave(
             depended_by=depended_by_map.get(artifact.node_id, []),
             body=body,
             restoration_meta=restoration_meta,
+            keep_operation_flow_mirror=_existing_operation_flow_mirror(
+                resolve_project_path(project_root, artifact.output)
+            ),
         )
         output_path.write_text(content, encoding="utf-8")
         results.append(GenerationResult(node_id=artifact.node_id, path=output_path, status="restored"))
