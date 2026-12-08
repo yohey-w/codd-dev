@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from bisect import bisect_right
+from collections.abc import Iterable, Iterator, Set
 from dataclasses import dataclass, field, replace
-from itertools import chain
+from itertools import chain, groupby
 import json
 from pathlib import Path, PurePosixPath
 import re
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote as quote_id
 
 import yaml
 
@@ -23,12 +25,13 @@ if TYPE_CHECKING:
 CONTRACT_FENCE = re.compile(r"(?m)^[ \t]*```codd-behavior[ \t]*$")
 MARKDOWN_FENCE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
 _ID = r"[A-Za-z0-9][A-Za-z0-9_-]*"
-BEHAVIOR_ANCHOR_ID = re.compile(rf"b-{_ID}")
+_CASE_ANCHOR_ID = re.compile(rf"b-{_ID}")
+BEHAVIOR_ANCHOR_ID = re.compile(r"b-[A-Za-z0-9_.~%\-]+")
 _ANCHOR_TOKEN = re.compile(
-    rf'(?P<ticks>`+)[^`].*?(?<!`)(?P=ticks)(?!`)|<!--.*?(?:-->|$)|'
-    rf'(?<!\\)<a id="(?P<anchor>{BEHAVIOR_ANCHOR_ID.pattern})"></a>'
+    rf'(?<!`)(?P<ticks>`+)(?!`)(?:[^\n]|\n(?![ \t]*\n))*?(?<!`)(?P=ticks)(?!`)|'
+    rf'(?P<comment><!--.*?(?:-->|\Z))|(?<!\\)<a id="(?P<anchor>{BEHAVIOR_ANCHOR_ID.pattern})"></a>',
+    re.DOTALL,
 )
-_CASE_REFERENCE = re.compile(rf"({_ID})#({BEHAVIOR_ANCHOR_ID.pattern})")
 CONTRACT_GUIDANCE = """Behavior ownership and concrete examples:
 - For specifications shared across documents, use stable ids and one design owner per specification. Other documents cite that owner and describe its application, integration, or test evidence. Test documents can own VB ids, not the system behavior.
 - Under an existing section, emit exactly one fenced `codd-behavior` block with this YAML shape:
@@ -301,43 +304,147 @@ def _exact_value(value: Any) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False)
 
 
-def strip_behavior_anchors(text: str) -> str:
-    """Read Markdown without the invisible markers used by behavior declarations."""
+def _ownership_anchor_id(spec: str) -> str:
+    """Keep legacy spec keys intact and escape them only in the HTML ID."""
+    return f"b-{quote_id(spec, safe='')}"
+
+
+def _declared_anchor_ids(data: Any) -> set[str]:
+    if not isinstance(data, dict):
+        return set()
+    ownership = data.get("owns")
+    ids = set()
+    if isinstance(ownership, list):
+        ids.update(_ownership_anchor_id(spec) for spec in ownership if isinstance(spec, str))
+    for key in ("cases", "unresolved"):
+        entries = data.get(key)
+        if isinstance(entries, list):
+            ids.update(
+                entry["id"] for entry in entries
+                if isinstance(entry, dict) and "quote" not in entry and isinstance(entry.get("id"), str)
+            )
+    return ids
+
+
+def behavior_anchor_ids(text: str) -> set[str]:
+    """Read locally declared evidence IDs without validating the document."""
+    if "codd-behavior" not in text:
+        return set()
+    from codd.frontmatter import parse_frontmatter
+
+    body = parse_frontmatter(text).body
+    try:
+        blocks = _contract_blocks(body)
+        if len(blocks) == 1:
+            first, last = blocks[0]
+            return _declared_anchor_ids(yaml.load("\n".join(body.splitlines()[first + 1:last]), Loader=StrictDesignLoader))
+    except (ValueError, TypeError, yaml.YAMLError, RecursionError):
+        pass  # Readers leave malformed declarations to the consistency check.
+    return set()
+
+
+def strip_behavior_anchors(text: str, anchor_ids: Set[str] | None = None) -> str:
+    """Remove this document's markers. For excerpts, pass IDs from the full document."""
     if '<a id="b-' not in text:
         return text
+    if anchor_ids is None:
+        anchor_ids = behavior_anchor_ids(text)
+    if not anchor_ids:
+        return text
     lines = text.splitlines(keepends=True)
-    for number, _ in behavior_prose_lines(text):
-        lines[number - 1] = _ANCHOR_TOKEN.sub(
-            lambda match: "" if match["anchor"] else match[0], lines[number - 1],
-        )
+    spans = list(_behavior_anchor_spans(behavior_prose_lines(text), anchor_ids))
+    for number, start, end, _, _ in reversed(spans):
+        line = lines[number - 1]
+        lines[number - 1] = line[:start] + line[end:]
     return "".join(lines)
 
 
+_QUOTE_PREFIX = re.compile(r"^(?:[ \t]{0,3}>[ \t]?)+")
+_LIST_PREFIX = re.compile(r"^[ \t]{0,3}(?:[-+*]|\d+[.)])[ \t]+")
+_INDENTED_CODE = re.compile(r"^(?: {4}| {0,3}\t)")
+
+
 def behavior_prose_lines(text: str) -> Iterator[tuple[int, str]]:
-    """Yield body lines with their document line numbers, outside fenced code."""
+    """Yield body lines with their physical line numbers, outside code blocks."""
     from codd.frontmatter import parse_frontmatter
 
     body = parse_frontmatter(text).body
     offset = len(text.splitlines()) - len(body.splitlines())
     opened = None
+    fence_depth = 0
+    comment_open = False
     for number, line in enumerate(body.splitlines(), offset + 1):
-        fence = MARKDOWN_FENCE.fullmatch(line)
+        quote = _QUOTE_PREFIX.match(line)
+        depth = quote[0].count(">") if quote else 0
+        content = line[quote.end():] if quote else line
+        if opened is not None and depth < fence_depth:
+            opened = None
+        if opened is not None and depth > fence_depth:
+            continue
+        if opened is None:
+            comment = content.lstrip(" ")
+            if comment_open or (comment.startswith("<!--") and not _INDENTED_CODE.match(content)):
+                comment_open = "-->" not in comment
+                yield number, line
+                continue
+        candidate = _LIST_PREFIX.sub("", content) if opened is None else content
+        fence = MARKDOWN_FENCE.fullmatch(candidate)
         if fence:
             marker, tail = fence.groups()
             if opened is None:
                 opened = marker
+                fence_depth = depth
             elif marker.startswith(opened) and not tail.strip():
                 opened = None
-        elif opened is None:
+        elif opened is None and not _INDENTED_CODE.match(content):
             yield number, line
+
+
+def _behavior_anchor_spans(
+    prose: Iterable[tuple[int, str]], anchor_ids: Set[str],
+) -> Iterator[tuple[int, int, int, str, str]]:
+    # Inline code and comments can run across physical lines within a prose block.
+    numbered = enumerate(prose)
+    for _, group in groupby(numbered, key=lambda item: item[1][0] - item[0]):
+        lines = [line for _, line in group]
+        offsets = [0]
+        for _, line in lines:
+            offsets.append(offsets[-1] + len(line) + 1)
+        text = "\n".join(line for _, line in lines)
+        tokens = list(_ANCHOR_TOKEN.finditer(text))
+        # Whitespace preserves the column coordinates while removing comment text.
+        visible = []
+        previous = 0
+        for match in tokens:
+            if match["comment"]:
+                visible.extend((text[previous:match.start()], " " * len(match[0])))
+                previous = match.end()
+        visible_text = "".join([*visible, text[previous:]]) if visible else text
+        for match in tokens:
+            anchor = match["anchor"]
+            if anchor and anchor in anchor_ids:
+                index = bisect_right(offsets, match.start()) - 1
+                offset = offsets[index]
+                visible_line = visible_text[offset:offsets[index + 1]]
+                yield lines[index][0], match.start() - offset, match.end() - offset, anchor, visible_line
 
 
 _PARAGRAPH_START = re.compile(r"^\s*(?:#{1,6}\s|\||(?:[-+*]|\d+[.)])\s|>)")
 
 
+def _has_anchor_evidence(line: str, start: int, end: int) -> bool:
+    # Check the cell containing the tag, rather than a different cell on the row.
+    pipes = [match.start() for match in re.finditer(r"(?<!\\)\|", line)]
+    left = max((pipe + 1 for pipe in pipes if pipe < start), default=0)
+    right = next((pipe for pipe in pipes if pipe >= end), len(line))
+    cell = re.sub(r'<a id="[^"]*"></a>', "", line[left:right])
+    passage = _LIST_PREFIX.sub("", _QUOTE_PREFIX.sub("", cell)).strip()
+    return bool(passage and not re.match(r"#{1,6}(?:\s|$)", passage))
+
+
 def _anchor_paragraph(prose: dict[int, str], number: int) -> str:
     def line(index: int) -> str:
-        return strip_behavior_anchors(prose.get(index, "")).strip()
+        return prose.get(index, "").strip()
 
     if line(number).startswith("|"):
         return line(number)
@@ -366,7 +473,6 @@ def parse_behavior_contract(text: str, path: str) -> BehaviorContract | None:
     lines = text.splitlines()
     block_line = first + 1
     raw_source = "\n".join([*lines[:first], *([""] * (last - first + 1)), *lines[last + 1:]])
-    source = strip_behavior_anchors(raw_source)
 
     def quoted_location(quote: Any) -> str:
         quote = _string(quote, "quote")
@@ -377,33 +483,36 @@ def parse_behavior_contract(text: str, path: str) -> BehaviorContract | None:
         return f"{path}:{evidence.count(chr(10), 0, index) + 1}"
 
     prose: dict[int, str] = {}
-    anchors: dict[str, list[int]] = {}
+    anchors: dict[str, list[tuple[int, bool]]] = {}
     used: set[str] = set()
     anchor_errors: list[str] = []
 
-    def anchored_evidence(value: Any) -> tuple[str, str]:
+    def anchored_evidence(value: Any, *, ownership: bool = False) -> tuple[str, str]:
         nonlocal block_line
         if not used:
             # Legacy quotations can match the compatibility mirror, but an
             # anchor must identify a physical line in the Markdown file.
             block_line = first + 1 + len(original.splitlines()) - len(lines)
-            prose.update(behavior_prose_lines(original))
-            for number, line in prose.items():
-                for match in _ANCHOR_TOKEN.finditer(line):
-                    if match["anchor"]:
-                        anchors.setdefault(match["anchor"], []).append(number)
+            original_prose = dict(behavior_prose_lines(original))
+            for number, start, end, anchor, visible in _behavior_anchor_spans(original_prose.items(), anchor_ids):
+                anchors.setdefault(anchor, []).append((number, _has_anchor_evidence(visible, start, end)))
+            normalized = dict(enumerate(strip_behavior_anchors(original, anchor_ids).splitlines(), 1))
+            prose.update((number, normalized.get(number, "")) for number in original_prose)
         anchor = _string(value, "id")
-        if not BEHAVIOR_ANCHOR_ID.fullmatch(anchor):
+        if not ownership and not _CASE_ANCHOR_ID.fullmatch(anchor):
             raise ValueError(f"invalid behavior anchor id {anchor!r}; use b- followed by letters, digits, hyphens or underscores")
         if anchor in used:
             anchor_errors.append(f"duplicate declaration id {anchor!r}")
         used.add(anchor)
         locations = anchors.get(anchor, [])
         if len(locations) != 1:
-            detail = ", ".join(f"{path}:{line}" for line in locations) or "none"
+            detail = ", ".join(f"{path}:{line}" for line, _ in locations) or "none"
             anchor_errors.append(f'anchor <a id="{anchor}"></a> must occur once in the body; found {len(locations)} ({detail})')
             return f"{path}:{block_line}", ""
-        number = locations[0]
+        number, has_prose = locations[0]
+        if not has_prose:
+            anchor_errors.append(f'{path}:{number}: anchor <a id="{anchor}"></a> has no supporting prose in the body')
+            return f"{path}:{number}", ""
         return f"{path}:{number}", _anchor_paragraph(prose, number)
 
     try:
@@ -413,23 +522,25 @@ def parse_behavior_contract(text: str, path: str) -> BehaviorContract | None:
         ownership = data["owns"]
         if not isinstance(ownership, (dict, list)) or not isinstance(data["cases"], list):
             raise ValueError("owns must be a list of specification ids or a legacy mapping, and cases must be a list")
+        anchor_ids = _declared_anchor_ids(data)
+        source = strip_behavior_anchors(raw_source, anchor_ids)
         contract = BehaviorContract()
         if isinstance(ownership, dict):
             contract.owns = {_string(spec, "spec"): quoted_location(quote) for spec, quote in ownership.items()}
         else:
             for value in ownership:
                 spec = _string(value, "spec")
-                contract.owns[spec], _ = anchored_evidence(f"b-{spec}")
+                contract.owns[spec], _ = anchored_evidence(_ownership_anchor_id(spec), ownership=True)
         for case in data["cases"]:
             fields = set(case) if isinstance(case, dict) else set()
             if fields == {"id", "case_ref", "outcome"}:
-                ref = _CASE_REFERENCE.fullmatch(_string(case["case_ref"], "case_ref"))
-                if not ref:
+                spec, separator, target = _string(case["case_ref"], "case_ref").rpartition("#")
+                if not spec.strip() or not separator or not _CASE_ANCHOR_ID.fullmatch(target):
                     raise ValueError(f"invalid case_ref {case['case_ref']!r}; use spec-id#b-case-id")
                 if case["outcome"] not in ("accept", "reject"):
                     raise ValueError("outcome must be accept or reject")
                 location, passage = anchored_evidence(case["id"])
-                contract.cases.append(BehaviorReference(*ref.groups(), case["outcome"], path, location, passage))
+                contract.cases.append(BehaviorReference(spec, target, case["outcome"], path, location, passage))
                 continue
             core = {"spec", "surface", "input", "conditions", "outcome"}
             if fields not in (core | {"id"}, core | {"quote"}):

@@ -320,6 +320,33 @@ def test_screen_flow_citation_is_added_only_if_its_full_body_is_missing(project,
     assert (SOURCE_HEADING in prompt) == excerpt
 
 
+@pytest.mark.parametrize("screen", [False, True], ids=["citation", "screen-flow"])
+def test_v4_declared_anchor_does_not_count_against_step_source_budget(project, screen):
+    source = SOURCE
+    limit = SOURCE_LIMIT
+    if screen:
+        source = "docs/extracted/screen-flow.md"
+        limit = implementer.SCREEN_FLOW_PROMPT_LIMIT
+        project.register_designs(source)
+        _put(project.root, DESIGN, "# Primary design\n\nDescribe the UI.\n")
+        _put(project.root, "DESIGN.md", "---\ncolors:\n  primary: '#1a2b3c'\n---\n")
+    declaration = (
+        "```codd-behavior\nowns: [proof]\ncases: []\n```\n"
+    )
+    body = BODY + "\n" + "x" * (limit - len(BODY) - len(declaration) - 3) + "\n\n" + declaration
+    assert len(body) == limit
+    _put(project.root, source, body)
+    plain_route, plain_prompt = project.run(_step(source))
+    (project.root / OUTPUT).unlink()
+
+    _put(project.root, source, body.replace("First requirement.", '<a id="b-proof"></a>First requirement.'))
+    anchored_route, anchored_prompt = project.run(_step(source))
+
+    assert plain_route == anchored_route == "one-shot"
+    assert plain_prompt.count(body) == anchored_prompt.count(body) == 1
+    assert plain_prompt == anchored_prompt
+
+
 def test_adds_source_even_if_an_existing_output_excerpt_is_present(project, capsys):
     _put(project.root, SOURCE, BODY)
     project.config["implement"] = {"existing_output_files_prompt_limit": 28}

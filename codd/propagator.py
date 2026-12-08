@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import subprocess
+from collections.abc import Set
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -1033,8 +1034,8 @@ def _clean_yaml_value(value: str) -> str:
     return value
 
 
-def _parse_markdown_token_row(line: str) -> tuple[str, str] | None:
-    stripped = strip_behavior_anchors(line).strip()
+def _parse_markdown_token_row(line: str, *, anchor_ids: Set[str] = frozenset()) -> tuple[str, str] | None:
+    stripped = strip_behavior_anchors(line, anchor_ids).strip()
     if not stripped.startswith("|") or stripped.count("|") < 3:
         return None
     cells = [cell.strip() for cell in stripped.strip("|").split("|")]

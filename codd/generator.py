@@ -28,12 +28,14 @@ from codd.config import load_project_config
 from codd.design_consistency import (
     BEHAVIOR_ANCHOR_ID,
     BehaviorCase,
+    BehaviorReference,
     CONTRACT_GUIDANCE,
     DesignConsistencyError,
     DesignDisagreement,
     _contract_blocks,
     _depends_on,
     StrictDesignLoader,
+    behavior_anchor_ids,
     behavior_prose_lines,
     design_consistency_disabled,
     enforce_design_consistency,
@@ -1667,7 +1669,7 @@ def _reconcile_upstream_design(
         return skip(f"Could not read requirement documents: {exc}")
 
     def body(text: str) -> str:
-        return strip_behavior_anchors(without_behavior_contract(parse_frontmatter(text).body)).strip()
+        return without_behavior_contract(parse_frontmatter(strip_behavior_anchors(text)).body).strip()
 
     def context(outputs: set[str]) -> tuple[WaveArtifact, ...]:
         return tuple(by_output[output] for output in sorted(outputs, key=rank.__getitem__))
@@ -1860,10 +1862,13 @@ def _behavior_case_catalog(
     drafts = drafts if drafts is not None else {}
     catalog: list[dict[str, Any]] = []
     for item in artifacts:
-        if item.node_id == artifact.node_id or not is_behavior_owner_document(item.output):
+        if item.node_id == artifact.node_id or not is_behavior_document(item.output):
             continue
         reachable = _depends_on(artifact.node_id, item.node_id, dependencies)
-        if not (reachable or (include_legacy and set(item.modules).intersection(artifact.modules))):
+        neighbor = include_legacy and (
+            item.node_id in dependencies[artifact.node_id] or bool(set(item.modules).intersection(artifact.modules))
+        )
+        if not neighbor and not (reachable and is_behavior_owner_document(item.output)):
             continue
         try:
             if item.output in drafts:
@@ -1878,18 +1883,23 @@ def _behavior_case_catalog(
             continue
         cases = []
         for case in contract.cases:
-            if not isinstance(case, BehaviorCase) or case.spec not in contract.owns:
+            if isinstance(case, BehaviorReference):
+                if neighbor:
+                    cases.append({"spec": case.spec, "case_ref": case.describe(), "outcome": case.outcome})
+                continue
+            owned = case.spec in contract.owns
+            if not neighbor and not (reachable and owned and case.case_id is not None):
                 continue
             entry = {
                 "spec": case.spec, "surface": case.key[0], "input_json": case.key[1],
                 "conditions_json": case.key[2], "outcome": case.outcome,
             }
-            if reachable and case.case_id is not None:
+            if reachable and owned and case.case_id is not None:
                 entry["case_ref"] = f"{case.spec}#{case.case_id}"
-            elif not include_legacy:
-                continue
             cases.append(entry)
-        if cases:
+        if neighbor:
+            catalog.append({"document": item.output, "owns": list(contract.owns), "cases": cases})
+        elif cases:
             catalog.append({"document": item.output, "cases": cases})
     return catalog
 
@@ -1956,7 +1966,16 @@ def reconcile_design_artifact(
     source = without_behavior_contract(original)
     if source != original and not force:
         raise ValueError(f"{artifact.output}: declarations already exist. Use --force to refresh the block and its anchors.")
-    plain_source = strip_behavior_anchors(source) if source != original else source
+    anchor_ids = behavior_anchor_ids(original)
+    plain_source = without_behavior_contract(strip_behavior_anchors(original, anchor_ids))
+    existing = ""
+    if anchor_ids:
+        first, last = _contract_blocks(original)[0]
+        block = "".join(original.splitlines(keepends=True)[first:last + 1])
+        existing = (
+            "Keep the same case ids for unchanged cases. The existing anchors are in the source below.\n"
+            f"Existing declarations:\n{block}\n"
+        )
     numbered = "\n".join(f"{number}: {line}" for number, line in enumerate(plain_source.splitlines(), 1))
     catalog = _behavior_case_catalog(project_root, artifact, artifacts, include_legacy=True)
 
@@ -1979,7 +1998,8 @@ def reconcile_design_artifact(
         "CoDD will insert the tags. Do not return any of the existing text or propose edits.\n\n"
         f"Prioritize these review questions before selecting other boundary cases:\n{feedback or '(none)'}\n\n"
         f"Existing neighbor declarations:\n{yaml.safe_dump(catalog, allow_unicode=True)}\n"
-        f"--- BEGIN SOURCE {artifact.output} ---\n{plain_source}\n--- END SOURCE ---\n\n"
+        f"{existing}"
+        f"--- BEGIN SOURCE {artifact.output} ---\n{source}\n--- END SOURCE ---\n\n"
         f"Numbered source for anchor placement:\n{numbered}\n"
     )
     command = _resolve_ai_command(config, ai_command, command_name="generate")
@@ -2003,12 +2023,8 @@ def reconcile_design_artifact(
             else:
                 placements = yaml.load("\n".join(lines[last + 1:]), Loader=StrictDesignLoader)
                 anchored = _insert_extracted_anchors(plain_source, placements)
-                if anchored.endswith(("\n", "\r")) and _contract_blocks(anchored + block):
-                    updated = anchored + block
-                else:
-                    body = parse_frontmatter(anchored).body
-                    start = len(anchored) - len(body)
-                    updated = anchored[:start] + block + body
+                boundary = "" if anchored.endswith(("\n", "\r")) else separator
+                updated = f"{anchored}{boundary}{block}"
             validate_document_role(
                 artifact, updated, required=True,
                 operation_flow_owner_elsewhere=operation_flow_owner_elsewhere,

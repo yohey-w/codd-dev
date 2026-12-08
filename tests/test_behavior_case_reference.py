@@ -1,7 +1,9 @@
 import pytest
 import yaml
+from click.testing import CliRunner
 
 from codd.acceptance_evidence import parse_acceptance_criteria
+from codd.cli import main
 from codd.config import load_project_config
 from codd.dag import DAG, Node
 from codd.dag.builder import _add_plan_tasks
@@ -24,7 +26,7 @@ from codd.frontmatter import design_operation_flow, design_prompt_excerpt, desig
 from codd.generator import _validate_generated_body, generate_wave, reconcile_design_artifact
 from codd.implementer import _parse_screen_flow_routes_from_text
 from codd.knowledge_fetcher import _extract_sources
-from codd.propagator import _parse_markdown_token_row
+from codd.propagator import _parse_markdown_token_row, run_propagate
 from codd.requirement_reconciliation import parse_requirement_units
 from codd.screen_flow_validator import parse_screen_flow_routes
 from codd.verifiable_behavior_audit import parse_vb_references, parse_vb_table
@@ -238,12 +240,19 @@ def test_annotation_preserves_original_bytes(tmp_path, monkeypatch, ending):
     monkeypatch.setattr("codd.generator._invoke_ai_command", lambda *_: reply)
     reconcile_design_artifact(root, "design:import")
     result = file.read_bytes().decode()
-    assert strip_behavior_anchors(without_behavior_contract(result)).encode() == original.encode()
+    source = without_behavior_contract(strip_behavior_anchors(result))
+    if not ending:
+        # The appended fence needs the same separator as a legacy annotation.
+        assert source.endswith("\r\n\r\n")
+        source = source.removesuffix("\r\n\r\n")
+    assert source.encode() == original.encode()
     assert '<a id="b-c1"></a>' + ALLOW in result
     assert parse_behavior_contract(result, OWNER).cases[0].location.startswith(f"{OWNER}:")
 
 
 def test_body_readers_ignore_invisible_anchors(tmp_path):
+    from codd.design_consistency import behavior_anchor_ids
+
     plain = (
         "---\ncodd:\n  type: design\n---\n"
         "# Design\n\n## /items\n\n- Actions: Submit\n"
@@ -256,6 +265,12 @@ def test_body_readers_ignore_invisible_anchors(tmp_path):
     anchored = plain.replace("Submit", '<a id="b-c1"></a>Submit', 1).replace(
         "Submit once", '<a id="b-c2"></a>Submit once',
     ).replace("Read ", '<a id="b-u1"></a>Read ').replace("/items/submit", '<a id="b-r1"></a>/items/submit')
+    declaration = _behavior(
+        _reference() | {"id": "b-c1"}, _reference() | {"id": "b-c2"}, _reference(),
+        unresolved=[{"id": "b-u1", "documents": [OWNER, CONSUMER]}],
+    )
+    plain += declaration
+    anchored += declaration
     first = _write(tmp_path, "docs/design/plain.md", plain)
     second = _write(tmp_path, "docs/design/anchored.md", anchored)
     extractor = ScenarioExtractor(tmp_path)
@@ -277,7 +292,7 @@ def test_body_readers_ignore_invisible_anchors(tmp_path):
     for parse in (parse_acceptance_criteria, parse_requirement_units):
         assert parse(plain, "example") == parse(anchored, "example")
     assert _parse_markdown_token_row("| token-name | fallback |") == _parse_markdown_token_row(
-        '| token-name | <a id="b-c1"></a>fallback |',
+        '| token-name | <a id="b-c1"></a>fallback |', anchor_ids=behavior_anchor_ids(anchored),
     )
     assert design_operation_flow(parse_frontmatter(plain), strict=True)[0] == design_operation_flow(
         parse_frontmatter(anchored), strict=True,
@@ -298,7 +313,7 @@ def test_anchored_evidence_reports_file_lines_with_a_body_only_flow():
 
 def test_plan_task_outputs_ignore_anchors(tmp_path):
     path = "docs/plan/tasks.md"
-    original = "## P1 First task\nOutputs:\n  - result.txt\n"
+    original = "## P1 First task\nOutputs:\n  - result.txt\n\n" + _behavior(_reference() | {"id": "b-c1"})
     expected = DAG()
     _write(tmp_path, path, original)
     _add_plan_tasks(expected, tmp_path, {"plan_task_file": path})
@@ -312,9 +327,148 @@ def test_plan_task_outputs_ignore_anchors(tmp_path):
 
 def test_record_origin_uses_visible_design_text(tmp_path):
     root = _project(tmp_path)
-    text = _document("One sentence. A second sentence.")
+    text = _document("One sentence. A second sentence.", _behavior(_owned_case(), owns=[SPEC]))
     _write(root, OWNER, text)
     _write(root, CONSUMER, EXPECTED)
     before = design_documents(root)
     _write(root, OWNER, text.replace("A second", '<a id="b-c1"></a>A second'))
     assert before == design_documents(root)
+
+
+def test_v4_legacy_bookmark_remains_visible_to_readers():
+    bookmark = '<a id="b-bookmark"></a>'
+    body = f"{ALLOW}\n\n{bookmark}/other\n\n| VB-01 | {bookmark}Submit once | None |"
+    text = _document(body, _block(ALLOW, "accept", owner=True))
+    assert design_reader_text(text) == text
+    assert "/other" not in DocumentUrlLinker().extract_urls(text).urls
+    assert parse_vb_table(text)[0].description == f"{bookmark}Submit once"
+
+
+def test_v4_legacy_quote_matches_original_text_and_line(tmp_path):
+    root = _project(tmp_path)
+    quote = "The operation accepts this input."
+    marked = 'The operation <a id="b-bookmark"></a>accepts this input.'
+    path = _write(root, OWNER, _document(marked, _block(quote, "accept", owner=True)))
+    _write(root, CONSUMER, _document(DENY, _block(DENY, "reject")))
+    runner = CliRunner()
+    result = runner.invoke(main, ["generate", "--check-design", "--path", str(root)])
+    assert result.exit_code == 1
+    assert "quote is absent" in result.output
+    path.write_text(_document(f"{marked}\n\n{quote}", _block(quote, "accept", owner=True)))
+    result = runner.invoke(main, ["generate", "--check-design", "--path", str(root)])
+    assert result.exit_code == 1
+    assert f"{OWNER}:7 (accept)" in result.output
+    assert f"{OWNER}:5 (accept)" not in result.output
+
+
+@pytest.mark.parametrize("passage", [
+    "{tag}",
+    "| AC-01 | {tag} | text in another cell |",
+    "- {tag}",
+    "    {tag}A code sample.",
+    "  \t{tag}A code sample.",
+    "> ```text\n> {tag}A code sample.\n> ```",
+    "Some inline code: `example\n{tag}still code`.",
+    "<!-- sample\n{tag}comment text\n-->",
+    "<!-- sample\n```text\nfence in a comment\n```\n{tag}comment text\n-->",
+    "<!-- sample\ncomment text -->{tag}",
+    "{tag}<!-- comment text -->",
+])
+def test_v4_anchor_requires_visible_prose(tmp_path, passage):
+    root = _project(tmp_path)
+    _write(root, OWNER, _owner_text())
+    _write(root, CONSUMER, _document(
+        passage.format(tag='<a id="b-r1"></a>'), _behavior(_reference()),
+    ))
+    result = CliRunner().invoke(main, ["generate", "--check-design", "--path", str(root)])
+    assert result.exit_code == 1
+    assert CONSUMER in result.output and "invalid codd-behavior block" in result.output
+    assert "b-r1" in result.output
+
+
+def test_v4_force_keeps_unrelated_bookmark(tmp_path, monkeypatch):
+    root = _project(tmp_path)
+    bookmark = '<a id="b-bookmark"></a>'
+    before = _document(bookmark + ALLOW, _block(ALLOW, "accept", owner=True))
+    path = _write(root, OWNER, before)
+    _write(root, CONSUMER, _document(EXPECTED, _block(EXPECTED, "accept")))
+    response = _behavior(_owned_case(), owns=[SPEC]) + f"anchors: {{b-{SPEC}: 5, b-c1: 5}}"
+    monkeypatch.setattr("codd.generator._invoke_ai_command", lambda *_: response)
+    reconcile_design_artifact(root, "design:import", force=True)
+    assert bookmark + ALLOW in path.read_text()
+    assert without_behavior_contract(design_reader_text(path.read_text())) == without_behavior_contract(before)
+
+
+def test_v4_force_passes_existing_case_ids_and_preserves_consumer(tmp_path, monkeypatch):
+    root = _project(tmp_path)
+    _write(root, OWNER, _owner_text())
+    consumer = _write(root, CONSUMER, _consumer_text())
+    before = consumer.read_bytes()
+
+    def fake(_command, prompt):
+        source = prompt.split("--- BEGIN SOURCE", 1)[1].split("--- END SOURCE", 1)[0]
+        prior = prompt.partition("Existing declarations:\n")[2].split("--- BEGIN SOURCE", 1)[0]
+        case_id = "b-c1" if "id: b-c1" in prior and '<a id="b-c1"></a>' in source else "b-renamed"
+        return _behavior(_owned_case(id=case_id), owns=[SPEC]) + f"anchors: {{b-{SPEC}: 5, {case_id}: 5}}"
+
+    monkeypatch.setattr("codd.generator._invoke_ai_command", fake)
+    reconcile_design_artifact(root, "design:import", force=True)
+    assert consumer.read_bytes() == before
+    assert enforce_design_consistency(root, load_project_config(root), complete=True).cross_document_cases == 1
+
+
+def test_v4_force_includes_neighbor_ownership_and_consumer_cases(tmp_path, monkeypatch):
+    root = _project(tmp_path)
+    _write(root, OWNER, _owner_text())
+    _write(root, CONSUMER, _consumer_text())
+    response = _behavior(_owned_case(), owns=[SPEC]) + f"anchors: {{b-{SPEC}: 5, b-c1: 5}}"
+
+    def fake(_command, prompt):
+        catalog = yaml.safe_load(prompt.split("Existing neighbor declarations:\n", 1)[1].split("\n\n", 1)[0])
+        assert catalog == [{"document": CONSUMER, "owns": [], "cases": [
+            {"spec": SPEC, "case_ref": f"{SPEC}#b-c1", "outcome": "accept"},
+        ]}]
+        return response
+
+    monkeypatch.setattr("codd.generator._invoke_ai_command", fake)
+    reconcile_design_artifact(root, "design:import", force=True)
+
+
+def test_v4_reconcile_without_final_newline_survives_propagation(tmp_path, monkeypatch):
+    root = _project(tmp_path)
+    original = _document(ALLOW).rstrip()
+    path = _write(root, OWNER, original)
+    consumer = _write(root, CONSUMER, _consumer_text())
+    response = _behavior(_owned_case(), owns=[SPEC]) + f"anchors: {{b-{SPEC}: 5, b-c1: 5}}"
+    monkeypatch.setattr("codd.generator._invoke_ai_command", lambda *_: response)
+    reconcile_design_artifact(root, "design:import")
+    annotated = path.read_text()
+    config = load_project_config(root)
+    config["scan"] = {"source_dirs": ["src"]}
+    _write(root, "codd/codd.yaml", yaml.safe_dump(config))
+    monkeypatch.setattr("codd.propagator._get_changed_files", lambda *_: ["src/importer/change.txt"])
+    monkeypatch.setattr("codd.propagator._get_code_diff", lambda *_: "- old\n+ new\n")
+    monkeypatch.setattr(
+        "codd.propagator._invoke_ai_command",
+        lambda _, prompt: annotated if "Document: design:import\n" in prompt else consumer.read_text(),
+    )
+    assert "design:import" in run_propagate(root, update=True, ai_command="fake-ai").updated
+    assert enforce_design_consistency(root, config, complete=True).cross_document_cases == 1
+    assert design_reader_text(path.read_text()).startswith(original + "\n\n```codd-behavior\n")
+
+
+@pytest.mark.parametrize("spec, anchor", [
+    ("import.v1", "b-import.v1"),
+    ("import#external source", "b-import%23external%20source"),
+])
+def test_v4_legacy_spec_ids_work_with_ownership_anchors_and_references(tmp_path, spec, anchor):
+    root = _project(tmp_path)
+    config = load_project_config(root)
+    config["wave_config"]["1"][0]["behavior_owners"] = [spec]
+    body = f'<a id="{anchor}"></a><a id="b-c1"></a>{ALLOW}'
+    _write(root, OWNER, _document(body, _behavior(_owned_case(spec=spec), owns=[spec])))
+    _write(root, CONSUMER, _document(
+        '<a id="b-r1"></a>' + EXPECTED,
+        _behavior(_reference() | {"case_ref": f"{spec}#b-c1"}),
+    ))
+    assert enforce_design_consistency(root, config, complete=True).cross_document_cases == 1
