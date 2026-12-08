@@ -84,6 +84,7 @@ class DeclaredOutputs:
     def __init__(self, root: Path, outputs, *, expand_globs: bool = True):
         self.root = root
         self.paths: dict[Path, bool] = {}
+        self.explicit_files: set[Path] = set()
         self.excluded: dict[Path, bool] = {}
         self.test_runtime_paths: tuple[str, ...] = ()
         for raw in outputs:
@@ -91,7 +92,8 @@ class DeclaredOutputs:
             path = Path(name)
             absolute = path.is_absolute()
             relative = bool(path.parts) and not absolute and ".." not in path.parts and ":" not in name
-            if expand_globs and (absolute or relative) and _is_glob_decl(name):
+            glob = _is_glob_decl(name)
+            if expand_globs and (absolute or relative) and glob:
                 for match in iter_project_glob(root, name, follow_symlinks=False):
                     matched_path = match.relative_to(root)
                     if not matched_path.is_relative_to(_STATE_ROOT) and match.is_file():
@@ -102,9 +104,12 @@ class DeclaredOutputs:
             target = root / path
             if target.resolve() != target:
                 continue
-            self.paths[path] = target.is_dir() or (
+            directory = target.is_dir() or (
                 not target.exists() and (name.endswith("/") or not _declared_output_is_file_path(name))
             )
+            self.paths[path] = directory
+            if not directory and not glob and not name.endswith("/"):
+                self.explicit_files.add(path)
 
     def allows(self, path: Path) -> bool:
         if path.is_absolute():
@@ -574,10 +579,11 @@ class _Feedback:
     def add_provenance_claims(
         self, outputs: dict[str, DeclaredOutputs], written_claims: set[Path],
     ) -> None:
+        explicit_counts = Counter(path for scope in outputs.values() for path in scope.explicit_files)
         banners = []
         for rel, entry in sorted(self.target.items()):
             path = Path(rel)
-            if path in written_claims:
+            if path in written_claims or explicit_counts[path] == 1:
                 continue
             if stat.S_ISREG(entry.mode) and (design := _traceability_design(self.root, path, entry.data)):
                 banners.append((path, design))
