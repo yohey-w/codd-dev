@@ -1347,6 +1347,46 @@ class _Feedback:
             self.snapshot.restore(proposed, current=current)
         return proposed, restored
 
+    def forget_empty_outside_directories(self, scope, before, proposed):
+        # A new directory with no file or link below it carries no content.
+        # It is absent from the candidate target, so the next restore to that
+        # target removes it before any test runs. Nothing is removed here.
+        occupied = {
+            parent.as_posix()
+            for rel, entry in proposed.items() if not stat.S_ISDIR(entry.mode)
+            for parent in Path(rel).parents
+        }
+        empty = [
+            rel for rel in proposed.keys() - before.keys()
+            if stat.S_ISDIR(proposed[rel].mode) and rel not in occupied
+            and not self.allowed_change(Path(rel), scope, None, proposed[rel])
+        ]
+        for rel in [rel for rel in empty if self.holds_only_recorded_directories(Path(rel), proposed)]:
+            del proposed[rel]
+
+    def holds_only_recorded_directories(self, relative, recorded):
+        # The snapshot omits some entries, so compare it with the tree itself.
+        path = self.root
+        try:
+            for part in relative.parts:
+                path = path / part
+                if not stat.S_ISDIR(path.lstat().st_mode):
+                    return False
+            pending = [relative]
+            while pending:
+                parent = pending.pop()
+                with os.scandir(self.root / parent) as entries:
+                    for entry in entries:
+                        child = parent / entry.name
+                        known = recorded.get(child.as_posix())
+                        if (known is None or not stat.S_ISDIR(known.mode)
+                                or not entry.is_dir(follow_symlinks=False)):
+                            return False
+                        pending.append(child)
+        except OSError:
+            return False
+        return True
+
     def attempt(self, round_record, task, failures, suite, unstable, *, body=False, handoff=False):
         owner = task.task_id
         before = self.target
@@ -1406,6 +1446,8 @@ class _Feedback:
                     if restored:
                         attempt["restored_test_runtime_paths"] = restored
                         attempt["restored_test_runtime_count"] = len(restored)
+                if evaluate:
+                    self.forget_empty_outside_directories(scope, before, proposed)
                 if evaluate and not body and self.only_log_appends(before, proposed):
                     claim = self.read_claim(claim_file, case_ids)
                 if evaluate and reason is None and claim is None:
