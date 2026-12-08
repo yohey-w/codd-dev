@@ -1084,7 +1084,7 @@ def _operation_flows_from_project(project_root: Path) -> list[tuple[str, Any]]:
         flows.append(("codd.yaml.operation_flow", config["operation_flow"]))
 
     for path in _configured_doc_files(project_root, config):
-        payload = _frontmatter_or_yaml_payload(path)
+        payload = _frontmatter_or_yaml_payload(path, design_flow=True)
         if not isinstance(payload, Mapping):
             continue
         source = _display_path(path, project_root)

@@ -24,6 +24,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
+from re import Match
 from typing import Any, Mapping
 
 import yaml
@@ -221,7 +222,61 @@ def codd_block(
     return None
 
 
-def frontmatter_or_yaml_payload(path: Path | str) -> dict[str, Any] | None:
+def has_operation_flow_mirror(frontmatter: Mapping[str, Any]) -> bool:
+    return "operation_flow" in frontmatter or "operation_flow" in (codd_block(frontmatter) or {})
+
+
+def design_operation_flow(
+    document: ParsedFrontmatter | str, *, strict: bool = False,
+) -> tuple[dict[str, Any] | None, Match[str] | None] | None:
+    """Read the body declaration and its fence in a design without a mirror.
+
+    Return None for documents outside that format. A design in that format
+    without a body declaration returns (None, None).
+    """
+    if isinstance(document, str):
+        try:
+            document = parse_frontmatter(document)
+        except ValueError:
+            return None
+    metadata = codd_block(document.mapping) or {}
+    doc_type = metadata.get("type")
+    if (document.error or not isinstance(doc_type, str) or not doc_type.strip()
+            or doc_type.strip().lower() in {"requirement", "requirements"}
+            or has_operation_flow_mirror(document.mapping)):
+        return None
+    from codd.generator import _read_operation_flow_contract
+
+    return _read_operation_flow_contract(document.body, strict=strict, tolerate_invalid_examples=not strict)
+
+
+def with_design_operation_flow(
+    parsed: ParsedFrontmatter, mapping: dict[str, Any],
+) -> dict[str, Any]:
+    """Present a body declaration to readers in the usual nested metadata shape."""
+    declaration = design_operation_flow(parsed)
+    if declaration is None or declaration[0] is None:
+        return mapping
+    return {**mapping, "codd": {**(codd_block(mapping) or {}), "operation_flow": declaration[0]}}
+
+
+def design_prompt_excerpt(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    try:
+        parsed = parse_frontmatter(text)
+    except ValueError:
+        return text[:limit]
+    declaration = design_operation_flow(parsed)
+    if declaration is None or (fence := declaration[1]) is None:
+        return text[:limit]
+    offset = len(text) - len(parsed.body)
+    if offset + fence.end() <= limit:
+        return text[:limit]
+    return text[:min(limit, offset + fence.start())].rstrip() + "\n\n" + fence.group()
+
+
+def frontmatter_or_yaml_payload(path: Path | str, *, design_flow: bool = False) -> dict[str, Any] | None:
     """Return a document's YAML payload: frontmatter for ``.md``, else whole file.
 
     Markdown files must carry a complete, valid frontmatter mapping; any
@@ -242,7 +297,8 @@ def frontmatter_or_yaml_payload(path: Path | str) -> dict[str, Any] | None:
         result = parse_frontmatter(text)
         if not result.has_block or result.error is not None:
             return None
-        return dict(result.mapping)
+        mapping = dict(result.mapping)
+        return with_design_operation_flow(result, mapping) if design_flow else mapping
 
     try:
         payload = yaml.safe_load(text) or {}

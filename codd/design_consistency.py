@@ -353,12 +353,38 @@ def without_behavior_contract(text: str) -> str:
     return "".join([*lines[:first], *lines[last + 1:]])
 
 
+def _operation_flow_index(flow: Any, output: str) -> dict[str, str]:
+    from codd.requirements_meta import operation_flow_operations
+
+    operations: dict[str, str] = {}
+    for operation in operation_flow_operations(flow):
+        operation_id = operation.get("id")
+        if not isinstance(operation_id, str) or not operation_id.strip():
+            raise ValueError(f"{output}: owned operation_flow entries require a stable id")
+        if operation_id in operations:
+            raise ValueError(f"{output}: duplicate operation_flow id {operation_id!r}")
+        operations[operation_id] = output
+    return operations
+
+
+def validate_operation_flow_update(before: dict[str, Any] | None, body: str, output: str) -> None:
+    """Check that a rewrite retains a readable body declaration."""
+    if before is None:
+        return
+    from codd.generator import _extract_operation_flow_contract
+
+    flow = _extract_operation_flow_contract(body, strict=True)
+    if flow is None or (before.get("operations") and not flow.get("operations")):
+        raise ValueError(f"{output}: rewrite must retain the operation_flow body declaration")
+    _operation_flow_index(flow, output)
+
+
 def validate_document_role(
     artifact: WaveArtifact, text: str, *, required: bool, operation_flow_owner_elsewhere: bool = False,
 ) -> BehaviorContract | None:
-    from codd.frontmatter import codd_block, parse_frontmatter
+    from codd.frontmatter import codd_block, design_operation_flow, parse_frontmatter
     from codd.generator import _extract_operation_flow_contract
-    from codd.requirements_meta import normalize_operation_flow, operation_flow_operations
+    from codd.requirements_meta import normalize_operation_flow
 
     contract = parse_behavior_contract(text, artifact.output)
     if contract is None:
@@ -379,7 +405,9 @@ def validate_document_role(
     if frontmatter.error:
         raise ValueError(f"{artifact.output}: {frontmatter.error_message}")
     try:
-        body_flow = _extract_operation_flow_contract(frontmatter.body, strict=True)
+        declaration = design_operation_flow(frontmatter, strict=True)
+        body_flow = (_extract_operation_flow_contract(frontmatter.body, strict=True)
+                     if declaration is None else declaration[0])
     except ValueError as exc:
         raise ValueError(f"{artifact.output}: {exc}") from exc
     metadata_flow = normalize_operation_flow(
@@ -395,13 +423,7 @@ def validate_document_role(
         raise ValueError(f"{artifact.output}: this document owns operation_flow but declares no operations")
     if body_flow is not None and metadata_flow is not None and body_flow != metadata_flow:
         raise ValueError(f"{artifact.output}: operation_flow in frontmatter differs from the body")
-    for operation in operation_flow_operations(body_flow or metadata_flow):
-        operation_id = operation.get("id")
-        if not isinstance(operation_id, str) or not operation_id.strip():
-            raise ValueError(f"{artifact.output}: owned operation_flow entries require a stable id")
-        if operation_id in contract.operations:
-            raise ValueError(f"{artifact.output}: duplicate operation_flow id {operation_id!r}")
-        contract.operations[operation_id] = artifact.output
+    contract.operations.update(_operation_flow_index(body_flow or metadata_flow, artifact.output))
     return contract
 
 

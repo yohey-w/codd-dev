@@ -9,6 +9,7 @@ from typing import Any, Sequence
 
 from codd.coherence_adapters import drift_entry_to_event
 from codd.coherence_engine import DriftEvent, EventBus
+from codd.frontmatter import design_operation_flow
 from codd.path_safety import require_project_path, resolve_project_path
 
 
@@ -437,6 +438,15 @@ def _extract_design_urls(project_root: Path, config: dict[str, Any]) -> tuple[li
         return [], {}
 
     linker = DocumentUrlLinker(doc_link_config)
+    fence_linker = linker
+    if "url_pattern" not in doc_link_config:
+        # Quoted YAML scalars can start with a URL immediately after the quote.
+        fence_linker = DocumentUrlLinker({
+            **doc_link_config,
+            "url_pattern": DocumentUrlLinker.DEFAULT_URL_PATTERN.replace(
+                r"[\s`(\[]", r"""[\s`(\['"]""",
+            ),
+        })
     design_urls: list[str] = []
     design_sources: dict[str, str] = {}
     doc_dirs = config.get("scan", {}).get("doc_dirs", [])
@@ -463,6 +473,10 @@ def _extract_design_urls(project_root: Path, config: dict[str, Any]) -> tuple[li
             text = md_file.read_text(encoding="utf-8", errors="ignore")
             rel_path = md_file.relative_to(project_root).as_posix()
             result = linker.extract_urls(text, rel_path)
+            declaration = design_operation_flow(text)
+            if declaration is not None and (fence := declaration[1]) is not None:
+                body_urls = fence_linker.extract_urls(fence.group(), rel_path).urls
+                result.urls = sorted(set(result.urls) | set(body_urls))
             for url in getattr(result, "urls", []):
                 design_urls.append(url)
                 design_sources.setdefault(url, getattr(result, "node_id", rel_path))

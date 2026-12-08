@@ -41,10 +41,14 @@ from codd.design_consistency import (
     is_managed_behavior_document,
     parse_behavior_contract,
     validate_document_role,
+    validate_operation_flow_update,
     without_behavior_contract,
 )
 from codd.e2e_harness import resolve_e2e_harness
-from codd.frontmatter import codd_block, parse_frontmatter
+from codd.frontmatter import (
+    codd_block, design_operation_flow, design_prompt_excerpt, has_operation_flow_mirror, parse_frontmatter,
+    read_frontmatter,
+)
 from codd.languages import resolve_test_framework_guidance
 from codd.path_safety import resolve_project_path
 from codd.project_types import (
@@ -128,7 +132,7 @@ OPERATIONAL_BEHAVIOR_MODEL_BLOCK = [
     "Operational Behavior Model (DESIGN-TIME, CRITICAL):",
     "- Do not postpone operational workflow discovery to E2E generation. The design document must define the actor/action/state/outcome model before implementation planning.",
     "- If dependency documents describe actors, permissions, mutable commands, measured/observed events, automatic triggers, thresholds, timers, callbacks, derived or aggregate read models, latest/last/resume state, cross-actor visibility, lifecycle states, or external side effects, include a `### Operational Behavior Model` subsection in the appropriate required section.",
-    "- In that subsection, include one fenced YAML block with top-level `operation_flow:`. CoDD will lift this block into document metadata so downstream implementation and E2E generation share the same source of truth.",
+    "- In that subsection, include one fenced YAML block with top-level `operation_flow:`. CoDD reads this block from the document body, so downstream implementation and E2E generation share the same source of truth.",
     "- The `operation_flow.operations` entries must be generic and implementation-ready: `id`, `actor`, `verb`, `target`, `trigger`, `preconditions`, `expected_outcomes`, and, when applicable, `forbidden_actors`, `visible_to`, `route`/`path`, `ui_pattern`, lifecycle `from_state`/`to_state`, `measurement_source`, `durable_state`, `readback`, `consumer_surfaces`, `threshold`, `boundary_cases`, and `dod_obligations`.",
     "- For each non-trivial operation, include machine-checkable `dod_obligations` with stable `id` and concrete text derived from the requirements/design. Each obligation must be assertable by an E2E runner without human judgment; avoid vague wording such as 'works correctly', 'reasonable', or 'properly'.",
     "- For passive or automatic behavior, name the actor-facing public trigger (for example a user action, stream event, timer, callback, or system observation). A manual admin shortcut or direct storage write is not the same operation unless the requirements declare it as the public surface.",
@@ -197,7 +201,7 @@ def build_operational_behavior_model_block(
         "Operational Behavior Model (DESIGN-TIME, CRITICAL):",
         "- Do not postpone operational workflow discovery to E2E generation. The design document must define the actor/action/state/outcome model before implementation planning.",
         "- If dependency documents describe actors, permissions, mutable commands, measured/observed events, automatic triggers, thresholds, timers, callbacks, derived or aggregate read models, latest/last/resume state, cross-actor visibility, lifecycle states, or external side effects, include a `### Operational Behavior Model` subsection in the appropriate required section.",
-        "- In that subsection, include one fenced YAML block with top-level `operation_flow:`. CoDD will lift this block into document metadata so downstream implementation and E2E generation share the same source of truth.",
+        "- In that subsection, include one fenced YAML block with top-level `operation_flow:`. CoDD reads this block from the document body, so downstream implementation and E2E generation share the same source of truth.",
         _operation_flow_field_list(capabilities),
         "- For each non-trivial operation, include machine-checkable `dod_obligations` with stable `id` and concrete text derived from the requirements/design. Each obligation must be assertable by an E2E runner without human judgment; avoid vague wording such as 'works correctly', 'reasonable', or 'properly'.",
         "- For passive or automatic behavior, name the actor-facing public trigger (for example a user action, stream event, timer, callback, or system observation). A manual admin shortcut or direct storage write is not the same operation unless the requirements declare it as the public surface.",
@@ -925,7 +929,10 @@ class _DesignRewrite:
                 self.proposal["violation"] = exc.audit_excerpt(lines, proposal)
             raise
         _validate_generated_body(artifact.title, updated, output_path=artifact.output)
-        if not original.error:
+        declaration = design_operation_flow(original)
+        if declaration is not None:
+            validate_operation_flow_update(declaration[0], updated, artifact.output)
+        elif not original.error:
             metadata = original.mapping if original.has_block else {"codd": {}}
             codd_meta = codd_block(metadata, fallback_top_level=True)
             assert codd_meta is not None
@@ -1257,6 +1264,9 @@ def _generate_one_artifact(
     if not managed and drafts is None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
     combined_conventions = deepcopy(global_conventions) + deepcopy(artifact.conventions)
+    keep_operation_flow_mirror = _existing_operation_flow_mirror(
+        target if target is not None else resolve_project_path(root, artifact.output)
+    )
 
     def render(body: str) -> str:
         return _render_document(
@@ -1264,6 +1274,7 @@ def _generate_one_artifact(
             global_conventions=global_conventions,
             depended_by=depended_by_map.get(artifact.node_id, []),
             body=body,
+            keep_operation_flow_mirror=keep_operation_flow_mirror,
         )
 
     validate_contract = managed
@@ -1620,6 +1631,11 @@ def _reconcile_upstream_design(
                         + str(last_error),
                     ])),
                 )
+                declaration = design_operation_flow(contents[reporter] or "")
+                if declaration is not None and declaration[0] is not None:
+                    rewritten = drafts[reporter]
+                    assert rewritten is not None
+                    validate_operation_flow_update(declaration[0], parse_frontmatter(rewritten).body, reporter)
             stage, document = "check regenerated documents", None
             enforce_design_consistency(project_root, config, complete=True, drafts=drafts, allow_missing=not complete)
         except (OSError, ValueError) as exc:
@@ -2073,12 +2089,23 @@ def _build_depended_by_map(artifacts: list[WaveArtifact]) -> dict[str, list[dict
     return depended_by
 
 
+def _existing_operation_flow_mirror(path: Path | None) -> bool:
+    if path is None or path.suffix not in {".md", ".markdown"} or not path.is_file():
+        return False
+    try:
+        return has_operation_flow_mirror(read_frontmatter(path) or {})
+    except ValueError:
+        return True
+
+
 def _render_document(
     artifact: WaveArtifact,
     global_conventions: list[dict[str, Any]],
     depended_by: list[dict[str, Any]],
     body: str,
     restoration_meta: dict[str, Any] | None = None,
+    *,
+    keep_operation_flow_mirror: bool = False,
 ) -> str:
     # For test code files, use comment-style headers instead of YAML frontmatter
     if _is_test_code_output(artifact.output):
@@ -2106,7 +2133,11 @@ def _render_document(
     }
     if artifact.modules:
         codd_block["modules"] = list(artifact.modules)
-    _lift_operation_flow(codd_block, body)
+    if doc_type == "requirement" or keep_operation_flow_mirror:
+        _lift_operation_flow(codd_block, body)
+    else:
+        # Keep generation-time diagnostics for the body declaration.
+        _extract_operation_flow_contract(body)
     # Restoration-only, additive provenance / confidence / open-questions blocks.
     # Greenfield generation passes restoration_meta=None, so generated docs are
     # byte-for-byte unchanged. The DAG scanner reads only known codd: keys and
@@ -2139,7 +2170,14 @@ def _lift_operation_flow(metadata: dict[str, Any], body: str, *, previous_body: 
 
 def _extract_operation_flow_contract(body: str, *, strict: bool = False) -> dict[str, Any] | None:
     """Find a design-time operation_flow YAML block in a generated document body."""
+    return _read_operation_flow_contract(body, strict=strict)[0]
+
+
+def _read_operation_flow_contract(
+    body: str, *, strict: bool = False, tolerate_invalid_examples: bool = False,
+) -> tuple[dict[str, Any] | None, re.Match[str] | None]:
     found = None
+    fence = None
     for match in re.finditer(r"```(?:yaml|yml)\s*\n(?P<body>.*?)\n```", body, flags=re.IGNORECASE | re.DOTALL):
         yaml_body = match.group("body")
         try:
@@ -2148,6 +2186,11 @@ def _extract_operation_flow_contract(body: str, *, strict: bool = False) -> dict
         except (TypeError, yaml.YAMLError) as exc:
             if strict and re.search(r"(?m)^\s*operation_flow\s*:", yaml_body):
                 raise ValueError(f"Invalid operation_flow YAML: {exc}") from exc
+            continue
+        except ValueError:
+            # The YAML loader can raise directly for invalid scalar values.
+            if not tolerate_invalid_examples:
+                raise
             continue
         if not isinstance(payload, dict):
             continue
@@ -2162,11 +2205,12 @@ def _extract_operation_flow_contract(body: str, *, strict: bool = False) -> dict
         normalized = normalize_operation_flow(flow, source="generated_document.operation_flow", strict=strict)
         if normalized is not None:
             if not strict:
-                return normalized
+                return normalized, match
             found = normalized
+            fence = match
         elif strict:
             raise ValueError("operation_flow must be a mapping")
-    return found
+    return found, fence
 
 
 def extract_restoration_meta(body: str) -> dict[str, Any] | None:
@@ -2176,7 +2220,7 @@ def extract_restoration_meta(body: str) -> dict[str, Any] | None:
     machine-readable provenance / confidence-band / open-questions metadata that
     the *deterministic* facts cannot by themselves express (mapping prose claims
     to the evidence that backs them). CoDD lifts that block out of the prose into
-    document frontmatter (the same lift pattern used for ``operation_flow``), so
+    document frontmatter, so
     a downstream report (R3) can inspect "how far restoration got" without
     re-parsing prose. Returns the recognized sub-keys only, or ``None``.
 
@@ -2804,7 +2848,7 @@ def _build_test_code_prompt(
     lines.append("")
     for doc in dependency_documents:
         lines.append(f"--- {doc.node_id} ({doc.path.as_posix()}) ---")
-        lines.append(doc.content[:8000])
+        lines.append(design_prompt_excerpt(doc.content, 8000))
         lines.append("--- END ---")
         lines.append("")
 
