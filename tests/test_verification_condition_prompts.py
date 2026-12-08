@@ -219,3 +219,25 @@ def test_test_document_reconciliation_keeps_verification_guidance(output, tmp_pa
         _assert_verification_guidance(prompt)
         assert NO_VERIFICATION_GUIDANCE not in prompt
         assert REQUIREMENTS_VB_GUIDANCE not in prompt
+
+
+def test_documents_the_readers_reach_keep_verification_guidance(tmp_path):
+    design = tmp_path / "docs/design/import.md"
+    design.parent.mkdir(parents=True)
+    design.write_text("# Import\n", encoding="utf-8")
+    assert generator._omit_verification_conditions(tmp_path, {}, "docs/design/import.md")
+
+    # A default requirement location that is the same file under another name.
+    (tmp_path / "docs/requirements.md").symlink_to("design/import.md")
+    assert not generator._omit_verification_conditions(tmp_path, {}, "docs/design/import.md")
+    (tmp_path / "docs/requirements.md").unlink()
+
+    # A pinned document that shares the file through a hard link.
+    (tmp_path / "vault").mkdir()
+    (tmp_path / "vault/evidence.md").hardlink_to(design)
+    pinned = {"test_coverage": {"docs": ["vault/evidence.md"]}}
+    assert not generator._omit_verification_conditions(tmp_path, pinned, "docs/design/import.md")
+
+    # Settings the readers cannot load leave the original guidance in place.
+    unreadable = {"acceptance_evidence": {"enabled": False, "max_findings": float("inf")}}
+    assert not generator._omit_verification_conditions(tmp_path, unreadable, "docs/design/import.md")

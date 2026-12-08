@@ -51,7 +51,7 @@ from codd.frontmatter import (
     has_operation_flow_mirror, parse_frontmatter, read_frontmatter, render_frontmatter,
 )
 from codd.languages import resolve_test_framework_guidance
-from codd.path_safety import PathEscapeError, resolve_project_path
+from codd.path_safety import resolve_project_path
 from codd.project_types import (
     ProjectCapabilities,
     available_test_assets,
@@ -2309,32 +2309,39 @@ def _omit_verification_conditions(project_root: Path, config: dict[str, Any], ou
     if _infer_doc_type(output) not in {"design", "plan", "governance", "operations"}:
         return False
 
-    acceptance_docs = acceptance_settings(config).docs
-    coverage = config.get("test_coverage")
-    coverage_docs = coverage.get("docs") if isinstance(coverage, dict) else None
-    coverage_docs = coverage_docs if isinstance(coverage_docs, list) else []
-    if not acceptance_docs and not coverage_docs:
-        return True
-
+    # Any doubt keeps the original guidance.
     try:
         target = resolve_project_path(project_root, output)
         if target is None:
             return False
-        if acceptance_docs and target in discover_requirement_docs(
-            project_root, {"requirement_reconciliation": {"docs": list(acceptance_docs)}},
-        ):
+
+        # Ask the readers the way the audits do, defaults included.
+        acceptance_docs = acceptance_settings(config).docs
+        discovery_config: dict[str, Any] = dict(config)
+        if acceptance_docs:
+            overlay = dict(discovery_config.get("requirement_reconciliation") or {})
+            overlay["docs"] = list(acceptance_docs)
+            discovery_config["requirement_reconciliation"] = overlay
+        read_docs = (
+            *discover_requirement_docs(project_root, discovery_config),
+            *discover_vb_documents(project_root, config=config),
+        )
+        if target in read_docs:
             return False
-        if coverage_docs and target in discover_vb_documents(project_root, config=config):
-            return False
+        if target.exists():
+            return target.is_file() and not any(doc.exists() and target.samefile(doc) for doc in read_docs)
 
         # The readers cannot discover a pending file. Keep the original
         # guidance if it could become a configured file or be read under a pin.
-        return target.is_file() or not any(
+        coverage = config.get("test_coverage")
+        coverage_docs = coverage.get("docs") if isinstance(coverage, dict) else None
+        coverage_docs = coverage_docs if isinstance(coverage_docs, list) else []
+        return not any(
             target.is_relative_to(path)
             for entry in (*acceptance_docs, *coverage_docs)
             if (path := resolve_project_path(project_root, entry)) is not None
         )
-    except (OSError, PathEscapeError, RuntimeError, TypeError, ValueError):
+    except Exception:
         return False
 
 
