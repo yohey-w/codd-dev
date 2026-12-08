@@ -2023,6 +2023,9 @@ def reconcile_design_artifact(
             else:
                 placements = yaml.load("\n".join(lines[last + 1:]), Loader=StrictDesignLoader)
                 anchored = _insert_extracted_anchors(plain_source, placements)
+                undeclared = placements["anchors"].keys() - behavior_anchor_ids(block)
+                if undeclared:
+                    raise ValueError(f"placements for undeclared behavior anchor ids: {sorted(undeclared)}")
                 boundary = "" if anchored.endswith(("\n", "\r")) else separator
                 updated = f"{anchored}{boundary}{block}"
             validate_document_role(

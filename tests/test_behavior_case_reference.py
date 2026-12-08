@@ -1,3 +1,5 @@
+import re
+
 import pytest
 import yaml
 from click.testing import CliRunner
@@ -83,12 +85,23 @@ def test_mixed_behavior_declarations_in_one_document():
 @pytest.mark.parametrize(("passage", "count"), [
     (EXPECTED, 0),
     ('<a id="b-r1"></a><a id="b-r1"></a>' + EXPECTED, 2),
-    ('`<a id="b-r1"></a>`' + EXPECTED, 0),
-    ('```text\n<a id="b-r1"></a>\n```', 0),
 ])
 def test_missing_and_repeated_anchors_report_id_and_location(passage, count):
     with pytest.raises(ValueError, match=rf"{CONSUMER}:\d+:.*b-r1.*found {count}"):
         parse_behavior_contract(_document(passage, _behavior(_reference())), CONSUMER)
+
+
+def test_anchor_evidence_is_as_strict_as_a_quote_about_code():
+    # A quote may cite text inside code; an anchor there is evidence on the same terms.
+    in_span = parse_behavior_contract(
+        _document('`<a id="b-r1"></a>`' + EXPECTED, _behavior(_reference())), CONSUMER,
+    )
+    assert [case.location for case in in_span.cases] == [f"{CONSUMER}:5"]
+    # An anchor alone on its line cites nothing, like an empty quote.
+    with pytest.raises(ValueError, match=rf"{CONSUMER}:6: anchor .*b-r1.* has no supporting prose"):
+        parse_behavior_contract(
+            _document('```text\n<a id="b-r1"></a>\n```', _behavior(_reference())), CONSUMER,
+        )
 
 
 def test_anchor_inside_behavior_block_is_not_evidence():
@@ -361,29 +374,31 @@ def test_v4_legacy_quote_matches_original_text_and_line(tmp_path):
     assert f"{OWNER}:5 (accept)" not in result.output
 
 
-@pytest.mark.parametrize("passage", [
-    "{tag}",
-    "| AC-01 | {tag} | text in another cell |",
-    "- {tag}",
-    "    {tag}A code sample.",
-    "  \t{tag}A code sample.",
-    "> ```text\n> {tag}A code sample.\n> ```",
-    "Some inline code: `example\n{tag}still code`.",
-    "<!-- sample\n{tag}comment text\n-->",
-    "<!-- sample\n```text\nfence in a comment\n```\n{tag}comment text\n-->",
-    "<!-- sample\ncomment text -->{tag}",
-    "{tag}<!-- comment text -->",
+@pytest.mark.parametrize(("passage", "exit_code"), [
+    ("{tag}", 1),
+    ("{tag} \t", 1),
+    ("| AC-01 | {tag} | text in another cell |", 0),
+    ("- {tag}", 0),
+    ("    {tag}A code sample.", 0),
+    ("  \t{tag}A code sample.", 0),
+    ("> ```text\n> {tag}A code sample.\n> ```", 0),
+    ("Some inline code: `example\n{tag}still code`.", 0),
+    ("<!-- sample\n{tag}comment text\n-->", 0),
+    ("<!-- sample\n```text\nfence in a comment\n```\n{tag}comment text\n-->", 0),
+    ("<!-- sample\ncomment text -->{tag}", 0),
+    ("{tag}<!-- comment text -->", 0),
 ])
-def test_v4_anchor_requires_visible_prose(tmp_path, passage):
+def test_v4_anchor_requires_visible_prose(tmp_path, passage, exit_code):
     root = _project(tmp_path)
     _write(root, OWNER, _owner_text())
     _write(root, CONSUMER, _document(
         passage.format(tag='<a id="b-r1"></a>'), _behavior(_reference()),
     ))
     result = CliRunner().invoke(main, ["generate", "--check-design", "--path", str(root)])
-    assert result.exit_code == 1
-    assert CONSUMER in result.output and "invalid codd-behavior block" in result.output
-    assert "b-r1" in result.output
+    assert result.exit_code == exit_code, result.output
+    if exit_code:
+        assert CONSUMER in result.output and "invalid codd-behavior block" in result.output
+        assert "b-r1" in result.output and "has no supporting prose" in result.output
 
 
 def test_v4_force_keeps_unrelated_bookmark(tmp_path, monkeypatch):
@@ -472,3 +487,113 @@ def test_v4_legacy_spec_ids_work_with_ownership_anchors_and_references(tmp_path,
         _behavior(_reference() | {"case_ref": f"{spec}#b-c1"}),
     ))
     assert enforce_design_consistency(root, config, complete=True).cross_document_cases == 1
+
+
+def test_v5_invalid_declaration_keeps_all_bookmarks_on_reannotation(tmp_path, monkeypatch):
+    root = _project(tmp_path)
+    body = '<a id="b-old"></a><a id="b-bookmark"></a>' + ALLOW
+    invalid = _behavior(
+        _owned_case(id="b-old"), {"id": "b-bookmark", "extra": "invalid"}, owns={SPEC: ALLOW},
+    )
+    original = _document(body, invalid)
+    path = _write(root, OWNER, original)
+    _write(root, CONSUMER, _document(EXPECTED, _block(EXPECTED, "accept")))
+    assert design_reader_text(original) == original
+
+    response = _behavior(_owned_case(), owns=[SPEC]) + f"anchors: {{b-{SPEC}: 5, b-c1: 5}}"
+    monkeypatch.setattr("codd.generator._invoke_ai_command", lambda *_: response)
+    result = CliRunner().invoke(main, ["generate", "--reconcile-design", "design:import", "--force",
+                                      "--path", str(root)])
+    assert result.exit_code == 0, result.output
+    assert without_behavior_contract(design_reader_text(path.read_text())) == _document(body)
+
+
+def test_v5_reannotation_rejects_undeclared_placement_without_writing(tmp_path, monkeypatch):
+    root = _project(tmp_path)
+    path = _write(root, OWNER, _document(ALLOW))
+    _write(root, CONSUMER, _document(EXPECTED, _block(EXPECTED, "accept")))
+    original = path.read_bytes()
+    response = _behavior(_owned_case(), owns=[SPEC]) + f"anchors: {{b-{SPEC}: 5, b-c1: 5, b-extra: 5}}"
+    monkeypatch.setattr("codd.generator._invoke_ai_command", lambda *_: response)
+    result = CliRunner().invoke(main, ["generate", "--reconcile-design", "design:import", "--path", str(root)])
+    assert result.exit_code == 1, result.output
+    assert "undeclared behavior anchor ids" in result.output and "b-extra" in result.output
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("passage", [
+    "100. An ordered item.\n\n     {text}",
+    "- A list item.\n    - {text}",
+    "- A list item.\n\t- {text}",
+], ids=["continuation-paragraph", "nested-item", "tab-nested-item"])
+def test_reannotation_places_an_anchor_in_indented_list_prose(tmp_path, monkeypatch, passage):
+    root = _project(tmp_path)
+    source = _document(passage.format(text=ALLOW))
+    path = _write(root, OWNER, source)
+    _write(root, CONSUMER, _document(EXPECTED, _block(EXPECTED, "accept")))
+    line = next(n for n, text in enumerate(source.splitlines(), 1) if ALLOW in text)
+    response = _behavior(_owned_case(), owns=[SPEC]) + f"anchors: {{b-{SPEC}: {line}, b-c1: {line}}}"
+    monkeypatch.setattr("codd.generator._invoke_ai_command", lambda *_: response)
+    result = CliRunner().invoke(main, ["generate", "--reconcile-design", "design:import", "--path", str(root)])
+    assert result.exit_code == 0, result.output
+    saved = path.read_text(encoding="utf-8")
+    anchored = saved.splitlines()[line - 1]
+    plain = source.splitlines()[line - 1]
+    # The tags follow the indentation and list marker, and removing them restores the line.
+    assert anchored.endswith(f'<a id="b-{SPEC}"></a><a id="b-c1"></a>{ALLOW}')
+    assert anchored.replace(f'<a id="b-{SPEC}"></a><a id="b-c1"></a>', "") == plain
+    assert without_behavior_contract(strip_behavior_anchors(saved)).rstrip() == source.rstrip()
+    assert CliRunner().invoke(main, ["generate", "--check-design", "--path", str(root)]).exit_code == 0
+
+
+def test_v5_legacy_quote_cannot_cite_a_declared_anchor(tmp_path):
+    root = _project(tmp_path)
+    tag = '<a id="b-r1"></a>'
+    legacy = _owned_case()
+    del legacy["id"]
+    legacy["quote"] = tag
+    _write(root, OWNER, _owner_text())
+    _write(root, CONSUMER, _document(tag + EXPECTED, _behavior(legacy, _reference())))
+    result = CliRunner().invoke(main, ["generate", "--check-design", "--path", str(root)])
+    assert result.exit_code == 1, result.output
+    assert "quote is absent" in result.output and tag in result.output
+
+
+@pytest.mark.parametrize("new_value", ["#112233", "#445566"], ids=["anchor-only", "value-edit"])
+def test_v5_reverse_design_diff_uses_declared_ids(tmp_path, monkeypatch, new_value):
+    root = _project(tmp_path)
+    design = "docs/design/DESIGN.md"
+    before = "| accent | #112233 |"
+    plain = f"| accent | {new_value} |"
+    tag = '<a id="b-r1"></a>'
+    marked = f"| accent | {tag}{new_value} |"
+    header = "# Tokens\n\n| Token | Value |\n| --- | --- |\n"
+    monkeypatch.setattr("codd.propagator._resolve_base_ref", lambda *_, **__: "fixture")
+    runner = CliRunner()
+
+    def reverse(after, declaration):
+        _write(root, design, header + after + "\n\n" + declaration)
+        diff = f"diff --git a/{design} b/{design}\n@@ -5 +5 @@\n-{before}\n+{after}\n"
+        monkeypatch.setattr("codd.propagator._diff_files", lambda *_, **__: diff)
+        result = runner.invoke(main, ["propagate", "--reverse", "--source", "design_token", "--path", str(root)])
+        assert result.exit_code == 0, result.output
+        return re.sub(r"\[de-[0-9a-f]+\]", "[event]", result.output)
+
+    baseline = reverse(plain, _block(new_value, "accept"))
+    if new_value == "#112233":
+        assert "No changes detected" in baseline
+    else:
+        assert "#112233 -> #445566" in baseline and "severity=red" in baseline
+    assert reverse(marked, _behavior(_reference())) == baseline
+
+
+@pytest.mark.parametrize("passage", [
+    '{tag}<a id="b-bookmark"></a>',
+    "100. An ordered item.\n\n     {tag}" + EXPECTED,
+], ids=["undeclared-bookmark", "ordered-list-continuation"])
+def test_v5_anchor_evidence_uses_remaining_line_text(tmp_path, passage):
+    root = _project(tmp_path)
+    _write(root, OWNER, _owner_text())
+    _write(root, CONSUMER, _document(passage.format(tag='<a id="b-r1"></a>'), _behavior(_reference())))
+    result = CliRunner().invoke(main, ["generate", "--check-design", "--path", str(root)])
+    assert result.exit_code == 0, result.output

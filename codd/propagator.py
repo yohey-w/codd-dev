@@ -14,12 +14,17 @@ from typing import Any
 
 from codd._git_helper import _diff_files, _resolve_base_ref
 from codd.config import find_codd_dir, load_project_config
-from codd.design_consistency import has_behavior_contract, strip_behavior_anchors
+from codd.design_consistency import (
+    _read_behavior_document,
+    behavior_anchor_ids,
+    has_behavior_contract,
+    strip_behavior_anchors,
+    validate_operation_flow_update,
+)
 from codd.path_safety import resolve_project_path
 from codd.coherence_engine import DriftEvent, EventBus, Orchestrator, use_coherence_bus
 from codd.confidence import classify_band as _confidence_classify_band
 from codd.confidence import thresholds_from_config
-from codd.design_consistency import validate_operation_flow_update
 from codd.fixup_drift_strategies import FixProposal, get_strategy
 from codd.generator import (
     _invoke_ai_command,
@@ -667,6 +672,7 @@ def _detect_design_md_changes(project_root: Path, base_ref: str) -> list[dict[st
     pending: list[dict[str, str]] = []
     context_stack: list[tuple[int, str]] = []
     current_file = ""
+    anchors_by_side: dict[bool, set[str]] = {}
 
     for line in diff_text.splitlines():
         header = _DIFF_HEADER_RE.match(line)
@@ -674,22 +680,33 @@ def _detect_design_md_changes(project_root: Path, base_ref: str) -> list[dict[st
             current_file = header.group(2)
             pending.clear()
             context_stack.clear()
+            anchors_by_side.clear()
             continue
         if not current_file or current_file not in DESIGN_MD_DIFF_PATHS:
             continue
         if line.startswith("@@"):
             pending.clear()
             continue
+        content = line[1:]
+        if line.startswith((" ", "-", "+")) and '<a id="b-' in content:
+            old_side = line.startswith("-")
+            if old_side not in anchors_by_side:
+                if old_side:
+                    document = _read_base_design_md(project_root, base_ref, current_file)
+                else:
+                    document = _read_behavior_document(project_root, current_file)
+                anchors_by_side[old_side] = behavior_anchor_ids(document) if document else set()
+            content = strip_behavior_anchors(content, anchors_by_side[old_side])
         if line.startswith(" ") and not line.startswith(" ---"):
-            _update_yaml_context(context_stack, line[1:])
+            _update_yaml_context(context_stack, content)
             continue
         if line.startswith("-") and not line.startswith("---"):
-            candidate = _extract_design_md_candidate(line[1:], context_stack, current_file)
+            candidate = _extract_design_md_candidate(content, context_stack, current_file)
             if candidate is not None:
                 pending.append(candidate)
             continue
         if line.startswith("+") and not line.startswith("+++"):
-            candidate = _extract_design_md_candidate(line[1:], context_stack, current_file)
+            candidate = _extract_design_md_candidate(content, context_stack, current_file)
             if candidate is None:
                 continue
             match_index = _find_pending_change(pending, candidate, keys=("token",))
@@ -708,6 +725,20 @@ def _detect_design_md_changes(project_root: Path, base_ref: str) -> list[dict[st
             )
 
     return changes
+
+
+def _read_base_design_md(project_root: Path, base_ref: str, path: str) -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", "show", f"{base_ref}:./{path}"],
+            cwd=project_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+    except (OSError, UnicodeError):
+        return None
+    return result.stdout if result.returncode == 0 else None
 
 
 def _detect_lexicon_changes(project_root: Path, base_ref: str) -> list[dict[str, str]]:
