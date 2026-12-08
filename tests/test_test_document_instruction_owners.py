@@ -1,13 +1,21 @@
 """Keep verification rows and end-to-end test authoring instructions at their owners."""
 
+import json
 from pathlib import Path
 
+from click.testing import CliRunner
 import pytest
 import yaml
 
-from codd import generator, implementer, restore
+from codd import fixer, generator, implementer, restore
+from codd.assembler import assemble_project
+from codd.cli import main
 from codd.e2e_harness import resolve_e2e_harness
+from codd.fix.design_updater import DesignUpdate
+from codd.fix.impl_propagation import run_impl_propagation
 from codd.project_types import ProjectCapabilities
+from codd.repair.llm_repair_engine import LlmRepairEngine
+from codd.repair.schema import RootCauseAnalysis
 from codd.test_environment import read_test_environment
 
 
@@ -134,21 +142,27 @@ def test_e2e_strategy_and_authoring_prompts_have_distinct_guidance(mode, monkeyp
         ]
     if mode == "browser":
         shared += [
-            "API integration tests or browser tests", "login-redirect-render flow",
+            "MUST be split into two distinct levels: API integration tests and browser tests",
+            "login-redirect-render flow", "the server MUST run in the background and pass its health check",
             "through the post-login URL and its visible content", "Browser tests use real browser automation",
             "headed or headless browser", "separate browser context for each scenario",
             "how browser trust is scoped to that certificate and the loopback origin",
+            "Specify `tests/e2e/helpers/` as the shared E2E helper location",
         ]
     elif mode == "http":
         shared += [
             "readback on a subsequent request",
-            "Python with `pytest` and drive the application over HTTP",
+            "MUST use Python with `pytest` and drive the application over HTTP",
+            "Do NOT use Playwright/Cypress, write TypeScript/JavaScript, or emit `.spec.ts`/`.ts` files",
+            "No background server process may survive the test session",
+            "Specify `tests/e2e/helpers/` or the E2E `conftest.py`",
             "client verifies the run-local certificate",
         ]
     elif mode == "cli":
         shared += [
             "positive runs, usage errors, idempotency/re-runs, and boundary inputs",
             "exit codes, stdout, stderr, and produced files or artifacts for subprocess scenarios",
+            "Usage errors require non-zero exit codes",
             "input -> processing -> emitted result chain",
             "CLI entry point, arguments, and controlled working directory",
         ]
@@ -157,14 +171,20 @@ def test_e2e_strategy_and_authoring_prompts_have_distinct_guidance(mode, monkeyp
             "on-device UI, state, sensor or peripheral effects, and emitted events",
             "emulator/simulator or real hardware-in-the-loop",
             "device-farm configuration and any build/install step",
+            "Specify the shared E2E helpers directory for on-device scenarios",
         ]
     for fragment in shared:
         for prompt in (strategy, acceptance):
             assert fragment in prompt
         assert fragment not in writing
 
-    writing_only = ["explicit cleanup/idempotent teardown", "idempotently reset those",
-                    "mutable shared seed state", generator.TEST_CERTIFICATE_RULE]
+    writing_only = [
+        "explicit cleanup/idempotent teardown", "idempotently reset those",
+        "mutable shared seed state", generator.TEST_CERTIFICATE_RULE,
+        "Run the whole selected suite, collect every failure, and only then start repair.",
+        "Do not configure the run to stop at the first failure.",
+        "in one dedicated location specified by the project",
+    ]
     web_only = ["response status is < 500", "designed content or data contract",
                 "make the collected test fail visibly",
                 "the resulting URL and at least one expected visible element"]
@@ -173,7 +193,15 @@ def test_e2e_strategy_and_authoring_prompts_have_distinct_guidance(mode, monkeyp
     else:
         assert all(fragment not in writing for fragment in web_only)
     if mode == "cli":
-        writing_only.append("pass explicit arguments and control the working directory")
+        writing_only += [
+            "must invoke the built/installed command as a subprocess",
+            "pass explicit arguments and control the working directory",
+        ]
+    if mode == "device":
+        writing_only += [
+            "use the platform's UI automation and element locators",
+            "required labels and text are visible and forbidden actions and text are absent",
+        ]
     for fragment in writing_only:
         assert writing.count(fragment) == 1
         assert fragment not in strategy
@@ -223,3 +251,193 @@ def test_generate_strategy_accepts_current_and_legacy_environment_placement(tmp_
     environment = read_test_environment(tmp_path, config)
     assert environment is not None
     assert environment.assets == ("playwright-chromium",)
+
+
+def _assert_browser_authoring(prompt):
+    for rule in (
+        "first verify the response status is < 500",
+        "the resulting URL and at least one expected visible element",
+        "identifiers unique to the run for those records",
+        "explicit cleanup/idempotent teardown",
+        "idempotently reset those preconditions",
+        "Run the whole selected suite, collect every failure, and only then start repair.",
+    ):
+        assert prompt.count(rule) == 1
+
+
+@pytest.fixture
+def authoring_project(tmp_path):
+    config = {"ai_command": "fake-ai", "project": {"language": "python"}, "scan": {"doc_dirs": ["docs"]}}
+    (tmp_path / "codd").mkdir()
+    (tmp_path / "codd/codd.yaml").write_text(yaml.safe_dump(config))
+    design = tmp_path / "docs/design/app.md"
+    design.parent.mkdir(parents=True)
+    design.write_text("---\ncodd:\n  type: design\n  node_id: design:app\n---\n# App\n")
+    return tmp_path, config
+
+
+@pytest.mark.parametrize("output", [".", "unclassified", "tests/e2e/test_app.py", "src/app.py"])
+def test_implement_sends_writing_rules_to_outputs_that_can_include_tests(authoring_project, monkeypatch, output):
+    project, _ = authoring_project
+    requests = []
+    dest = output if output.endswith(".py") else f"{output}/test_app.py"
+
+    def invoke(_command, prompt, **_kwargs):
+        requests.append(prompt)
+        return f"=== FILE: {dest} ===\nvalue = 42\n"
+
+    monkeypatch.setattr(generator, "_invoke_ai_command", invoke)
+    result = CliRunner().invoke(main, [
+        "implement", "--path", str(project), "--design", "docs/design/app.md", "--output", output,
+        "--use-derived-steps", "false", "--no-coverage-gate", "--no-contract-gate",
+    ])
+    assert result.exit_code == 0, result.output
+    [prompt] = requests
+    assert (project / dest).is_file()
+    if output == "src/app.py":
+        assert "Suite execution:" not in prompt
+    else:
+        _assert_browser_authoring(prompt)
+
+
+def test_fix_local_sends_rules_when_a_test_can_be_repaired(authoring_project, monkeypatch):
+    project, _ = authoring_project
+    requests = []
+    failure = fixer.FailureInfo("local", "test", "Broken test import", "ImportError", ["tests/e2e/test_app.py"])
+    runs = iter([[failure], []])
+
+    def invoke(_command, prompt, _root):
+        requests.append(prompt)
+        return ""
+
+    monkeypatch.setattr(fixer, "_run_local_tests", lambda *_args: next(runs))
+    monkeypatch.setattr(fixer, "_invoke_fix_ai", invoke)
+    result = CliRunner().invoke(main, ["fix", "--path", str(project), "--local", "--no-push"])
+    assert result.exit_code == 0, result.output
+    [prompt] = requests
+    _assert_browser_authoring(prompt)
+    assert generator.TEST_CERTIFICATE_RULE in prompt
+
+
+@pytest.mark.parametrize("output, body", [
+    ("tests/e2e/test_app.py", "def test_app():\n    assert True\n"),
+    ("tests/e2e/app.browser.spec.ts", "test('app', () => expect(true).toBe(true));\n"),
+])
+def test_generate_sends_writing_rules_to_direct_test_code(authoring_project, monkeypatch, output, body):
+    project, config = authoring_project
+    config["wave_config"] = {"1": [{"node_id": "test:e2e", "output": output, "title": "App"}]}
+    (project / "codd/codd.yaml").write_text(yaml.safe_dump(config))
+    requests = []
+
+    def invoke(_command, prompt, **_kwargs):
+        requests.append(prompt)
+        return body
+
+    monkeypatch.setattr(generator, "_invoke_ai_command", invoke)
+    [result] = generator.generate_wave(project, 1)
+    assert result.status == "generated"
+    [prompt] = requests
+    _assert_browser_authoring(prompt)
+    assert "Output ONLY executable test code" in prompt
+    assert OLD_SECTION not in prompt
+    assert "This project has no user-facing browser surface" not in prompt
+    if output.endswith(".py"):
+        assert generator.TEST_CERTIFICATE_RULE in prompt
+        compile((project / output).read_text(), output, "exec")
+
+
+def test_generate_sends_http_rules_when_the_http_harness_is_selected():
+    artifact = generator.WaveArtifact(1, "test:e2e", "tests/e2e/test_app.py", "App", [], [])
+    capabilities = ProjectCapabilities(e2e_modality="none", network_surface="http")
+    prompt = generator._build_generation_prompt(
+        artifact, [], [], capabilities=capabilities, project_language="python",
+    )
+    assert "Python HTTP end-to-end rules (live server, no browser):" in prompt
+    assert "first verify the response status is < 500" in prompt
+    assert "Do NOT use Playwright/Cypress" in prompt
+    assert "the resulting URL and at least one expected visible element" not in prompt
+
+
+def test_phenomenon_propagation_sends_rules_even_when_creating_a_new_test(authoring_project):
+    project, config = authoring_project
+    requests = []
+    update = DesignUpdate(project / "docs/design/app.md", "old", "new", "-old\n+new", True)
+
+    def invoke(prompt):
+        requests.append(prompt)
+        return "\n```python tests/e2e/test_app.py\ndef test_app():\n    assert True\n```\n"
+
+    result = run_impl_propagation(
+        project, phenomenon_text="Extend the application", applied=[("design:app", update)],
+        ai_invoke=invoke, config=config, impl_paths=["src/app.py"], test_paths=[],
+        check_runner=lambda _: [], test_runner=lambda _: [],
+    )
+    assert "tests/e2e/test_app.py" in result.written_paths
+    [prompt] = requests
+    _assert_browser_authoring(prompt)
+
+
+@pytest.mark.parametrize("editable", [True, False])
+def test_verify_proposals_send_rules_only_to_editable_tests(authoring_project, monkeypatch, editable):
+    project, config = authoring_project
+    test_path = "tests/e2e/test_app.py"
+    target = test_path if editable else "src/app.py"
+    evidence = {} if editable else {test_path: "test evidence"}
+    requests = []
+    engine = LlmRepairEngine(project_root=project, config=config)
+    analysis = RootCauseAnalysis("Broken import", [target], "unified_diff", 1.0, "now")
+    validation = iter(["Invalid diff", None])
+
+    def invoke(kind, prompt, **_kwargs):
+        assert kind == "repair_propose"
+        requests.append(prompt)
+        return json.dumps({"patches": [
+            {"file_path": target, "patch_mode": "full_file_replacement", "content": "value = 42"},
+        ]})
+
+    monkeypatch.setattr(engine, "_invoke", invoke)
+    monkeypatch.setattr(engine, "_proposal_validation_error", lambda _: next(validation))
+    engine.propose_fix(analysis, {target: "broken import"}, evidence=evidence)
+    assert len(requests) == 2
+    for prompt in requests:
+        if editable:
+            _assert_browser_authoring(prompt)
+        else:
+            assert "IMMUTABLE" in prompt
+            assert "Suite execution:" not in prompt
+
+
+@pytest.mark.parametrize("fragment", ["app.py", "test_app.py"])
+def test_assemble_sends_writing_rules_when_integrating_test_code(authoring_project, monkeypatch, fragment):
+    project, _ = authoring_project
+    generated = project / "src/generated"
+    generated.mkdir(parents=True)
+    (generated / fragment).write_text("value = 42\n")
+    requests = []
+
+    def invoke(_command, prompt, **_kwargs):
+        requests.append(prompt)
+        return f"=== FILE: src/{fragment} ===\nvalue = 42\n"
+
+    monkeypatch.setattr(generator, "_invoke_ai_command", invoke)
+    assert assemble_project(project).files_written == 1
+    [prompt] = requests
+    if fragment.startswith("test_"):
+        _assert_browser_authoring(prompt)
+    else:
+        assert "Suite execution:" not in prompt
+
+
+def test_workflow_plan_sends_rules_to_agent_repairing_e2e_tests(authoring_project):
+    project, config = authoring_project
+    config["operation_flow"] = {"operations": [{
+        "id": "submit", "actor": "operator", "verb": "submit", "target": "request",
+        "route": "/requests", "expected_outcomes": ["Request is displayed"],
+    }]}
+    (project / "codd/codd.yaml").write_text(yaml.safe_dump(config))
+
+    result = CliRunner().invoke(main, ["e2e", "workflow-plan", "--path", str(project)])
+    assert result.exit_code == 0, result.output
+    plan = json.loads((project / "docs/e2e/agent-workflow-plan.json").read_text())
+    [shard] = plan["shards"]
+    _assert_browser_authoring(shard["recommended_prompt"])

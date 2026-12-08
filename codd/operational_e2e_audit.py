@@ -383,6 +383,9 @@ def build_agent_workflow_plan(
     claude_dangerously_skip_permissions: bool = True,
 ) -> AgentWorkflowPlan:
     """Create bounded parallel work shards from uncovered operational E2E rows."""
+    from codd.generator import _resolve_generation_capabilities
+    from codd.implementer import _test_writing_guidance
+
     if max_scenarios_per_shard < 1:
         raise ValueError("max_scenarios_per_shard must be at least 1")
 
@@ -395,6 +398,8 @@ def build_agent_workflow_plan(
     candidate_rows = [
         row for row in report.rows if row.coverage_status not in {"covered_by_e2e", "blocked"}
     ]
+    capabilities = _resolve_generation_capabilities(_load_optional_config(project_root), project_root)
+    test_guidance = _test_writing_guidance(capabilities.e2e_modality)
     grouped = _group_rows_by_operation(candidate_rows)
     shards: list[AgentWorkflowShard] = []
     for operation_id, rows in grouped.items():
@@ -420,7 +425,7 @@ def build_agent_workflow_plan(
                         "artifact paths for failures or screenshots, if any",
                         "remaining blocker list with taxonomy labels",
                     ],
-                    recommended_prompt=_recommended_agent_prompt(chunk),
+                    recommended_prompt=_recommended_agent_prompt(chunk, test_guidance),
                 )
             )
 
@@ -1443,7 +1448,7 @@ def _scenario_payload(row: ScenarioAuditRow) -> dict[str, str]:
     }
 
 
-def _recommended_agent_prompt(rows: list[ScenarioAuditRow]) -> str:
+def _recommended_agent_prompt(rows: list[ScenarioAuditRow], test_guidance: str) -> str:
     scenario_lines = "\n".join(
         f"- {row.scenario_name} | actor={row.actor} | axis={row.coverage_axis} | "
         f"source={row.source_operation} | status={row.coverage_status}"
@@ -1452,7 +1457,6 @@ def _recommended_agent_prompt(rows: list[ScenarioAuditRow]) -> str:
     return (
         "You are an autonomous E2E evidence and repair agent.\n"
         "Work only on the scenarios listed below. Do not touch unrelated files.\n"
-        "Run the selected scenario set to completion before repairing individual failures.\n"
         "For every scenario, either add/verify an explicit marker in the form "
         "`codd: covers operation=<source_operation> axis=<coverage_axis>` plus every required "
         "`codd: dod operation=<source_operation> axis=<coverage_axis> obligation=<obligation_id>` marker, "
@@ -1461,6 +1465,7 @@ def _recommended_agent_prompt(rows: list[ScenarioAuditRow]) -> str:
         "test_automation_defect, environment_or_external_service, flaky_or_timing.\n"
         "After any repair, run the smallest relevant test command and report commands, results, "
         "changed files, artifacts, and remaining blockers.\n\n"
+        f"{test_guidance.rstrip()}\n\n"
         "Scenarios:\n"
         f"{scenario_lines}"
     )

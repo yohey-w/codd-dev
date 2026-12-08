@@ -48,7 +48,7 @@ def assemble_project(
     dest_path = project_root / dest
 
     # Build the prompt
-    prompt = _build_assemble_prompt(config, design_docs, fragments, dest)
+    prompt = _build_assemble_prompt(config, design_docs, fragments, dest, project_root=project_root)
 
     # Invoke AI
     raw_output = generator_module._invoke_ai_command(
@@ -157,8 +157,13 @@ def _build_assemble_prompt(
     design_docs: list[dict[str, str]],
     fragments: list[dict[str, str]],
     output_dir: str,
+    *,
+    project_root: Path | None = None,
 ) -> str:
     """Build the prompt for the AI to assemble fragments into a working project."""
+    from codd.greenfield.pipeline import _scan_roots
+    from codd.implementer import _is_test_authoring_path, _test_writing_guidance
+
     language = config.get("project", {}).get("language", "typescript")
     project_name = config.get("project", {}).get("name", "project")
 
@@ -199,6 +204,15 @@ File paths are relative to the project root. Examples:
 
 Do not include explanations outside of the === FILE blocks.
 """)
+
+    fragment_paths = [frag["path"] for frag in fragments]
+    if (
+        Path(output_dir) == Path(".")
+        or any(Path(root).is_relative_to(output_dir) for root in _scan_roots(config, "test_dirs"))
+        or any(_is_test_authoring_path(path, config) for path in [output_dir, *fragment_paths])
+    ):
+        modality = generator_module._resolve_generation_capabilities(config, project_root).e2e_modality
+        parts.append(_test_writing_guidance(modality))
 
     # Add design documents
     parts.append("## Design Documents\n")

@@ -371,7 +371,7 @@ def test_implementer_ui_still_warns_about_missing_screen_flow(tmp_path):
 # --------------------------------------------------------------------------- #
 
 _PLAYWRIGHT_EXECUTION = "Browser tests use real browser automation (e.g. Playwright `page`"
-_PYTHON_HTTP_EXECUTION = "End-to-end tests use Python with `pytest` and drive the application over HTTP"
+_PYTHON_HTTP_EXECUTION = "End-to-end tests MUST use Python with `pytest` and drive the application over HTTP"
 
 
 def _canonical_test_doc(language: str | None) -> str:
@@ -396,7 +396,7 @@ def test_test_doc_python_browser_with_ui_capability_keeps_browser_guidance():
     # evidence — the historical no-flag => pytest_http downgrade was the false-GREEN.)
     text = _canonical_test_doc("python")
     assert _PLAYWRIGHT_EXECUTION in text
-    assert "Assign end-to-end evidence to API integration tests or browser tests" in text
+    assert "E2E tests MUST be split into two distinct levels: API integration tests and browser tests" in text
     # The HTTP-only Python E2E doc must be ABSENT for a UI-capability browser app.
     assert _PYTHON_HTTP_EXECUTION not in text
 
@@ -404,7 +404,7 @@ def test_test_doc_python_browser_with_ui_capability_keeps_browser_guidance():
 def test_test_doc_typescript_browser_keeps_playwright_unchanged():
     text = _canonical_test_doc("typescript")
     assert _PLAYWRIGHT_EXECUTION in text
-    assert "Assign end-to-end evidence to API integration tests or browser tests" in text
+    assert "E2E tests MUST be split into two distinct levels: API integration tests and browser tests" in text
     assert _PYTHON_HTTP_EXECUTION not in text
 
 

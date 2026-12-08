@@ -14,7 +14,6 @@ import codd.generator as generator_module
 from codd import implementer
 from codd.cli import main
 from codd.design_consistency import DesignConsistencyError
-from codd.e2e_extractor import ScenarioCollection, ScenarioExtractor
 from codd.generator import generate_wave
 from codd.project_types import ProjectCapabilities
 from codd.scanner import _extract_frontmatter
@@ -103,6 +102,21 @@ Tenant isolation and audit logging are mandatory.
         encoding="utf-8",
     )
     return project
+
+
+def _build_e2e_implementation_request(project: Path) -> str:
+    return implementer._build_implementation_prompt(
+        config=generator_module._load_project_config(project),
+        design_context=implementer.DesignContext(
+            "test:acceptance-criteria", Path(ACCEPTANCE_CRITERIA), "# Acceptance Criteria\n",
+        ),
+        spec=implementer.ImplementSpec("test:acceptance-criteria", ["tests/e2e"]),
+        dependency_documents=[],
+        conventions=[],
+        coding_principles=None,
+        capabilities=ProjectCapabilities(e2e_modality="browser"),
+        project_root=project,
+    )
 
 
 RECONCILIATION_OWNER = "docs/governance/decisions.md"
@@ -463,7 +477,7 @@ def test_generate_uses_dependency_documents_as_ai_context(tmp_path, mock_ai_cli)
     assert "Prefer a structure that covers: Overview, Acceptance Criteria, Failure Criteria." in prompt
     assert "E2E Test Generation Meta-Prompt" not in prompt
     assert "the project's concrete test data sources, scope of isolation, and resources to clean up" in prompt
-    writing = implementer._test_writing_guidance("browser")
+    writing = _build_e2e_implementation_request(project)
     assert "run-unique paths or identifiers" in writing
     assert "explicit cleanup/idempotent teardown" in writing
     assert "Do not trust mutable shared seed state" in writing
@@ -478,7 +492,7 @@ def test_unmanaged_generation_prompts_match_legacy_bytes(tmp_path, mock_ai_cli):
     # First is the acceptance-criteria prompt without the removed section. The other three still
     # match d943740 with the W43 verification guidance added.
     assert [hashlib.sha256(prompt.encode("utf-8")).hexdigest() for prompt in prompts] == [
-        "720f884e1499993ec1e4b2c943701dd4a79132424edef767980c5adfcc94d6bf",
+        "e3d31e09da3aca3b83717c25fdc0e248ce344557c9a06b9cdf650eeec447d5a5",
         "7cab6971bd23163534fc1ddb3abd3b38b9dad2159d36475af6a66842453ebb32",
         "0b9516fa43b0f55c184535588a6fe13e07cf3c287d7a6270df09a982b229d4e1",
         "218ef7a057dbc9c377e5e3f6484d5b033fab8a577ad2f5258c3d271b6e5614fc",
@@ -1099,13 +1113,10 @@ def test_generate_test_document_includes_design_to_test_traceability(tmp_path, m
     assert "Actor-facing surface/copy coverage" in prompt
     assert "required visible labels/copy" in prompt
     assert "forbidden actions/links/copy patterns are absent" in prompt
-    writing = implementer._test_writing_guidance("browser")
+    writing = _build_e2e_implementation_request(project)
     assert "idempotently reset those preconditions" in writing
-    scenarios = ScenarioExtractor(project).save_operational_scenarios(ScenarioCollection())
-    assert (
-        "Run the whole suite, collect all failures, then repair after the full campaign finishes."
-        in scenarios.read_text(encoding="utf-8")
-    )
+    assert "Run the whole selected suite, collect every failure, and only then start repair." in writing
+    assert "Do not configure the run to stop at the first failure." in writing
 
 
 @pytest.mark.parametrize(
