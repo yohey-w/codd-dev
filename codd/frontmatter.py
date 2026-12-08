@@ -21,6 +21,7 @@ Semantics
 
 from __future__ import annotations
 
+import warnings
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -271,7 +272,10 @@ def design_reader_text(text: str) -> str:
         parsed = parse_frontmatter(text)
     except Exception:
         return text
-    declaration = design_operation_flow(parsed)
+    # Text readers never reported on the declaration; its readers still do.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        declaration = design_operation_flow(parsed)
     if declaration is None or (flow := declaration[0]) is None:
         return text
 
