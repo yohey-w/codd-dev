@@ -147,11 +147,15 @@ class LlmRepairEngine(RepairEngine):
             "mechanical_contract": self._regeneration_contract_context(file_contents),
             "repair_context": repair_context,
         }
+        test_writing_guidance = self._test_writing_context(file_contents, evidence)
         prompt = _render_template(TEMPLATE_DIR / "propose_meta.md", **prompt_values)
         last_error: str | None = None
 
         for attempt in range(self._max_strategy_attempts()):
-            payload = _parse_json_object(self._invoke("repair_propose", prompt, record_call=record_call), "RepairProposal")
+            payload = _parse_json_object(
+                self._invoke("repair_propose", prompt + test_writing_guidance, record_call=record_call),
+                "RepairProposal",
+            )
             proposal = _repair_proposal(payload, rca)
             if not proposal.patches:
                 # F7 (T2): a CLAIM-ONLY proposal (no patches, but a test_defect_claim)
@@ -177,6 +181,20 @@ class LlmRepairEngine(RepairEngine):
                 )
 
         raise RepairFailed(f"repair proposal failed patch validation: {last_error or 'unknown validation error'}")
+
+    def _test_writing_context(
+        self, file_contents: dict[str, str], evidence: dict[str, str] | None,
+    ) -> str:
+        from codd.generator import _resolve_generation_capabilities
+        from codd.implementer import _is_test_authoring_path, _test_writing_guidance
+
+        config = dict(self._effective_config())
+        if not any(
+            _is_test_authoring_path(path, config) for path in file_contents if path not in (evidence or {})
+        ):
+            return ""
+        modality = _resolve_generation_capabilities(config, self.project_root).e2e_modality
+        return "\nTest-writing rules for editable test targets:\n" + _test_writing_guidance(modality)
 
     def apply(self, proposal: RepairProposal, *, dry_run: bool = False) -> ApplyResult:
         """Apply all patches in a proposal and aggregate their results."""

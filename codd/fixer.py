@@ -690,6 +690,9 @@ def _build_fix_prompt(
     mentioned in failures, and (on retries) session state from prior attempts.
     Requires the AI to diagnose root cause BEFORE writing any fix.
     """
+    from codd.generator import _resolve_generation_capabilities
+    from codd.implementer import _test_writing_guidance
+
     project_name = config.get("project", {}).get("name", project_root.name)
     language = config.get("project", {}).get("language", "unknown")
 
@@ -813,6 +816,9 @@ def _build_fix_prompt(
         "### Step 2: Fix",
         "",
         *fix_rules,
+        "",
+        "If your fix edits test files, follow these test-writing rules:",
+        _test_writing_guidance(_resolve_generation_capabilities(config, project_root).e2e_modality).rstrip(),
         "",
         "## Output format (CRITICAL)",
         "",
