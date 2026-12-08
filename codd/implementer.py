@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Iterator
 import codd.generator as generator_module
 from codd.ai_invoke import FILE_BLOCK_RE, _CapturedFileOutput, file_block_paths
 from codd.ai_usage import note_implement_routing, usage_session
+from codd.design_consistency import enforce_design_consistency, strip_behavior_anchors
 from codd.discovery import (
     DEFAULT_IGNORED_DIRS,
     matches_exclude_pattern,
@@ -28,7 +29,6 @@ from codd.discovery import (
 )
 from codd.frontmatter import design_prompt_excerpt, design_reader_text
 from codd.generator import DependencyDocument, _load_project_config, _normalize_conventions
-from codd.design_consistency import enforce_design_consistency
 from codd.languages import resolve_assertion_guidance, resolve_test_framework_guidance
 from codd.path_safety import is_glob_decl, resolve_project_path
 from codd.project_types import ProjectCapabilities
@@ -2175,11 +2175,15 @@ def _cited_step_design_context(
         try:
             with path.open(encoding="utf-8") as source:
                 content = source.read(budget + 1)
+                # Tags within the budget may be declared farther down the same file.
+                if len(content) > budget and ('<a id="b-' in content or "<" in content[-9:]):
+                    content += source.read()
         except (OSError, UnicodeDecodeError):
             incomplete = True
             continue
+        content = strip_behavior_anchors(content)
         if len(content) <= budget:
-            content = design_reader_text(content)
+            content = design_reader_text(content, preserve_behavior_anchors=True)
         if len(content) > budget:
             incomplete = True
             continue
@@ -2525,7 +2529,7 @@ def _load_screen_flow_for_implementation(
                 stacklevel=3,
             )
         return None
-    content = screen_flow_path.read_text(encoding="utf-8")
+    content = strip_behavior_anchors(screen_flow_path.read_text(encoding="utf-8"))
     if full_prompt_files is not None and content and len(content) <= SCREEN_FLOW_PROMPT_LIMIT:
         full_prompt_files.add(screen_flow_path)
     return content

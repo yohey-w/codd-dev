@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from codd.design_consistency import validate_operation_flow_update
+from codd.design_consistency import has_behavior_contract, validate_operation_flow_update
 from codd.fix.phenomenon_parser import PhenomenonAnalysis
 from codd.fix.templates_loader import load_template, render_template
 from codd.frontmatter import parse_frontmatter
@@ -81,6 +81,12 @@ def update_design_doc(
 
     if retry_feedback is not None:
         prompt += "\n" + retry_feedback + "\n"
+
+    if has_behavior_contract(original):
+        prompt += (
+            "\nKeep unaffected behavior declarations and anchors. Keep affected outcomes aligned with the "
+            "supporting sentences and preserve owner case ids for unchanged cases.\n"
+        )
 
     raw = ai_invoke(prompt)
     proposed = _strip_code_fence(raw)

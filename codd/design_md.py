@@ -9,6 +9,8 @@ from typing import Any
 
 import yaml
 
+from codd.design_consistency import strip_behavior_anchors
+
 
 REFERENCE_RE = re.compile(r"\{([^}]+)\}")
 
@@ -71,7 +73,7 @@ class DesignMdExtractor:
 
         match = _FRONT_MATTER_RE.match(content)
         if not match:
-            return DesignMdResult(body_md=content)
+            return DesignMdResult(body_md=strip_behavior_anchors(content))
 
         front_matter, body_md = match.groups()
         try:
@@ -91,7 +93,7 @@ class DesignMdExtractor:
             category = _SECTION_CATEGORIES.get(section, "other")
             tokens.extend(_tokens_from_section(section, category, value))
 
-        return DesignMdResult(tokens=tokens, body_md=body_md, metadata=metadata)
+        return DesignMdResult(tokens=tokens, body_md=strip_behavior_anchors(body_md), metadata=metadata)
 
 
 def _tokens_from_section(prefix: str, category: str, value: Any) -> list[DesignToken]:

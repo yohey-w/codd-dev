@@ -1676,7 +1676,7 @@ def test_rewrite_handles_missing_support(tmp_path, monkeypatch, mandatory):
                 "State provisional decisions in the body when requirements leave a choice open, and align boundary cases.",
                 "Clear resolved disagreements and do not report the same missing support again.",
                 "Keep missing support in unresolved only when an explicit requirement needs it.",
-                "Preserve that requirement and cite its source and relevant text in the unresolved quote from the body.",
+                "Preserve that requirement and cite its source and relevant text in the body passage marked by the unresolved anchor.",
             ]
             if mandatory:
                 assert prompt.count(f"Requirement documents:\n{requirements}:") == 1

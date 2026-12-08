@@ -11,6 +11,7 @@ import yaml
 
 from codd.config import find_codd_dir, load_project_config
 from codd.dag.metadata_access import collect_structured_entries
+from codd.design_consistency import strip_behavior_anchors
 from codd.path_safety import iter_project_glob, resolve_project_path
 from codd.deployment import (
     EDGE_EXECUTES_IN_ORDER,
@@ -865,7 +866,7 @@ def _frontmatter_target_ref(frontmatter: dict[str, Any]) -> str | None:
 
 
 def _extract_markdown_sections(body: str) -> list[str]:
-    return [_section_key(match.group(1)) for match in MARKDOWN_H2_RE.finditer(body)]
+    return [_section_key(match.group(1)) for match in MARKDOWN_H2_RE.finditer(strip_behavior_anchors(body))]
 
 
 def _frontmatter_value(frontmatter: dict[str, Any], *keys: str) -> Any:
@@ -1132,7 +1133,7 @@ def _load_design_doc_records(project_root: Path, config: dict[str, Any]) -> list
                 "id": _relative_id(path, project_root),
                 "path": path,
                 "frontmatter": frontmatter,
-                "body": body,
+                "body": strip_behavior_anchors(body),
                 "acceptance_criteria": _frontmatter_value(frontmatter, "acceptance_criteria"),
             }
         )
