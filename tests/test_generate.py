@@ -489,13 +489,13 @@ def test_unmanaged_generation_prompts_match_legacy_bytes(tmp_path, mock_ai_cli):
         generate_wave(project, wave)
 
     prompts = [call["input"] for call in mock_ai_cli]
-    # First is the acceptance-criteria prompt without the removed section. The other three still
-    # match d943740 with the W43 verification guidance added.
+    # The acceptance-criteria prompt retains its legacy bytes. The other three route
+    # verification conditions to the test strategy.
     assert [hashlib.sha256(prompt.encode("utf-8")).hexdigest() for prompt in prompts] == [
         "e3d31e09da3aca3b83717c25fdc0e248ce344557c9a06b9cdf650eeec447d5a5",
-        "7cab6971bd23163534fc1ddb3abd3b38b9dad2159d36475af6a66842453ebb32",
-        "0b9516fa43b0f55c184535588a6fe13e07cf3c287d7a6270df09a982b229d4e1",
-        "218ef7a057dbc9c377e5e3f6484d5b033fab8a577ad2f5258c3d271b6e5614fc",
+        "6a0fee70eb4c0805a2e4ceedeedc5c9ae6de13d8aae2d0a7c5bfa47d01ab6402",
+        "826b2b07de2befcdd3c245de61062936bf2a9ac19704187fb23c158ce3c1aa1b",
+        "6ed6b6f9cd34175e54314a02bdd8e7272275a2dc937f30ff33b724d23c3cbc1d",
     ]
 
 
@@ -513,9 +513,9 @@ def test_explicitly_disabled_generation_prompts_match_legacy_bytes(tmp_path, moc
     generate_wave(project, 1)
     generate_wave(project, 2, force=True)
 
-    # Matches d943740 with the W43 verification guidance added.
+    # Opting out of design consistency still routes verification conditions to the test strategy.
     assert hashlib.sha256(mock_ai_cli[2]["input"].encode("utf-8")).hexdigest() == (
-        "eebd22622ad213bd38b69eab2c22e9ddac118560f7844e68454b8432383e5a19"
+        "a79456af4d4695ec770924c5a3549e7ca8895ade6d935487faa5ad12918392bf"
     )
 
 

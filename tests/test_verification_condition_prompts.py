@@ -1,5 +1,8 @@
+from dataclasses import replace
 import json
 from pathlib import Path
+
+import pytest
 
 from codd.elicit.decisions import _decision_prompt
 from codd.elicit.finding import Finding
@@ -20,6 +23,16 @@ VERIFICATION_GUIDANCE = (
     "evidence under the stated conditions and applying the existing scope, coverage, and boundary guidance "
     "within those conditions."
 )
+NO_VERIFICATION_GUIDANCE = (
+    "Do not write verification conditions or test viewpoints in this document because they belong "
+    "in the test strategy's verifiable-behavior table."
+)
+REQUIREMENTS_VB_GUIDANCE = (
+    "Also enumerate verifiable behaviors directly from the requirements documents, including requirements "
+    "that no dependency design document covers."
+)
+STRATEGY_OUTPUT = "docs/test/test_strategy.md"
+REFERENCE_OUTPUT = "docs/test/acceptance_criteria.md"
 
 
 def _assert_verification_guidance(prompt):
@@ -96,10 +109,62 @@ def test_design_reconciliation_prompt_traces_verification_conditions(tmp_path, m
     assert rewrite.draft(DESIGN, [dependency], "fake-ai", None, tmp_path) == after
     assert len(prompts) == 2
     for prompt in prompts:
-        _assert_verification_guidance(prompt)
+        assert prompt.count(NO_VERIFICATION_GUIDANCE) == 1
+        assert all(line not in prompt for line in VERIFICATION_GUIDANCE.splitlines())
         assert dependency.content in prompt
         assert new_rule not in prompt
         assert (
             "State provisional decisions in the body when requirements leave a choice open, and align boundary cases."
             in prompt
         )
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "docs/requirements/import.md", "docs/design/import.md", "docs/detailed_design/import.md",
+        "docs/plan/import.md", "docs/governance/import.md", "docs/operations/import.md", "docs/other/import.md",
+        STRATEGY_OUTPUT, REFERENCE_OUTPUT,
+    ],
+)
+def test_generation_routes_verification_guidance_by_document_type(output):
+    conventions = [{"targets": ["import"], "reason": "Reject invalid records."}]
+    prompt = _build_generation_prompt(replace(DESIGN, output=output), [REQUIREMENTS], conventions, behavior_contract=True)
+
+    expected = "give the local concrete design or cite its owning section"
+    if output in {STRATEGY_OUTPUT, REFERENCE_OUTPUT, "docs/requirements/import.md"}:
+        _assert_verification_guidance(prompt)
+        assert NO_VERIFICATION_GUIDANCE not in prompt
+        expected = "give the local concrete design and verification measure or cite its owning section"
+    else:
+        assert prompt.count(NO_VERIFICATION_GUIDANCE) == 1
+        assert all(line not in prompt for line in VERIFICATION_GUIDANCE.splitlines())
+        assert "and verification measure" not in prompt
+    assert expected in prompt
+    assert prompt.count(REQUIREMENTS_VB_GUIDANCE) == (1 if output == STRATEGY_OUTPUT else 0)
+    assert "Reject invalid records." in prompt
+
+
+@pytest.mark.parametrize("output", [STRATEGY_OUTPUT, REFERENCE_OUTPUT])
+def test_test_document_reconciliation_keeps_verification_guidance(output, tmp_path, monkeypatch):
+    rule = "An import with no records succeeds."
+    before = _document(f"Pending review.\n{rule}", _block(rule, "accept"))
+    after = before.replace("Pending review.", "Reviewed.")
+    review_line = before.splitlines().index("Pending review.") + 1
+    prompts = []
+
+    def fake_invoke(_command, prompt):
+        prompts.append(prompt)
+        if prompt.startswith("Select reconciliation edit locations"):
+            return json.dumps({"replace_lines": [review_line], "insert_after": []})
+        return after
+
+    monkeypatch.setattr("codd.generator._invoke_ai_command", fake_invoke)
+    rewrite = _DesignRewrite(before, "Confirm the result for empty input.")
+
+    assert rewrite.draft(replace(DESIGN, output=output), [REQUIREMENTS], "fake-ai", None, tmp_path) == after
+    assert len(prompts) == 2
+    for prompt in prompts:
+        _assert_verification_guidance(prompt)
+        assert NO_VERIFICATION_GUIDANCE not in prompt
+        assert REQUIREMENTS_VB_GUIDANCE not in prompt

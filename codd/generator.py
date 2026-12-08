@@ -388,6 +388,7 @@ _TEST_DOC_CANONICAL_VB_HEAD = [
     "Design-to-test traceability (CRITICAL — this is the CANONICAL verifiable-behavior registry):",
     "- This document is the single canonical owner of the verifiable-behavior (VB) id namespace for the project. Declare EVERY verifiable behavior here exactly once; no other test document may declare VB ids.",
     "- Before defining test scenarios, enumerate ALL verifiable behaviors from the dependency design documents. A verifiable behavior is any system action, state transition, or output that the design specifies and that can be asserted in a test.",
+    "- Also enumerate verifiable behaviors directly from the requirements documents, including requirements that no dependency design document covers.",
     "- Every verifiable behavior must map to at least one test scenario — if a design document specifies a transition chain (e.g. action → intermediate state → final state), each link in the chain requires a separate assertion.",
     "- Include a traceability section that lists each verifiable behavior and its corresponding test scenario(s). Flag any behavior that lacks coverage.",
     "- Write that traceability section as a Markdown table whose FIRST column is a stable verifiable-behavior id of the form `VB-<id>` (e.g. `VB-01`, `VB-AUTH-02`), one row per verifiable behavior. Header wording and language are free; CoDD machine-parses the `VB-` id in the first cell (`codd test audit`), so never merge multiple behaviors into one row and never omit the id column.",
@@ -847,6 +848,11 @@ _VERIFICATION_CONDITION_GUIDANCE = (
     "within those conditions."
 )
 
+_NO_VERIFICATION_CONDITIONS_GUIDANCE = (
+    "Do not write verification conditions or test viewpoints in this document because they belong "
+    "in the test strategy's verifiable-behavior table."
+)
+
 
 _RECONCILIATION_GUIDANCE = (
     "Earlier designs are authoritative, including what they leave undefined.\n"
@@ -855,8 +861,23 @@ _RECONCILIATION_GUIDANCE = (
     "Clear resolved disagreements and do not report the same missing support again.\n"
     "Keep missing support in unresolved only when an explicit requirement needs it.\n"
     "Preserve that requirement and cite its source and relevant text in the unresolved quote from the body.\n"
-    + _VERIFICATION_CONDITION_GUIDANCE
 )
+
+
+def _states_verification_conditions(doc_type: str) -> bool:
+    # Requirements state the conditions and test documents collect them.
+    return doc_type in {"test", "requirement"}
+
+
+def _verification_guidance(doc_type: str) -> str:
+    return (
+        _VERIFICATION_CONDITION_GUIDANCE if _states_verification_conditions(doc_type)
+        else _NO_VERIFICATION_CONDITIONS_GUIDANCE
+    )
+
+
+def _reconciliation_guidance(output_path: str) -> str:
+    return _RECONCILIATION_GUIDANCE + _verification_guidance(_infer_doc_type(output_path))
 
 
 @dataclass
@@ -916,7 +937,7 @@ class _DesignRewrite:
         prompt = _inject_lexicon(
             f"Reconcile the Markdown document at {artifact.output}.\nNode ID: {artifact.node_id}\n"
             f"Reported disagreements:\n{self.reasons}\n\nFixed dependency documents:\n{context}\n\n"
-            f"{feedback or ''}\n\n{CONTRACT_GUIDANCE}\n\n{_RECONCILIATION_GUIDANCE}\n\n"
+            f"{feedback or ''}\n\n{CONTRACT_GUIDANCE}\n\n{_reconciliation_guidance(artifact.output)}\n\n"
             "Return the full Markdown body, preserving every line outside the approved edit scope verbatim. "
             "Within the approved lines, retain clauses unrelated to the disagreement. "
             "Keep the existing ownership and any declaration unrelated to these disagreements. "
@@ -970,7 +991,7 @@ class _DesignRewrite:
         response = _invoke_ai_command(ai_command, (
             f"Select reconciliation edit locations in {artifact.output}.\n"
             f"Reported disagreements:\n{self.reasons}\n\nFixed dependency documents:\n{context}\n\n"
-            f"{_RECONCILIATION_GUIDANCE}\n\n"
+            f"{_reconciliation_guidance(artifact.output)}\n\n"
             "Select only the individual lines that must change or be removed to resolve these disagreements, "
             "including affected table rows and codd-behavior declarations. Also select positions for any "
             "necessary new lines, such as the provisional decision and boundary declarations. Preserve all "
@@ -2521,7 +2542,7 @@ def _build_generation_prompt(
             "Before finalizing, self-check that every capability and constraint mentioned in the depends_on documents is represented in the document body.",
         ])
     lines.extend([
-        _VERIFICATION_CONDITION_GUIDANCE,
+        _verification_guidance(doc_type),
         "Use concrete tool names, framework names, services, table names, endpoints, thresholds, counts, and timelines wherever applicable.",
         "Never use vague placeholders such as '推奨なし', '要検討', or 'TBD'.",
         f"Prefer a structure that covers: {preferred_sections}.",
@@ -2608,9 +2629,11 @@ def _build_generation_prompt(
     if conventions:
         lines.extend(["", "Non-negotiable conventions:"])
         if behavior_contract:
+            verification_measure = " and verification measure" if _states_verification_conditions(doc_type) else ""
             lines.extend([
                 "- These are release-blocking constraints.",
-                "- For each listed convention and invariant, give the local concrete design and verification measure or cite its owning section and explain the local consequence. Do not omit any listed item.",
+                f"- For each listed convention and invariant, give the local concrete design{verification_measure} "
+                "or cite its owning section and explain the local consequence. Do not omit any listed item.",
             ])
         else:
             lines.extend([
