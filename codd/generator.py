@@ -69,7 +69,11 @@ from codd.test_environment import (
     parse_generated_test_environment,
     resolve_test_environment_documents,
 )
-from codd.verifiable_behavior_audit import VB_BLOCKER_SCOPE_GUIDANCE, VB_TEST_EXECUTION_GUIDANCE
+from codd.verifiable_behavior_audit import (
+    VB_BLOCKER_SCOPE_GUIDANCE,
+    VB_TEST_EXECUTION_GUIDANCE,
+    is_canonical_vb_doc,
+)
 
 if TYPE_CHECKING:
     from codd.lexicon import ProjectLexicon
@@ -111,7 +115,7 @@ TYPE_SECTIONS = {
     "design": ["Overview", "Architecture", "Open Questions"],
     "plan": ["Overview", "Milestones", "Risks"],
     "governance": ["Overview", "Decision Log", "Follow-ups"],
-    "test": ["Overview", "Acceptance Criteria", "Failure Criteria", "E2E Test Generation Meta-Prompt"],
+    "test": ["Overview", "Acceptance Criteria", "Failure Criteria"],
     "operations": ["Overview", "Runbook", "Monitoring", "CI/CD Pipeline Generation Meta-Prompt"],
     "document": ["Overview", "Details", "Open Questions"],
 }
@@ -419,51 +423,73 @@ TEST_CERTIFICATE_RULE = (
 )
 
 
-def _python_http_e2e_doc_lines() -> list[str]:
-    """Test-doc meta-prompt guidance for a Python ``pytest`` HTTP E2E harness.
+_E2E_EXECUTION_CONDITIONS = (
+    "Under '## 2. Acceptance Criteria', state the applicable E2E execution conditions "
+    "briefly as design facts."
+)
+_WEB_E2E_SERVER_CONDITIONS = (
+    "- E2E tests for web applications require a running server. State how the real application starts "
+    "(build/import, start, wait for readiness) and stops, including on failure.",
+    "- Bind the server under test to a loopback port chosen at runtime (an unused ephemeral port), "
+    "never a fixed port number, so a leftover or concurrent server cannot collide with it.",
+    "- The readiness check MUST prove that the server answering is the one this run started "
+    "(for example, a per-run token the server reports, or the address the started process itself reports), "
+    "not merely that some server answers on that address.",
+)
+_E2E_DATA_CONDITIONS = (
+    "- Describe the project's concrete test data sources, scope of isolation, and resources to clean up."
+)
+_E2E_COVERAGE_AXES = (
+    "- Describe end-to-end evidence for design-time `operation_flow` and "
+    "verifiable behaviors. Cover positive, negative, persistence/readback, permission-boundary, "
+    "terminal-state, cross-actor-reflection, derived-state/read-model chain, and threshold/boundary "
+    "cases when the design declares those axes."
+)
+_E2E_DERIVED_COVERAGE = (
+    "- For measured or observed behavior, list evidence for the producer -> durable state/event -> "
+    "derived value/read model -> consumer surface chain."
+)
+_E2E_BOUNDARY_COVERAGE = (
+    "- For thresholds, percentages, counts, durations, scores, and latest/last/resume rules, "
+    "include below/at/above-boundary assertions where feasible."
+)
+_E2E_COPY_COVERAGE = (
+    "- Actor-facing surface/copy coverage: Verify that required visible labels/copy "
+    "are present, forbidden actions/links/copy patterns are absent, and any actor-specific wording "
+    "matches the design."
+)
 
-    Emitted for a Python web project (HTTP surface) when no EXPLICIT browser
-    automation is required — the language-native counterpart of the TS Playwright
-    browser block. This is NOT a weakening of the browser block: it keeps every
-    web-E2E obligation (server readiness, <500 health baseline, response bodies,
-    server-rendered HTML content, JSON API contracts, persistence/readback,
-    teardown), but drives them through a Python HTTP client against a live server
-    instead of a browser/node toolchain. Browser-only obligations (clicking,
-    JS-rendered UI, visual layout) are out of scope here by design; a project
-    that truly needs them must declare an explicit browser harness (then the TS
-    Playwright block applies). Output files are pytest-convention ``.py`` names.
-    """
+
+def _python_http_e2e_doc_lines() -> list[str]:
+    """Coverage and execution conditions for a Python ``pytest`` HTTP E2E harness."""
 
     return [
+        _E2E_COVERAGE_AXES,
+        "- For HTTP scenarios that create or update state, include readback on a subsequent request.",
+        _E2E_DERIVED_COVERAGE,
+        _E2E_BOUNDARY_COVERAGE,
+        _E2E_COPY_COVERAGE,
         "",
-        "E2E Test Generation Meta-Prompt section rules (Python HTTP E2E):",
-        "- The final section '## E2E Test Generation Meta-Prompt' serves as a machine-readable instruction for `codd propagate` to auto-generate Python HTTP end-to-end tests.",
-        "- This is a Python web project with an HTTP surface and NO explicit browser-automation requirement. End-to-end tests MUST be written in Python with `pytest` and drive the application over HTTP. Do NOT use Playwright/Cypress, do NOT write TypeScript/JavaScript, and do NOT emit `.spec.ts`/`.ts` files.",
-        "- HTTP client: Use a real HTTP client against a live server — either start the app's real server as a background subprocess and hit it with `httpx`/`requests`/stdlib `urllib`/`http.client`, OR use the framework's live-server test client (e.g. Flask `app.test_client()` / a `live_server` fixture) so requests exercise the real WSGI/ASGI stack end-to-end. Prefer a live server bound to a loopback port for true E2E.",
-        "- MECE domain decomposition: Split E2E tests into non-overlapping behavioral domains. Each file owns exactly one domain.",
-        "- Scenario derivation: First derive test obligations from design-time `operation_flow` and verifiable behaviors, then derive concrete HTTP E2E evidence candidates. Cover positive, negative, persistence/readback, permission-boundary, terminal-state, cross-actor-reflection, derived-state/read-model chain, and threshold/boundary cases when the design declares those axes.",
-        "- Server health baseline (CRITICAL): Every HTTP request assertion MUST first verify the response status is < 500 before checking business-logic status codes (200, 302, 401, etc.). A 5xx is a server error (unhandled exception, DB down) — categorically different from a 4xx (auth failure, not found). Without this, a DB failure silently passes when tests only check for specific success codes.",
-        "- Response-body & contract coverage: Assert on response bodies, not just status codes — for HTML endpoints assert required server-rendered content/copy is present and forbidden content/links are absent; for JSON APIs assert the response contract (keys, types, values) the design declares.",
-        "- Actor-facing surface/copy coverage: Derive HTTP E2E obligations from design-time surface/copy obligations. Assert required visible labels/copy appear in the rendered response, assert forbidden actions/links/copy patterns are absent, and cover actor-specific wording where the design declares different audiences.",
-        "- Persistence/readback: For any scenario that creates or updates state, assert the change is observable on a subsequent request (write -> read-back over HTTP), and for measured/derived values assert the producer -> durable state -> derived value -> consumer-surface chain. If a value has a threshold, percentage, count, duration, score, or latest/last/resume rule, include below/at/above-boundary assertions where feasible.",
-        "- Architecture adaptation: Test generation MUST scan the actual route/endpoint structure and mark unimplemented endpoints with `pytest.mark.skip`/`xfail(strict=True)` ONLY where the design declares them not-yet-implemented; never silently omit a declared obligation.",
-        "- Server lifecycle & teardown (CRITICAL): The meta-prompt MUST specify how to start the application under test (build/import the app, bind a loopback port, wait-for-ready via a health probe) before assertions, and MUST tear it down so NO background server process survives the test session. Use a pytest fixture for start/stop and bind an ephemeral port to avoid collisions.",
-        TEST_CERTIFICATE_RULE,
-        "- Quality gate: Define pass criteria — all PASS, zero SKIP, operation_flow/verifiable-behavior coverage, and any release-blocking constraints from conventions.",
-        "- Execution policy: Run the whole selected suite, collect every failure, and only then start repair so related failures can be fixed coherently.",
-        "- Output file mapping: Specify a table mapping each domain to its output file path under `tests/e2e/`, using pytest-convention Python filenames `test_<domain>.py` (NOT `.spec.ts`).",
-        "- Shared helpers: Mandate a `tests/e2e/helpers/` (or `conftest.py` fixtures) location for the live-server fixture, auth flows, test-data setup, and common assertions to avoid duplication across test modules.",
-        "- Mutating test data: Any E2E scenario that creates or updates records MUST use per-run unique identifiers and explicit cleanup/idempotent teardown so repeated runs cannot fail from stale data or uniqueness constraints.",
-        "- Scenario fixtures: Any E2E scenario that depends on pre-existing records MUST establish or idempotently reset those preconditions inside the scenario/fixture before assertions; do not trust mutable shared seed state unless the test recreates it or proves it unchanged.",
-        "- Generation markers: All generated files must include `# @generated-from:` and `# @generated-by: codd propagate` header comments (Python comment syntax). Manual tests marked with `# @manual` must be preserved on regeneration.",
+        _E2E_EXECUTION_CONDITIONS,
+        "- End-to-end tests MUST use Python with `pytest` and drive the application over HTTP. "
+        "Do NOT use Playwright/Cypress, write TypeScript/JavaScript, or emit `.spec.ts`/`.ts` files.",
+        *_WEB_E2E_SERVER_CONDITIONS,
+        "- Specify the pytest fixture that starts and stops the server. No background server "
+        "process may survive the test session.",
+        _E2E_DATA_CONDITIONS,
+        "- Specify `tests/e2e/helpers/` or the E2E `conftest.py` as the shared helper location.",
+        "- For local HTTPS, state how the client verifies the run-local certificate.",
     ]
 
 
-def _test_environment_guidance(canonical: bool, language: str | None) -> tuple[str, ...]:
+def _test_environment_guidance(
+    canonical: bool, language: str | None, *, is_strategy: bool = True,
+) -> tuple[str, ...]:
     if not canonical:
         return ("- Do not write a `codd-test-environment` block in this document.",)
+    placement = "the Acceptance Criteria section" if is_strategy else "this document"
     lines = [
-        "- Write exactly one `codd-test-environment` fenced YAML block in this document:",
+        f"- Write exactly one `codd-test-environment` fenced YAML block in {placement}:",
         "```codd-test-environment",
         "version: 1",
         "packages: []",
@@ -505,7 +531,7 @@ def _build_test_doc_block(
     output_path: str | None = None,
     project_language: str | None = None,
 ) -> list[str]:
-    """Build the test-document meta-prompt guidance, branched on e2e_modality.
+    """Build test-document guidance, branched on e2e_modality.
 
     Unit + integration guidance is universal. The traceability head is
     ROLE-AWARE: the canonical VB doc (``test:test-strategy`` /
@@ -517,8 +543,8 @@ def _build_test_doc_block(
 
     * ``browser``  → LANGUAGE-AWARE web E2E. A Python project with an HTTP surface
       and no EXPLICIT browser requirement gets a Python ``pytest`` HTTP E2E
-      harness (live server + HTTP client, ``tests/e2e/test_*.py``); every other
-      browser project keeps the TS Playwright/Cypress UI-flow harness + API split.
+      harness (live server + HTTP client); every other browser project gets
+      real browser launch and fixture guidance.
     * ``cli``      → end-to-end tests that invoke the built CLI as a subprocess
       and assert exit codes / stdout / stderr / produced files. No browser, no server.
     * ``device``   → on-device / emulator / hardware-in-the-loop E2E. No web server.
@@ -527,12 +553,8 @@ def _build_test_doc_block(
     The web-E2E harness is resolved DETERMINISTICALLY via
     :func:`codd.e2e_harness.resolve_e2e_harness` (no LLM prose inference). When
     ``project_language`` is ``None`` (unknown / legacy caller), the browser branch
-    keeps the historical TS Playwright guidance unchanged.
-
-    Server-startup language is only emitted when ``long_running_service`` is true.
+    uses the browser execution conditions.
     """
-
-    from codd.verifiable_behavior_audit import is_canonical_vb_doc
 
     modality = capabilities.e2e_modality
     if node_id is None and output_path is None:
@@ -546,81 +568,76 @@ def _build_test_doc_block(
         project_language=project_language, capabilities=capabilities
     )
 
+    if modality != "none":
+        lines.append("")
+        if is_canonical:
+            lines.append("- In the verification table, list each applicable end-to-end check as a row.")
+        else:
+            lines.append(
+                "- Under '## 2. Acceptance Criteria', describe the verification evidence applicable to "
+                "this document's criteria and reference the corresponding canonical VB ids."
+            )
+
     if modality == "browser" and harness.runner == "pytest_http":
         lines.extend(_python_http_e2e_doc_lines())
     elif modality == "browser":
         lines.extend(
             [
+                _E2E_COVERAGE_AXES,
+                _E2E_DERIVED_COVERAGE,
+                _E2E_BOUNDARY_COVERAGE,
+                _E2E_COPY_COVERAGE,
+                "- E2E tests MUST be split into two distinct levels: API integration tests and browser tests. "
+                "Describe endpoint contracts and user interactions separately.",
+                "- For web applications with authentication, include evidence for the login-redirect-render "
+                "flow from the login page and submission through the post-login URL and its visible content.",
                 "",
-                "E2E Test Generation Meta-Prompt section rules:",
-                "- The final section '## E2E Test Generation Meta-Prompt' serves as a machine-readable instruction for `codd propagate` to auto-generate E2E tests.",
-                "- MECE domain decomposition: Split E2E tests into non-overlapping behavioral domains. Each file owns exactly one domain.",
-                "- Scenario derivation: First derive test obligations from design-time `operation_flow` and verifiable behaviors, then derive concrete E2E evidence candidates. Cover positive, negative, persistence/readback, permission-boundary, terminal-state, cross-actor-reflection, derived-state/read-model chain, and threshold/boundary cases when the design declares those axes.",
-                "- Actor-facing surface/copy coverage: Derive browser E2E obligations from design-time surface/copy obligations. Assert required visible labels/copy, assert forbidden actions/links/copy patterns are absent, and cover actor-specific wording where the design declares different audiences.",
-                "- For measured or observed behavior, test the producer -> durable state/event -> derived value/read model -> consumer surface chain. If a value has a threshold, percentage, count, duration, score, or latest/last/resume rule, include below/at/above-boundary assertions where feasible.",
-                "- Architecture adaptation: Include a rule that test generation must scan the actual route/endpoint structure and mark unimplemented endpoints with `test.fixme()` instead of skipping.",
-                "- Quality gate: Define pass criteria — all PASS, zero SKIP, operation_flow/verifiable-behavior coverage, and any release-blocking constraints from conventions.",
-                "- Execution policy: Run the whole selected suite, collect every failure, and only then start repair so related failures can be fixed coherently.",
-                "- Output file mapping: Specify a table mapping each domain to its output file path under `tests/e2e/`.",
-                "- Shared helpers: Mandate a `tests/e2e/helpers/` directory for auth flows, test data setup, and common assertions to avoid duplication across spec files.",
-                "- Mutating test data: Any E2E scenario that creates or updates records MUST use per-run unique identifiers and explicit cleanup/idempotent teardown so repeated runs cannot fail from stale data or uniqueness constraints.",
-                "- Scenario fixtures: Any E2E scenario that depends on pre-existing records MUST establish or idempotently reset those preconditions inside the scenario/helper before assertions; do not trust mutable shared seed state unless the test recreates it or proves it unchanged.",
-                "- Generation markers: All generated files must include `// @generated-from:` and `// @generated-by: codd propagate` headers. Manual tests marked with `// @manual` must be preserved on regeneration.",
-                "",
-                "E2E Test Level Separation (CRITICAL):",
-                "- E2E tests MUST be split into two distinct levels: API integration tests and browser tests. These are NOT interchangeable.",
-                "- API integration tests use HTTP client mode (e.g. Playwright `request` context, `supertest`, `fetch`) to verify endpoint responses, status codes, and data contracts. These test the server, not the user experience.",
-                "- Browser tests use real browser automation (e.g. Playwright `page`, Cypress `cy`) to simulate actual user interactions: clicking buttons, filling forms, navigating pages, and verifying visible UI state.",
-                "- For web applications with authentication, browser tests MUST include a login-redirect-render flow: (1) navigate to login page, (2) fill credentials and submit, (3) assert redirect to the correct post-login URL, (4) assert the target page renders expected content. This catches redirect misconfigurations and route mismatches that API tests cannot detect.",
-                "- For any page transition triggered by a user action (form submit, link click, button click), browser tests MUST verify both the resulting URL (via URL assertion) and at least one visible content element on the destination page. Checking only the HTTP status is insufficient — a 200 with wrong content or a silent redirect to a 404 page will be missed.",
-                "- Server health baseline: Every HTTP request assertion MUST first verify the response status is < 500 before checking business-logic status codes (200, 302, 401, etc.). A 5xx is a server error (unhandled exception, DB down) — categorically different from a 4xx (auth failure, not found). Without this, a DB failure silently passes when tests only check for specific success codes.",
-                "- Output file naming: API integration tests → `tests/e2e/<domain>.spec.ts`, browser tests → `tests/e2e/<domain>.browser.spec.ts`. This makes the test level immediately visible from the filename.",
-                "",
-                "E2E Runtime Environment rules:",
-                "- E2E tests for web applications require a running server. The meta-prompt MUST specify how to start the application under test before running E2E tests.",
-                "- Detect the project type from package.json scripts, framework config, or entry points. Include the appropriate startup sequence (e.g., build → start → wait-for-ready) in the E2E instructions.",
-                "- For CI environments, specify that the server must run in the background with a health-check wait before test execution begins.",
-                "- Bind the server under test to a loopback port chosen at runtime (an unused ephemeral port), never a fixed port number, so a leftover or concurrent server cannot collide with it.",
-                "- The readiness check MUST prove that the server answering is the one this run started (for example, a per-run token the server reports, or the address the started process itself reports), not merely that some server answers on that address.",
-                "- Browser tests require a headed or headless browser. Specify the browser launch configuration (e.g. `use: { headless: true }`) in the test config.",
-                TEST_CERTIFICATE_RULE,
+                _E2E_EXECUTION_CONDITIONS,
+                *_WEB_E2E_SERVER_CONDITIONS,
+                "- In CI, the server MUST run in the background and pass its health check before tests start.",
+                _E2E_DATA_CONDITIONS,
+                "- Specify `tests/e2e/helpers/` as the shared E2E helper location.",
+                "- Browser tests use real browser automation (e.g. Playwright `page`, Cypress `cy`).",
+                "- Browser tests require a headed or headless browser. Specify the browser launch configuration "
+                "and a separate browser context for each scenario, with cleanup even on failure.",
+                "- For local HTTPS, state how HTTP clients verify the run-local certificate and how browser "
+                "trust is scoped to that certificate and the loopback origin.",
             ]
         )
     elif modality == "cli":
         lines.extend(
             [
+                "- Describe evidence for declared CLI operations and verifiable behaviors. "
+                "Cover positive runs, usage errors, idempotency/re-runs, and boundary inputs. List expected "
+                "exit codes, stdout, stderr, and produced files or artifacts for subprocess scenarios. "
+                "Usage errors require non-zero exit codes. "
+                "For derived outputs, cover the input -> processing -> emitted result chain.",
                 "",
-                "E2E Test Generation Meta-Prompt section rules (CLI):",
-                "- The final section '## E2E Test Generation Meta-Prompt' serves as a machine-readable instruction for `codd propagate` to auto-generate end-to-end CLI tests.",
-                "- This project has NO browser and NO long-running web server. End-to-end tests MUST invoke the built/installed CLI as a subprocess and assert on its observable contract: process exit code, stdout, stderr, and any files or artifacts produced. Do NOT use Playwright/Cypress, do NOT launch a browser, and do NOT start a web server.",
-                "- MECE domain decomposition: Split end-to-end CLI tests into non-overlapping behavioral domains (one command or coherent command-group per domain file).",
-                "- Scenario derivation: First derive obligations from design-time `operation_flow` and verifiable behaviors, then derive concrete CLI-invocation evidence candidates. Cover positive runs, invalid-argument/usage errors (non-zero exit codes), idempotency/re-run behavior, and boundary inputs the design declares.",
-                "- For each scenario: build/locate the CLI entry point, run it with explicit arguments and a controlled working directory, then assert the exit code, the relevant stdout/stderr substrings or structured output, and the on-disk side effects (created/updated/removed files, their contents).",
-                "- For measured or derived behavior, assert the command's output value chain (input -> processing -> emitted result) rather than any UI surface.",
-                "- Quality gate: Define pass criteria — all PASS, zero SKIP, operation_flow/verifiable-behavior coverage, and any release-blocking constraints from conventions.",
-                "- Execution policy: Run the whole selected suite, collect every failure, and only then start repair so related failures can be fixed coherently.",
-                "- Output file mapping: Specify a table mapping each domain to its output file path under `tests/e2e/`.",
-                "- Shared helpers: Mandate a helpers directory for CLI-invocation wrappers, temp-directory/workspace setup, and common assertions to avoid duplication across files.",
-                "- Mutating test data: Any scenario that writes files or persistent state MUST use per-run unique paths/identifiers and explicit cleanup (or an isolated temp workspace) so repeated runs cannot fail from stale data.",
-                "- Generation markers: All generated files must include `// @generated-from:` (or language-appropriate comment) and `// @generated-by: codd propagate` headers. Manual tests marked `// @manual` must be preserved on regeneration.",
+                _E2E_EXECUTION_CONDITIONS,
+                "- This project has NO browser and NO long-running web server.",
+                "- Do NOT use Playwright/Cypress, do NOT launch a browser, and do NOT start a web server.",
+                "- Specify the CLI entry point, arguments, and controlled working directory.",
+                _E2E_DATA_CONDITIONS,
+                "- Specify the shared E2E helpers directory for CLI scenarios.",
             ]
         )
     elif modality == "device":
         lines.extend(
             [
+                _E2E_COVERAGE_AXES,
+                _E2E_DERIVED_COVERAGE,
+                _E2E_BOUNDARY_COVERAGE,
+                _E2E_COPY_COVERAGE,
+                "- Identify the declared on-device UI, state, sensor or peripheral effects, "
+                "and emitted events that each scenario can observe.",
                 "",
-                "E2E Test Generation Meta-Prompt section rules (on-device):",
-                "- The final section '## E2E Test Generation Meta-Prompt' serves as a machine-readable instruction for `codd propagate` to auto-generate on-device end-to-end tests.",
-                "- This project runs on a device or emulator, NOT a web server in a browser. End-to-end tests MUST drive the application on an emulator/simulator or real hardware-in-the-loop and assert on observable device behavior (UI elements via the platform's UI-automation framework, on-device state, sensor/peripheral effects, emitted events). Do NOT assume a browser-on-a-web-server.",
-                "- MECE domain decomposition: Split on-device E2E tests into non-overlapping behavioral domains. Each file owns exactly one domain.",
-                "- Scenario derivation: First derive obligations from design-time `operation_flow` and verifiable behaviors, then derive concrete on-device evidence candidates. Cover positive, negative, persistence/readback, permission-boundary, terminal-state, and threshold/boundary cases when the design declares those axes.",
-                "- Actor-facing surface/copy coverage: When the design declares user-facing surfaces/copy, assert required visible labels/copy and forbidden actions/copy on the device UI using the platform's UI-automation locators.",
-                "- For measured or observed behavior (sensors, callbacks, network), test the producer -> durable state/event -> derived value -> consumer surface chain on the device.",
-                "- Provisioning: Specify the emulator/simulator or device-farm configuration and any build/install step required to deploy the app under test before the suite runs.",
-                "- Quality gate: Define pass criteria — all PASS, zero SKIP, operation_flow/verifiable-behavior coverage, and any release-blocking constraints from conventions.",
-                "- Execution policy: Run the whole selected suite, collect every failure, and only then start repair so related failures can be fixed coherently.",
-                "- Output file mapping: Specify a table mapping each domain to its output file path under `tests/e2e/`.",
-                "- Generation markers: All generated files must include `// @generated-from:` (or language-appropriate comment) and `// @generated-by: codd propagate` headers. Manual tests marked `// @manual` must be preserved on regeneration.",
+                _E2E_EXECUTION_CONDITIONS,
+                "- End-to-end tests MUST drive the application on an emulator/simulator or real hardware-in-the-loop. "
+                "Do NOT assume a browser-on-a-web-server.",
+                "- Provisioning: Specify the emulator/simulator or device-farm configuration and any "
+                "build/install step required to deploy the app under test before the suite runs.",
+                _E2E_DATA_CONDITIONS,
+                "- Specify the shared E2E helpers directory for on-device scenarios.",
             ]
         )
     else:  # "none"
@@ -632,7 +649,6 @@ def _build_test_doc_block(
                 "- Provide thorough unit and integration coverage instead: exercise public functions/APIs and module boundaries directly, asserting return values, raised errors, and persisted/observable state.",
                 "- Scenario derivation: Derive obligations from design-time `operation_flow` and verifiable behaviors. Cover positive, negative, persistence/readback, boundary, and error-handling cases the design declares.",
                 "- Quality gate: Define pass criteria — all PASS, zero SKIP, operation_flow/verifiable-behavior coverage, and any release-blocking constraints from conventions.",
-                "- Execution policy: Run the whole selected suite, collect every failure, and only then start repair so related failures can be fixed coherently.",
                 "- Generation markers: All generated files must include a `@generated-from:` and `@generated-by: codd propagate` header (language-appropriate comment). Manual tests marked `@manual` must be preserved on regeneration.",
             ]
         )
@@ -1241,7 +1257,13 @@ def _generate_one_artifact(
 
         environment_language = resolve_verify_language(config, language=environment_language, project_root=root)
     if role is not None:
-        environment_guidance = _test_environment_guidance(canonical_environment, environment_language)
+        environment_guidance = _test_environment_guidance(
+            canonical_environment, environment_language,
+            is_strategy=(
+                _infer_doc_type(artifact.output) == "test"
+                and is_canonical_vb_doc(node_id=artifact.node_id, output_path=artifact.output)
+            ),
+        )
 
     def check_environment(text: str) -> None:
         if target is not None and role is not None:
@@ -2467,7 +2489,10 @@ def _build_generation_prompt(
 
     doc_type = _infer_doc_type(artifact.output)
     is_detailed_design = _is_detailed_design_output(artifact.output)
-    section_names = DETAILED_DESIGN_SECTIONS if is_detailed_design else TYPE_SECTIONS.get(doc_type, TYPE_SECTIONS["document"])
+    if is_detailed_design:
+        section_names = DETAILED_DESIGN_SECTIONS
+    else:
+        section_names = TYPE_SECTIONS.get(doc_type, TYPE_SECTIONS["document"])
     preferred_sections = ", ".join(section_names)
     required_section_headings = [f"## {index}. {name}" for index, name in enumerate(section_names, start=1)]
 
@@ -2694,6 +2719,8 @@ def _build_test_code_prompt(
     layout_placement: str = "",
 ) -> str:
     """Build a prompt that generates executable test code (not a Markdown document)."""
+    from codd.implementer import _test_writing_guidance
+
     if capabilities is None:
         capabilities = WEB_FALLBACK_CAPABILITIES
     # Detect test framework from output filename. ``.py`` already maps to pytest,
@@ -2725,6 +2752,7 @@ def _build_test_code_prompt(
         and ext == ".py"
         and _is_e2e_output(artifact.output)
     )
+    test_modality = "browser" if is_python_http_e2e else capabilities.e2e_modality
 
     conv_text = ""
     for c in conventions:
@@ -2755,6 +2783,12 @@ def _build_test_code_prompt(
     if layout_placement:
         lines.extend([layout_placement, ""])
 
+    lines.extend(_test_writing_guidance(
+        test_modality,
+        browser_automation=not is_python_http_e2e,
+        implementation_guidance=ext == ".py" and test_modality == "browser",
+    ).splitlines())
+
     if is_browser_e2e:
         lines.extend([
             "Test separation rules:",
@@ -2765,13 +2799,10 @@ def _build_test_code_prompt(
             "- CI tests: login flow, redirect checks, route protection, role-based access.",
             "- CDP-only tests: visual layout checks, mobile viewport, deployed URL smoke tests.",
             "",
-            "Server health baseline (CRITICAL):",
-            "- Every test that makes an HTTP request MUST assert the response status is < 500 BEFORE any business-logic assertions.",
-            "  Example: expect(response.status()).toBeLessThan(500);",
+            "Server health assertion example:",
+            "  expect(response.status()).toBeLessThan(500);",
+            "  For browser tests after page.goto() or form submission, check response?.status() < 500 before asserting page content.",
             "- 5xx = server broke (unhandled exception, DB down). 4xx = business logic rejection (auth failure, not found). These are categorically different.",
-            "- Without this assertion, a DB connection failure silently passes when the test only checks for specific success codes like [200, 302].",
-            "- For browser tests after page.goto() or form submission, check response?.status() < 500 before asserting page content.",
-            "- For API tests, assert < 500 first, then assert the specific expected status code.",
             "",
             "Actor-facing surface/copy coverage (CRITICAL):",
             "- If dependency documents declare actor-facing surface/copy obligations, browser tests MUST assert the required visible labels/copy and MUST assert forbidden actions, links, or copy patterns are absent.",
@@ -2784,20 +2815,23 @@ def _build_test_code_prompt(
             "Python HTTP end-to-end rules (live server, no browser):",
             "- This is a Python web project E2E test. Write `pytest` tests that drive the application over HTTP against a live server. Do NOT use Playwright/Cypress, do NOT import '@playwright/test', and do NOT write any TypeScript/JavaScript.",
             "- Start the application under test (import/build the app, bind a loopback ephemeral port, wait-for-ready via a health probe) in a pytest fixture, hit it with a real HTTP client (`httpx`/`requests`/stdlib `urllib`/`http.client`) or the framework's live-server test client, and tear it down so NO background server process survives.",
-            "- Server health baseline (CRITICAL): Every request MUST assert the response status is < 500 BEFORE any business-logic assertion. 5xx = server broke (unhandled exception, DB down); 4xx = business rejection (auth failure, not found) — categorically different. Without this, a DB failure silently passes when the test only checks for specific success codes.",
-            "- Assert response bodies, not just status: for HTML endpoints assert required server-rendered content/copy is present and forbidden content/links are absent; for JSON APIs assert the response contract (keys, types, values).",
-            "- Cover positive flows, negative/permission-boundary flows, and persistence/readback (write -> read-back over HTTP). Use per-run unique identifiers and explicit teardown so repeated runs cannot fail from stale data.",
+            "- Cover positive flows, negative/permission-boundary flows, and persistence/readback (write -> read-back over HTTP).",
             "",
         ])
     elif capabilities.e2e_modality == "cli":
         lines.extend([
             "CLI end-to-end rules (no browser, no server):",
-            "- This project has NO browser and NO web server. Invoke the built/installed CLI as a subprocess and assert on its exit code, stdout, stderr, and the files/artifacts it produces. Do NOT use a browser, page objects, or HTTP server startup.",
-            "- Cover positive runs, invalid-usage runs (assert non-zero exit code and the error message), and re-run/idempotency behavior.",
-            "- Use an isolated temporary working directory per test and assert on-disk side effects (created/updated/removed files and their contents).",
+            "- This project has NO browser and NO web server. Do NOT use a browser, page objects, or HTTP server startup.",
+            "- Cover positive runs, invalid-usage runs (assert the error message), and re-run/idempotency behavior.",
+            "- Use an isolated temporary working directory per test.",
             "",
         ])
-    else:
+    elif test_modality == "none" or (
+        test_modality == "browser"
+        and not capabilities.user_interface
+        and capabilities.network_surface == "none"
+        and not capabilities.long_running_service
+    ):
         lines.extend([
             "Integration test rules (no end-to-end UI/browser layer):",
             "- This project has no user-facing browser surface. Exercise the public API/functions and module boundaries directly; assert return values, raised errors, and persisted/observable state. Do NOT use a browser or start a web server.",
@@ -2830,7 +2864,6 @@ def _build_test_code_prompt(
             "  Look for input labels, button text, tab switching if the form has multiple modes.",
             "- Use getByRole, getByLabel, getByText for selectors (accessibility-first).",
             "- For redirects: use page.waitForURL() with regex pattern and reasonable timeout.",
-            "- Assert both URL and visible content after navigation.",
             "- Use process.env.BASE_URL for the server URL.",
             "",
             "File header format:",

@@ -29,7 +29,7 @@ from codd.frontmatter import design_prompt_excerpt, design_reader_text
 from codd.generator import DependencyDocument, _load_project_config, _normalize_conventions
 from codd.design_consistency import enforce_design_consistency
 from codd.languages import resolve_assertion_guidance, resolve_test_framework_guidance
-from codd.path_safety import resolve_project_path
+from codd.path_safety import is_glob_decl, resolve_project_path
 from codd.project_types import ProjectCapabilities
 from codd.requirement_appendix import (
     RequirementAppendixWriteError,
@@ -38,7 +38,11 @@ from codd.requirement_appendix import (
     protect_requirement_appendix,
 )
 from codd.scanner import _extract_frontmatter, build_document_node_path_map
-from codd.verifiable_behavior_audit import VB_BLOCKER_SCOPE_GUIDANCE, VB_TEST_EXECUTION_GUIDANCE
+from codd.verifiable_behavior_audit import (
+    VB_BLOCKER_SCOPE_GUIDANCE,
+    VB_TEST_EXECUTION_GUIDANCE,
+    is_test_related_implement,
+)
 import unicodedata
 
 
@@ -3686,8 +3690,10 @@ def build_mechanical_contract_context(
     )
 
 
-def _test_writing_guidance() -> str:
-    return (
+def _test_writing_guidance(
+    e2e_modality: str | None, *, browser_automation: bool = True, implementation_guidance: bool = True,
+) -> str:
+    guidance = (
         "Elapsed-time measurements:\n"
         "- When a test measures elapsed time, define for each measured target where it starts, completes and fails, "
         "correlate them on one monotonic clock, check the measuring path against a response whose completion is known "
@@ -3724,7 +3730,69 @@ def _test_writing_guidance() -> str:
         "(for example, pytest's `config.args` when collection starts), not from how the command line "
         "was written. A run whose collection arguments name only the configured test roots is a run "
         "of the whole suite.\n\n"
+    ) if implementation_guidance else ""
+
+    if e2e_modality is None:
+        return guidance
+
+    guidance += (
+        "Suite execution:\n"
+        "- Run the whole selected suite, collect every failure, and only then start repair. "
+        "Do not configure the run to stop at the first failure.\n\n"
     )
+    if e2e_modality == "none":
+        return guidance
+
+    isolation = "run-unique paths or identifiers"
+    if e2e_modality != "browser":
+        isolation += ", or an isolated temporary workspace"
+    guidance += (
+        "End-to-end tests:\n"
+        "- Keep shared end-to-end helpers for startup, authentication, data setup and assertions "
+        "in one dedicated location specified by the project. Import shared helpers from that location.\n"
+        f"- When an end-to-end test changes persistent state, use {isolation}. "
+        "Ensure explicit cleanup/idempotent teardown even on failure.\n"
+        "- When an end-to-end test needs existing records, set up or idempotently reset those "
+        "preconditions in the test or its fixture. Do not trust mutable shared seed state unless "
+        "the test recreates it or verifies that it is unchanged.\n"
+    )
+    if e2e_modality == "browser":
+        guidance += (
+            "- When a scenario creates or updates records, use identifiers unique to the run "
+            "for those records.\n"
+            "- In HTTP integration tests, send requests with a real HTTP client against the running "
+            "application or through the application's actual request stack.\n"
+            "- Every test that makes an HTTP request MUST assert each response status is < 500 "
+            "BEFORE any business-logic assertions.\n"
+            "- For each HTTP request made in an end-to-end test, including redirects and browser "
+            "requests, check the expected status and inspect the response body for the designed "
+            "content or data contract, including declared fields, types and values. "
+            "For rendered responses, check the required content and "
+            "the absence of forbidden content or links.\n"
+            "- For end-to-end tests of declared routes, confirm that the actual application exposes "
+            "the route. If a required endpoint is unimplemented, make the collected test fail visibly "
+            "and identify the missing endpoint. Do not skip or omit that test.\n"
+        )
+        if browser_automation:
+            guidance += (
+                "- Assert both URL and visible content after navigation, including when opening a "
+                "page directly. Check at least one expected visible element on the destination page.\n"
+                "- Immediately after opening a page or submitting a form, check that the response "
+                "status is < 500 before asserting page content.\n"
+            )
+    elif e2e_modality == "cli":
+        guidance += (
+            "- End-to-end tests must invoke the built/installed command as a subprocess. "
+            "In these tests, pass explicit arguments and control the working directory. Assert the exit code "
+            "(non-zero for invalid usage), relevant standard output and error or structured values, "
+            "and the expected changes to files, including contents where the design specifies them.\n"
+        )
+    elif e2e_modality == "device":
+        guidance += (
+            "- In tests of a device UI, use the platform's UI automation and element locators to "
+            "assert that required labels and text are visible and forbidden actions and text are absent.\n"
+        )
+    return guidance
 
 
 def _build_implementation_prompt(
@@ -4052,13 +4120,18 @@ def _build_implementation_prompt(
                 ]
             )
 
-    from codd.greenfield.pipeline import _KIND_TEST, _classify_declared_output
-
-    if targets_tests or any(
-        _classify_declared_output(path, config) == _KIND_TEST
-        for path in (*spec.expected_outputs, *spec.output_paths)
+    explicit_test_output = any(
+        _is_test_authoring_path(path, config)
+        for path in spec.output_paths
+        if _declared_output_is_file_path(path) or is_glob_decl(path)
+    )
+    if explicit_test_output or _outputs_may_include_tests(
+        spec.expected_outputs or spec.output_paths, config, project_root,
     ):
-        lines.extend(_test_writing_guidance().splitlines())
+        lines.extend(_test_writing_guidance(e2e_modality).splitlines())
+    elif targets_tests:
+        # Preserve the existing test-design guidance for an explicitly source-only task.
+        lines.extend(_test_writing_guidance(None).splitlines())
 
     file_block_example = "\n".join([
         f"=== FILE: {example_output} ===",
@@ -4265,10 +4338,33 @@ def _build_implementation_prompt(
 
 def _spec_targets_tests(spec: ImplementSpec, config: dict[str, Any]) -> bool:
     """Whether this implement run generates test artifacts (VB marker guidance)."""
-    from codd.verifiable_behavior_audit import is_test_related_implement
-
     return is_test_related_implement(
         config, design_node=spec.design_node, output_paths=spec.output_paths
+    )
+
+
+def _outputs_may_include_tests(
+    paths: Collection[str], config: dict[str, Any], project_root: Path | None = None,
+) -> bool:
+    """Only concrete non-test files rule out writing tests in an output scope."""
+    from codd.greenfield.pipeline import _declared_output_is_file_path
+
+    return not paths or any(
+        _is_test_authoring_path(path, config)
+        or not _declared_output_is_file_path(path)
+        or (project_root is not None and (project_root / path).is_dir())
+        for path in paths
+    )
+
+
+def _is_test_authoring_path(path: str, config: dict[str, Any]) -> bool:
+    from codd.dag.impact import is_test_path
+    from codd.operational_e2e_audit import _has_test_shape
+
+    return not path.lower().endswith(".md") and (
+        is_test_path(path)
+        or _has_test_shape(path)
+        or is_test_related_implement(config, design_node=None, output_paths=[path])
     )
 
 
