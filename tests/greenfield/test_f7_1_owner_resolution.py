@@ -135,6 +135,18 @@ def test_owner_provenance_ranks_declared_evidence_within_shared_design_node(tmp_
     assert owner is test_task
 
 
+@pytest.mark.parametrize("recorded_owner", [None, "source"], ids=["no-writer", "recorded-writer"])
+def test_owner_prefers_a_unique_explicit_output_over_stale_provenance(tmp_path: Path, recorded_owner):
+    path = "tests/evaluator.test.js"
+    _write(tmp_path, path, _V7_HEADER + "expect(1).toBe(1)\n")
+    source = _Task("source", "docs/design/evaluator_design.md", expected_outputs=("src/evaluator.js",))
+    checks = _Task("checks", "docs/design/checks.md", expected_outputs=(path,))
+
+    owner = owning_task_for_path(tmp_path, path, [source, checks], config=_CFG, recorded_owner=recorded_owner)
+
+    assert owner is (checks if recorded_owner is None else source)
+
+
 # ── DoD (2): crash containment + rollback ────────────────────────────────────
 
 def test_runner_crash_is_contained_red_budget_consumed_tree_rolled_back(tmp_path: Path):

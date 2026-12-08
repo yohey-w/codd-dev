@@ -295,3 +295,55 @@ def test_glob_owner_can_rewrite_an_output_declared_by_absolute_pattern(run_feedb
     [prompt] = prompts
     assert f"Output paths: {HELPER}\n" in prompt
     assert "[7][0]" in (root / HELPER).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("write_sibling", [False, True], ids=["declared-only", "outside-scope"])
+def test_feedback_routes_to_the_explicit_declarer_despite_stale_provenance(run_feedback, write_sibling):
+    author_design = "docs/design/checks.md"
+    sibling = "checks/sibling.py"
+    original = _generated(TEST_FILE, "checks")
+    tasks = [
+        _task("previous", "src/subject.py"),
+        _task("author", TEST_FILE, r".\checks\test_subject.py", reference=author_design),
+    ]
+    replacement = f"{FIXED}\n=== FILE: {sibling} ===\nVALUE = 0\n" if write_sibling else FIXED
+    root, attempts, prompts = run_feedback(
+        tasks, TEST_FILE, original, replacement=replacement,
+        extra_files={author_design: "# Checks\n", sibling: "VALUE = 7\n"},
+    )
+
+    [attempt] = attempts
+    assert attempt["owner"] == "author"
+    [prompt] = prompts
+    assert f"Output paths: {TEST_FILE}\n" in prompt
+    assert (root / sibling).read_text(encoding="utf-8") == "VALUE = 7\n"
+    if write_sibling:
+        assert attempt["decision"] == "rejected"
+        assert f"write outside declared outputs: {sibling}" in attempt["reason"]
+        assert (root / TEST_FILE).read_text(encoding="utf-8") == original
+    else:
+        assert attempt["decision"] == "accepted", attempt["reason"]
+        assert (attempt["before"], attempt["after"], attempt["isolated_after"]) == (1, 0, 0)
+        assert "[7][0]" in (root / TEST_FILE).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("declarations", [
+    pytest.param(("checks/*.py",), id="glob"),
+    pytest.param(("checks/",), id="directory"),
+    pytest.param((TEST_FILE, TEST_FILE), id="two-explicit"),
+    pytest.param((TEST_FILE, "checks/*.py"), id="explicit-and-glob"),
+])
+def test_feedback_keeps_competing_output_claims_unowned(run_feedback, declarations):
+    author_design = "docs/design/checks.md"
+    tasks = [_task("previous", "src/subject.py")]
+    tasks.extend(
+        _task(f"declarer-{i}", output, reference=author_design)
+        for i, output in enumerate(declarations)
+    )
+    original = _generated(TEST_FILE, "checks")
+    root, attempts, prompts = run_feedback(
+        tasks, TEST_FILE, original, extra_files={author_design: "# Checks\n"},
+    )
+
+    assert attempts == prompts == []
+    assert (root / TEST_FILE).read_text(encoding="utf-8") == original
