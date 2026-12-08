@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from os.path import relpath
 from pathlib import Path
 from typing import Any
 
@@ -206,10 +207,13 @@ Do not include explanations outside of the === FILE blocks.
 """)
 
     fragment_paths = [frag["path"] for frag in fragments]
+    output_scope = Path(output_dir)
+    if project_root is not None:
+        output_scope = Path(relpath((project_root / output_scope).resolve(), project_root.resolve()))
     if (
-        Path(output_dir) == Path(".")
-        or any(Path(root).is_relative_to(output_dir) for root in _scan_roots(config, "test_dirs"))
-        or any(_is_test_authoring_path(path, config) for path in [output_dir, *fragment_paths])
+        output_scope == Path(".")
+        or any(Path(root).is_relative_to(output_scope) for root in _scan_roots(config, "test_dirs"))
+        or any(_is_test_authoring_path(path, config) for path in [output_scope.as_posix(), *fragment_paths])
     ):
         modality = generator_module._resolve_generation_capabilities(config, project_root).e2e_modality
         parts.append(_test_writing_guidance(modality))

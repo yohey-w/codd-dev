@@ -3758,10 +3758,12 @@ def _test_writing_guidance(
             "for those records.\n"
             "- In HTTP integration tests, send requests with a real HTTP client against the running "
             "application or through the application's actual request stack.\n"
+            "- Every test that makes an HTTP request MUST assert each response status is < 500 "
+            "BEFORE any business-logic assertions.\n"
             "- For each HTTP request made in an end-to-end test, including redirects and browser "
-            "requests, first verify the response status is < 500. Then check the expected status and "
-            "inspect the response body for the designed content or data contract, including declared "
-            "fields, types and values. For rendered responses, check the required content and "
+            "requests, check the expected status and inspect the response body for the designed "
+            "content or data contract, including declared fields, types and values. "
+            "For rendered responses, check the required content and "
             "the absence of forbidden content or links.\n"
             "- For end-to-end tests of declared routes, confirm that the actual application exposes "
             "the route. If a required endpoint is unimplemented, make the collected test fail visibly "
@@ -3769,8 +3771,10 @@ def _test_writing_guidance(
         )
         if browser_automation:
             guidance += (
-                "- When a browser test triggers a page transition through a user action, assert both "
-                "the resulting URL and at least one expected visible element on the destination page.\n"
+                "- Assert both URL and visible content after navigation, including when opening a "
+                "page directly. Check at least one expected visible element on the destination page.\n"
+                "- Immediately after opening a page or submitting a form, check that the response "
+                "status is < 500 before asserting page content.\n"
             )
     elif e2e_modality == "cli":
         guidance += (

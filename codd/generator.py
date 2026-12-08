@@ -611,6 +611,7 @@ def _build_test_doc_block(
                 "",
                 _E2E_EXECUTION_CONDITIONS,
                 "- This project has NO browser and NO long-running web server.",
+                "- Do NOT use Playwright/Cypress, do NOT launch a browser, and do NOT start a web server.",
                 "- Specify the CLI entry point, arguments, and controlled working directory.",
                 _E2E_DATA_CONDITIONS,
                 "- Specify the shared E2E helpers directory for CLI scenarios.",
@@ -627,7 +628,7 @@ def _build_test_doc_block(
                 "and emitted events that each scenario can observe.",
                 "",
                 _E2E_EXECUTION_CONDITIONS,
-                "- End-to-end tests drive the application on an emulator/simulator or real hardware-in-the-loop. "
+                "- End-to-end tests MUST drive the application on an emulator/simulator or real hardware-in-the-loop. "
                 "Do NOT assume a browser-on-a-web-server.",
                 "- Provisioning: Specify the emulator/simulator or device-farm configuration and any "
                 "build/install step required to deploy the app under test before the suite runs.",
@@ -2104,10 +2105,9 @@ def _render_document(
     # For test code files, use comment-style headers instead of YAML frontmatter
     if _is_test_code_output(artifact.output):
         dep_paths = [d.get("id", "") for d in artifact.depends_on]
-        comment = "#" if artifact.output.endswith(".py") else "//"
-        header_lines = [f"{comment} @generated-from: {path}" for path in dep_paths]
-        header_lines.append(f"{comment} @generated-by: codd generate")
-        header_lines.append(f"{comment} @codd-node-id: {artifact.node_id}")
+        header_lines = [f"// @generated-from: {path}" for path in dep_paths]
+        header_lines.append("// @generated-by: codd generate")
+        header_lines.append(f"// @codd-node-id: {artifact.node_id}")
         header = "\n".join(header_lines)
         # Strip any markdown fences the AI might have wrapped the code in
         cleaned = body.strip()
@@ -2397,11 +2397,7 @@ def _is_test_code_output(output_path: str) -> bool:
         '.spec.ts', '.test.ts', '.e2e.ts',
         '.spec.js', '.test.js', '.e2e.js',
         '.spec.py', '.test.py',
-    )) or (
-        _is_e2e_output(output_path)
-        and output_path.endswith(".py")
-        and PurePosixPath(output_path).name.startswith("test_")
-    )
+    ))
 
 
 def _is_e2e_output(output_path: str) -> bool:
@@ -2766,6 +2762,7 @@ def _build_test_code_prompt(
             "",
             "Server health assertion example:",
             "  expect(response.status()).toBeLessThan(500);",
+            "  For browser tests after page.goto() or form submission, check response?.status() < 500 before asserting page content.",
             "- 5xx = server broke (unhandled exception, DB down). 4xx = business logic rejection (auth failure, not found). These are categorically different.",
             "",
             "Actor-facing surface/copy coverage (CRITICAL):",

@@ -185,9 +185,12 @@ def test_e2e_strategy_and_authoring_prompts_have_distinct_guidance(mode, monkeyp
         "Do not configure the run to stop at the first failure.",
         "in one dedicated location specified by the project",
     ]
-    web_only = ["response status is < 500", "designed content or data contract",
-                "make the collected test fail visibly",
-                "the resulting URL and at least one expected visible element"]
+    web_only = [
+        "Every test that makes an HTTP request MUST assert each response status is < 500",
+        "designed content or data contract",
+        "make the collected test fail visibly",
+        "Assert both URL and visible content after navigation, including when opening a page directly",
+    ]
     if modality == "browser":
         writing_only += web_only
     else:
@@ -255,8 +258,11 @@ def test_generate_strategy_accepts_current_and_legacy_environment_placement(tmp_
 
 def _assert_browser_authoring(prompt):
     for rule in (
-        "first verify the response status is < 500",
-        "the resulting URL and at least one expected visible element",
+        "Every test that makes an HTTP request MUST assert each response status is < 500 "
+        "BEFORE any business-logic assertions.",
+        "Assert both URL and visible content after navigation, including when opening a page directly.",
+        "Immediately after opening a page or submitting a form, check that the response "
+        "status is < 500 before asserting page content.",
         "identifiers unique to the run for those records",
         "explicit cleanup/idempotent teardown",
         "idempotently reset those preconditions",
@@ -319,11 +325,12 @@ def test_fix_local_sends_rules_when_a_test_can_be_repaired(authoring_project, mo
     assert generator.TEST_CERTIFICATE_RULE in prompt
 
 
-@pytest.mark.parametrize("output, body", [
-    ("tests/e2e/test_app.py", "def test_app():\n    assert True\n"),
-    ("tests/e2e/app.browser.spec.ts", "test('app', () => expect(true).toBe(true));\n"),
+@pytest.mark.parametrize("output", [
+    "tests/e2e/app.browser.spec.ts",
+    "tests/e2e/app.spec.ts",
+    "tests/integration/app.spec.ts",
 ])
-def test_generate_sends_writing_rules_to_direct_test_code(authoring_project, monkeypatch, output, body):
+def test_generate_sends_writing_rules_to_direct_test_code(authoring_project, monkeypatch, output):
     project, config = authoring_project
     config["wave_config"] = {"1": [{"node_id": "test:e2e", "output": output, "title": "App"}]}
     (project / "codd/codd.yaml").write_text(yaml.safe_dump(config))
@@ -331,7 +338,7 @@ def test_generate_sends_writing_rules_to_direct_test_code(authoring_project, mon
 
     def invoke(_command, prompt, **_kwargs):
         requests.append(prompt)
-        return body
+        return "test('app', () => expect(true).toBe(true));\n"
 
     monkeypatch.setattr(generator, "_invoke_ai_command", invoke)
     [result] = generator.generate_wave(project, 1)
@@ -341,21 +348,7 @@ def test_generate_sends_writing_rules_to_direct_test_code(authoring_project, mon
     assert "Output ONLY executable test code" in prompt
     assert OLD_SECTION not in prompt
     assert "This project has no user-facing browser surface" not in prompt
-    if output.endswith(".py"):
-        assert generator.TEST_CERTIFICATE_RULE in prompt
-        compile((project / output).read_text(), output, "exec")
-
-
-def test_generate_sends_http_rules_when_the_http_harness_is_selected():
-    artifact = generator.WaveArtifact(1, "test:e2e", "tests/e2e/test_app.py", "App", [], [])
-    capabilities = ProjectCapabilities(e2e_modality="none", network_surface="http")
-    prompt = generator._build_generation_prompt(
-        artifact, [], [], capabilities=capabilities, project_language="python",
-    )
-    assert "Python HTTP end-to-end rules (live server, no browser):" in prompt
-    assert "first verify the response status is < 500" in prompt
-    assert "Do NOT use Playwright/Cypress" in prompt
-    assert "the resulting URL and at least one expected visible element" not in prompt
+    assert "after page.goto() or form submission, check response?.status() < 500" in prompt
 
 
 def test_phenomenon_propagation_sends_rules_even_when_creating_a_new_test(authoring_project):

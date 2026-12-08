@@ -389,6 +389,7 @@ def build_agent_workflow_plan(
     if max_scenarios_per_shard < 1:
         raise ValueError("max_scenarios_per_shard must be at least 1")
 
+    project_root = Path(project_root).resolve()
     report = build_operational_e2e_audit(
         project_root,
         scenarios_path=scenarios_path,
