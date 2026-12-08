@@ -436,26 +436,6 @@ class _Suite:
     unreported_launch: bool = False
 
 
-def _remove_directory_without_following_links(root: Path, relative: Path) -> None:
-    """Remove an empty directory, refusing any path component that is a link.
-
-    The directory may have been swapped for a link after the snapshot. Walking
-    by descriptor keeps the removal inside the tree that was scanned.
-    """
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    if not getattr(os, "O_NOFOLLOW", 0) or not {os.open, os.rmdir} <= os.supports_dir_fd:
-        raise NotImplementedError("descriptor-relative directory removal is unavailable")
-    descriptor = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    try:
-        for part in relative.parts[:-1]:
-            child = os.open(part, flags, dir_fd=descriptor)
-            os.close(descriptor)
-            descriptor = child
-        os.rmdir(relative.name, dir_fd=descriptor)
-    finally:
-        os.close(descriptor)
-
-
 def _writes(before, after):
     return {rel: after.get(rel) for rel in before.keys() | after.keys()
             if before.get(rel) != after.get(rel)}
@@ -1367,19 +1347,45 @@ class _Feedback:
             self.snapshot.restore(proposed, current=current)
         return proposed, restored
 
-    def remove_empty_outside_directories(self, scope, before, proposed):
-        # Remove children first. rmdir also checks for contents omitted by the snapshot.
-        for rel in sorted(proposed.keys() - before.keys(), reverse=True):
-            entry = proposed[rel]
-            path = Path(rel)
-            if not stat.S_ISDIR(entry.mode) or self.allowed_change(path, scope, None, entry):
-                continue
-            try:
-                _remove_directory_without_following_links(self.root, path)
-            except (OSError, NotImplementedError):
-                # The scope check will reject any directory we could not remove.
-                continue
+    def forget_empty_outside_directories(self, scope, before, proposed):
+        # A new directory with no file or link below it carries no content.
+        # It is absent from the candidate target, so the next restore to that
+        # target removes it before any test runs. Nothing is removed here.
+        occupied = {
+            parent.as_posix()
+            for rel, entry in proposed.items() if not stat.S_ISDIR(entry.mode)
+            for parent in Path(rel).parents
+        }
+        empty = [
+            rel for rel in proposed.keys() - before.keys()
+            if stat.S_ISDIR(proposed[rel].mode) and rel not in occupied
+            and not self.allowed_change(Path(rel), scope, None, proposed[rel])
+        ]
+        for rel in [rel for rel in empty if self.holds_only_recorded_directories(Path(rel), proposed)]:
             del proposed[rel]
+
+    def holds_only_recorded_directories(self, relative, recorded):
+        # The snapshot omits some entries, so compare it with the tree itself.
+        path = self.root
+        try:
+            for part in relative.parts:
+                path = path / part
+                if not stat.S_ISDIR(path.lstat().st_mode):
+                    return False
+            pending = [relative]
+            while pending:
+                parent = pending.pop()
+                with os.scandir(self.root / parent) as entries:
+                    for entry in entries:
+                        child = parent / entry.name
+                        known = recorded.get(child.as_posix())
+                        if (known is None or not stat.S_ISDIR(known.mode)
+                                or not entry.is_dir(follow_symlinks=False)):
+                            return False
+                        pending.append(child)
+        except OSError:
+            return False
+        return True
 
     def attempt(self, round_record, task, failures, suite, unstable, *, body=False, handoff=False):
         owner = task.task_id
@@ -1441,7 +1447,7 @@ class _Feedback:
                         attempt["restored_test_runtime_paths"] = restored
                         attempt["restored_test_runtime_count"] = len(restored)
                 if evaluate:
-                    self.remove_empty_outside_directories(scope, before, proposed)
+                    self.forget_empty_outside_directories(scope, before, proposed)
                 if evaluate and not body and self.only_log_appends(before, proposed):
                     claim = self.read_claim(claim_file, case_ids)
                 if evaluate and reason is None and claim is None:

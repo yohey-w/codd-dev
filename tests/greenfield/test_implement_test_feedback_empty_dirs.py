@@ -1,9 +1,11 @@
-"""Feedback cleans up new empty directories before checking output scope."""
+"""Feedback ignores new empty directories when checking output scope."""
 
 from pathlib import Path
 from textwrap import indent
 
 import pytest
+
+from codd.greenfield import implement_test_feedback as engine
 
 from .test_implement_test_feedback import FIXED, TEST_FILE, feedback, project_factory
 from .test_implement_test_feedback_runtime_products import _file_writer
@@ -81,33 +83,47 @@ def test_rejects_other_undeclared_changes(project_factory, mutation, outside):
     assert (root / "keep-dir").is_dir()
 
 
-def test_rejects_empty_directory_when_removal_fails(project_factory, monkeypatch):
-    pipeline, root = _project(project_factory, 'Path("extra-a").mkdir()\nPath("extra-b").mkdir()')
-    from codd.greenfield import implement_test_feedback as engine
+def test_empty_directory_is_gone_before_the_candidate_tests_run(project_factory, monkeypatch):
+    candidate = "from pathlib import Path\n\n" + FIXED.replace(
+        "assert actual == 7", 'assert actual == 7 and not Path("extra-a").exists()'
+    )
+    assert candidate.count('Path("extra-a")') == 1
+    pipeline, root, trace, _ = project_factory(rounds=1, fixes={"case": {"files": {TEST_FILE: candidate}}})
+    with trace.with_name("ai.py").open("a", encoding="utf-8") as stream:
+        stream.write('\nif part == "feedback":\n    Path("extra-a/nested").mkdir(parents=True)\n')
+    seen = []
+    execute = engine._Feedback._execute_tests
 
-    blocked = Path("extra-a")
-    remove = engine._remove_directory_without_following_links
-    removal_attempts = []
+    def launch(self, *args, **kwargs):
+        seen.append((root / "extra-a").exists())
+        return execute(self, *args, **kwargs)
 
-    def deny_removal(project, relative):
-        if relative == blocked:
-            removal_attempts.append(relative)
-            raise PermissionError("cannot remove the new directory")
-        return remove(project, relative)
+    monkeypatch.setattr(engine._Feedback, "_execute_tests", launch)
 
-    monkeypatch.setattr(engine, "_remove_directory_without_following_links", deny_removal)
+    result = pipeline.run(root)
+
+    attempt = _attempt(root)
+    assert attempt["decision"] == "accepted", attempt["reason"]
+    assert result.status == "success", result.error
+    assert len(seen) > 1 and not any(seen)
+    assert not (root / "extra-a").exists()
+
+
+def test_rejects_directory_holding_an_entry_the_snapshot_omits(project_factory):
+    pipeline, root = _project(
+        project_factory, 'Path("extra-a/__pycache__").mkdir(parents=True)\nPath("extra-a/__pycache__/m.pyc").write_bytes(b"")',
+    )
 
     pipeline.run(root)
 
     attempt = _attempt(root)
-    assert removal_attempts == [blocked]
     assert (attempt["decision"], attempt["reason"]) == ("rejected", "write outside declared outputs: extra-a")
-    assert not list(root.glob("extra-*"))
+    assert not (root / "extra-a").exists()
 
 
 @pytest.mark.parametrize("capture", ["file-writing", "text"])
 @pytest.mark.parametrize("parent_exists", [False, True])
-def test_never_removes_through_a_link_swapped_in_after_the_snapshot(
+def test_leaves_a_link_swapped_in_after_the_snapshot_to_the_scope_check(
     project_factory, tmp_path, monkeypatch, capture, parent_exists,
 ):
     from codd.greenfield import implement_test_feedback as engine
