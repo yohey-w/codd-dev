@@ -73,7 +73,6 @@ Typical wave patterns:
 - Wave 3-4: domain design such as API, database, auth, UX, infrastructure/CI/CD, and integration design
 - Wave 5: detailed design artifacts under docs/detailed_design/ with Mermaid diagrams, ownership boundaries, and runtime flows
 - Wave 6: implementation planning and infrastructure/build setup that depend on the approved overview + detailed design set
-- Baseline: after all waves are done and code is implemented, run codd extract to capture a factual snapshot of the codebase — this serves as the baseline for drift detection during maintenance
 """
 
 
@@ -112,7 +111,6 @@ def _standard_v_model_patterns(
         "- Wave 2: overview/system design that depends on requirements and wave 1 outputs\n"
         f"- Wave 3-4: domain design such as {domains}\n"
         f"{design_waves}"
-        "- Baseline: after all waves are done and code is implemented, run codd extract to capture a factual snapshot of the codebase — this serves as the baseline for drift detection during maintenance\n"
     )
 
 

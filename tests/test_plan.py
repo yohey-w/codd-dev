@@ -509,7 +509,7 @@ def test_plan_init_preserves_explicitly_disabled_design_consistency(
     if explicit_false:
         # Captured from the 3.46.0 planner at d943740 with the same project.
         assert sha256(prompts[0].encode("utf-8")).hexdigest() == (
-            "06d494ef81246f29ddb91593472eb8b49e80316517470961ba2e0ee73738eaf8"
+            "b5bbbe8ae8084ab4060a33b66eaf6fe8c01c1fb1f7b591f75d6acf91aa4fecf7"
         )
     assert result.exit_code == 0, result.output
     written = yaml.safe_load(config_path.read_text(encoding="utf-8"))
@@ -542,6 +542,14 @@ def test_requirements_plan_prompt_uses_managed_wave_patterns(tmp_path, mock_plan
         "contracts that do not fit in an existing design section\n"
         "- Wave 6: implementation planning and infrastructure/build setup after their required designs\n"
     ) in mock_plan_init_ai[0]["input"]
+
+
+def test_plan_wave_patterns_omit_baseline_extraction():
+    assert "- Baseline:" not in planner_module.STANDARD_V_MODEL_PATTERNS
+    for design_consistency in (True, False):
+        config = {"generate": {"design_consistency": design_consistency}}
+        prompt = planner_module._build_plan_init_prompt(config, [])
+        assert "- Baseline:" not in prompt
 
 
 @pytest.mark.parametrize("declare_operations", [False, True], ids=["implicit", "formal"])
@@ -995,13 +1003,13 @@ def test_plan_init_brownfield_prompt_includes_extracted_content(tmp_path, mock_b
     [
         (
             None,
-            "68a30a27258193a7b32e29d8309375ac6efbfcf3611448f2ebbba4e9c130746d",
-            "b27a783397f2a654b6f6b4cff11002af53494ff0c5e8ba5d6abfb4336110ace1",
+            "7889f09d4de622517a3785cca44c5ff45659bc2553258ab00cd988ad8dc8b40e",
+            "e705bb487080494beb61d8d7ac3ed86cd95a71febb7d82757ffe6114b7cbceb6",
         ),
         (
             "cli",
-            "65f98555fb9193c017fef462bffd33a87b718fb37f53c23ff6b6ef785950f17d",
-            "e118aadb807cbd5ab5a32844e3f01ab6b5981e1a3a7d1c739f2560c25bc7353d",
+            "eeaa6be44e5ac5ad9d72dc73cdd8cc51c385a9bdc97956ccab2aa0714d1d3954",
+            "738611e0ef074673f8b3231d6aeb8e79eca0224d7b32a1fa7df64be53ab7d561",
         ),
     ],
     ids=["untyped", "cli"],
