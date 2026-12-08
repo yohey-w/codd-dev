@@ -45,6 +45,10 @@ code artifact to write — its derived task must declare that document's own pat
 as its sole entry in `expected_outputs`. Do not invent code-shaped outputs or
 leave the outputs empty for such a document.
 
+When you name a shared test helper file in `expected_outputs`, avoid a file
+name that the standard library or a project dependency already uses for a
+module. An import of that name is ambiguous between the helper and the library.
+
 Requested layer: {v_model_layer}
 Project context: {project_context}
 
