@@ -61,6 +61,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from codd.action_outcome import _normalize_token, canonical_action_verb
+from codd.design_consistency import strip_behavior_anchors
 from codd.path_safety import resolve_project_path
 from codd.requirements_meta import operation_flow_operations
 
@@ -499,7 +500,7 @@ def _parse_tables(text: str) -> list[_Table]:
     tables: list[_Table] = []
     section = ""
     current_rows: list[str] = []
-    for line in text.splitlines():
+    for line in strip_behavior_anchors(text).splitlines():
         heading = _HEADING_RE.match(line)
         if heading:
             if current_rows:

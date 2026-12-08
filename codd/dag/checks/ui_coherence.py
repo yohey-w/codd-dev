@@ -10,6 +10,7 @@ from typing import Any, Mapping
 from codd.dag import DAG, Node
 from codd.dag.checks import DagCheck, register_dag_check
 from codd.dag.checks._one_to_many_detection import detect_one_to_many_relations
+from codd.design_consistency import strip_behavior_anchors
 from codd.path_safety import PathEscapeError, resolve_project_path
 from codd.requirements_meta import operation_flow_operations
 
@@ -270,7 +271,7 @@ def _node_text(node: Node, project_root: Path | None) -> str:
     parts: list[str] = []
     content = attributes.get("content")
     if content is not None:
-        parts.append(_without_frontmatter(str(content)))
+        parts.append(_without_frontmatter(strip_behavior_anchors(str(content))))
     if node.path and project_root is not None:
         # ``node.path`` is user-controllable design-doc DAG data. An out-of-root
         # absolute path, a ``../`` traversal, or an in-root symlink that escapes the
@@ -281,7 +282,7 @@ def _node_text(node: Node, project_root: Path | None) -> str:
         resolved = resolve_project_path(project_root, node.path)
         if resolved is not None and resolved.is_file():
             try:
-                parts.append(_without_frontmatter(resolved.read_text(encoding="utf-8")))
+                parts.append(_without_frontmatter(strip_behavior_anchors(resolved.read_text(encoding="utf-8"))))
             except OSError:
                 pass
     return "\n\n".join(parts)
@@ -320,7 +321,7 @@ def _prose_evidence_blocks(text: str) -> list[str]:
             blocks.append(" ".join(paragraph))
             paragraph.clear()
 
-    for raw_line in _without_frontmatter(text).splitlines():
+    for raw_line in _without_frontmatter(strip_behavior_anchors(text)).splitlines():
         line = raw_line.strip()
         if FENCE_RE.match(line):
             flush_paragraph()
