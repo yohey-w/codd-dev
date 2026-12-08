@@ -1,6 +1,11 @@
+from dataclasses import replace
 import json
 from pathlib import Path
 
+import pytest
+import yaml
+
+from codd import generator
 from codd.elicit.decisions import _decision_prompt
 from codd.elicit.finding import Finding
 from codd.generator import DependencyDocument, WaveArtifact, _DesignRewrite, _build_generation_prompt
@@ -20,6 +25,16 @@ VERIFICATION_GUIDANCE = (
     "evidence under the stated conditions and applying the existing scope, coverage, and boundary guidance "
     "within those conditions."
 )
+NO_VERIFICATION_GUIDANCE = (
+    "Do not write verification conditions or test viewpoints in this document because they belong "
+    "in the test strategy's verifiable-behavior table."
+)
+REQUIREMENTS_VB_GUIDANCE = (
+    "Also enumerate verifiable behaviors directly from the requirements documents, including requirements "
+    "that no dependency design document covers."
+)
+STRATEGY_OUTPUT = "docs/test/test_strategy.md"
+REFERENCE_OUTPUT = "docs/test/acceptance_criteria.md"
 
 
 def _assert_verification_guidance(prompt):
@@ -65,7 +80,8 @@ def test_design_generation_prompt_traces_verification_conditions():
     assert "copy only the exact case_ref (owner's spec and case id joined with #) and state this document's own outcome" in prompt
 
 
-def test_design_reconciliation_prompt_traces_verification_conditions(tmp_path, monkeypatch):
+@pytest.mark.parametrize("opt_in", [{}, {"omit_verification_conditions": True}], ids=["default", "omit"])
+def test_design_reconciliation_prompt_traces_verification_conditions(tmp_path, monkeypatch, opt_in):
     dependency = DependencyDocument(
         "design:parser", Path("docs/design/parser.md"), "The parser reports only whether it accepted the file."
     )
@@ -93,13 +109,135 @@ def test_design_reconciliation_prompt_traces_verification_conditions(tmp_path, m
 
     monkeypatch.setattr("codd.generator._invoke_ai_command", fake_invoke)
 
-    assert rewrite.draft(DESIGN, [dependency], "fake-ai", None, tmp_path) == after
+    assert rewrite.draft(DESIGN, [dependency], "fake-ai", None, tmp_path, **opt_in) == after
     assert len(prompts) == 2
     for prompt in prompts:
-        _assert_verification_guidance(prompt)
+        if opt_in:
+            assert prompt.count(NO_VERIFICATION_GUIDANCE) == 1
+            assert all(line not in prompt for line in VERIFICATION_GUIDANCE.splitlines())
+        else:
+            _assert_verification_guidance(prompt)
+            assert NO_VERIFICATION_GUIDANCE not in prompt
         assert dependency.content in prompt
         assert new_rule not in prompt
         assert (
             "State provisional decisions in the body when requirements leave a choice open, and align boundary cases."
             in prompt
         )
+
+
+@pytest.mark.parametrize(
+    ("output", "omit"),
+    [
+        ("docs/requirements/import.md", False), ("docs/requirements.md", False), ("REQUIREMENTS.md", False),
+        ("docs/design/import.md", True), ("docs/detailed_design/import.md", True),
+        ("docs/plan/import.md", True), ("docs/governance/import.md", True), ("docs/operations/import.md", True),
+        ("docs/other/import.md", False), (STRATEGY_OUTPUT, False), (REFERENCE_OUTPUT, False),
+    ],
+)
+def test_generation_routes_verification_guidance_by_document_type(output, omit, tmp_path):
+    conventions = [{"targets": ["import"], "reason": "Reject invalid records."}]
+    artifact = replace(DESIGN, output=output)
+    baseline = _build_generation_prompt(artifact, [REQUIREMENTS], conventions, behavior_contract=True)
+    _assert_verification_guidance(baseline)
+    assert NO_VERIFICATION_GUIDANCE not in baseline
+    assert "and verification measure" in baseline
+    prompt = _build_generation_prompt(
+        artifact, [REQUIREMENTS], conventions, behavior_contract=True,
+        omit_verification_conditions=generator._omit_verification_conditions(tmp_path, {}, output),
+    )
+
+    if omit:
+        assert prompt.count(NO_VERIFICATION_GUIDANCE) == 1
+        assert all(line not in prompt for line in VERIFICATION_GUIDANCE.splitlines())
+        assert prompt == baseline.replace(VERIFICATION_GUIDANCE, NO_VERIFICATION_GUIDANCE).replace(
+            " and verification measure", "",
+        )
+    else:
+        assert prompt == baseline
+    assert prompt.count(REQUIREMENTS_VB_GUIDANCE) == (1 if output == STRATEGY_OUTPUT else 0)
+    assert "Reject invalid records." in prompt
+
+
+@pytest.mark.parametrize("section", ["acceptance_evidence", "requirement_reconciliation", "test_coverage"])
+@pytest.mark.parametrize("pin", ["docs/design/../design/import.md", "docs/design", STRATEGY_OUTPUT])
+@pytest.mark.parametrize("on_disk", [False, True], ids=["pending", "existing"])
+def test_configured_evidence_controls_generation_guidance(tmp_path, monkeypatch, section, pin, on_disk):
+    config_path = tmp_path / "codd/codd.yaml"
+    config_path.parent.mkdir()
+    config_path.write_text(yaml.safe_dump({
+        "generate": {"design_consistency": False},
+        "wave_config": {"1": [{"node_id": DESIGN.node_id, "output": DESIGN.output, "title": DESIGN.title}]},
+        section: {"docs": [pin]},
+    }), encoding="utf-8")
+    output = tmp_path / DESIGN.output
+    body = "## Overview\n\nAn empty import succeeds.\n"
+    if on_disk:
+        output.parent.mkdir(parents=True)
+        output.write_text(body, encoding="utf-8")
+    prompts = []
+
+    def fake_invoke(command, prompt):
+        assert command == "fake-ai"
+        prompts.append(prompt)
+        return body
+
+    monkeypatch.setattr(generator, "_invoke_ai_command", fake_invoke)
+    [result] = generator.generate_wave(tmp_path, 1, force=True, ai_command="fake-ai")
+
+    assert result.status == "generated"
+    assert prompts
+    for prompt in prompts:
+        if pin == STRATEGY_OUTPUT:
+            assert prompt.count(NO_VERIFICATION_GUIDANCE) == 1
+            assert all(line not in prompt for line in VERIFICATION_GUIDANCE.splitlines())
+        else:
+            _assert_verification_guidance(prompt)
+            assert NO_VERIFICATION_GUIDANCE not in prompt
+
+
+@pytest.mark.parametrize("output", [STRATEGY_OUTPUT, REFERENCE_OUTPUT])
+def test_test_document_reconciliation_keeps_verification_guidance(output, tmp_path, monkeypatch):
+    rule = "An import with no records succeeds."
+    before = _document(f"Pending review.\n{rule}", _block(rule, "accept"))
+    after = before.replace("Pending review.", "Reviewed.")
+    review_line = before.splitlines().index("Pending review.") + 1
+    prompts = []
+
+    def fake_invoke(_command, prompt):
+        prompts.append(prompt)
+        if prompt.startswith("Select reconciliation edit locations"):
+            return json.dumps({"replace_lines": [review_line], "insert_after": []})
+        return after
+
+    monkeypatch.setattr("codd.generator._invoke_ai_command", fake_invoke)
+    rewrite = _DesignRewrite(before, "Confirm the result for empty input.")
+
+    assert rewrite.draft(replace(DESIGN, output=output), [REQUIREMENTS], "fake-ai", None, tmp_path) == after
+    assert len(prompts) == 2
+    for prompt in prompts:
+        _assert_verification_guidance(prompt)
+        assert NO_VERIFICATION_GUIDANCE not in prompt
+        assert REQUIREMENTS_VB_GUIDANCE not in prompt
+
+
+def test_documents_the_readers_reach_keep_verification_guidance(tmp_path):
+    design = tmp_path / "docs/design/import.md"
+    design.parent.mkdir(parents=True)
+    design.write_text("# Import\n", encoding="utf-8")
+    assert generator._omit_verification_conditions(tmp_path, {}, "docs/design/import.md")
+
+    # A default requirement location that is the same file under another name.
+    (tmp_path / "docs/requirements.md").symlink_to("design/import.md")
+    assert not generator._omit_verification_conditions(tmp_path, {}, "docs/design/import.md")
+    (tmp_path / "docs/requirements.md").unlink()
+
+    # A pinned document that shares the file through a hard link.
+    (tmp_path / "vault").mkdir()
+    (tmp_path / "vault/evidence.md").hardlink_to(design)
+    pinned = {"test_coverage": {"docs": ["vault/evidence.md"]}}
+    assert not generator._omit_verification_conditions(tmp_path, pinned, "docs/design/import.md")
+
+    # Settings the readers cannot load leave the original guidance in place.
+    unreadable = {"acceptance_evidence": {"enabled": False, "max_findings": float("inf")}}
+    assert not generator._omit_verification_conditions(tmp_path, unreadable, "docs/design/import.md")
