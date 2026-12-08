@@ -43,6 +43,7 @@ __all__ = [
 
 _BOM = "\ufeff"
 _DELIMITER = "---"
+RESTORATION_METADATA_KEYS = ("provenance", "confidence_bands", "open_questions", "assumptions")
 
 #: Error codes carried by :class:`FrontmatterError` / :class:`ParsedFrontmatter`.
 ERROR_UNCLOSED = "unclosed"
@@ -251,13 +252,34 @@ def design_operation_flow(
 
 
 def with_design_operation_flow(
-    parsed: ParsedFrontmatter, mapping: dict[str, Any],
+    document: ParsedFrontmatter | str, mapping: dict[str, Any],
 ) -> dict[str, Any]:
     """Present a body declaration to readers in the usual nested metadata shape."""
-    declaration = design_operation_flow(parsed)
+    declaration = design_operation_flow(document)
     if declaration is None or declaration[0] is None:
         return mapping
     return {**mapping, "codd": {**(codd_block(mapping) or {}), "operation_flow": declaration[0]}}
+
+
+def render_frontmatter(mapping: dict[str, Any]) -> str:
+    return f"---\n{yaml.safe_dump(mapping, allow_unicode=True, sort_keys=False)}---\n"
+
+
+def design_reader_text(text: str) -> str:
+    """Give text readers the metadata that generation previously wrote to disk."""
+    try:
+        parsed = parse_frontmatter(text)
+    except ValueError:
+        return text
+    declaration = design_operation_flow(parsed)
+    if declaration is None or (flow := declaration[0]) is None:
+        return text
+
+    metadata = dict(parsed.mapping["codd"])
+    restoration = {key: metadata.pop(key) for key in RESTORATION_METADATA_KEYS if key in metadata}
+    metadata["operation_flow"] = flow
+    metadata.update(restoration)
+    return render_frontmatter({**parsed.mapping, "codd": metadata}) + parsed.body
 
 
 def design_prompt_excerpt(text: str, limit: int) -> str:

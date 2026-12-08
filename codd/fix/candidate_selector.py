@@ -11,6 +11,7 @@ from typing import Any, Callable, Iterable
 from codd.dag import DAG, Node
 from codd.fix.phenomenon_parser import PhenomenonAnalysis
 from codd.fix.templates_loader import load_template
+from codd.frontmatter import design_reader_text
 from codd.path_safety import resolve_project_path
 
 AiInvoke = Callable[[str], str]
@@ -202,7 +203,7 @@ def _read_node_text(node: Node, project_root: Path) -> str:
     if path is None or not path.exists():
         return ""
     try:
-        return path.read_text(encoding="utf-8")
+        return design_reader_text(path.read_text(encoding="utf-8"))
     except (UnicodeDecodeError, OSError):
         return ""
 

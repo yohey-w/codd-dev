@@ -14,6 +14,7 @@ import yaml
 from codd.path_safety import resolve_project_path
 
 if TYPE_CHECKING:
+    from codd.frontmatter import ParsedFrontmatter
     from codd.generator import WaveArtifact
 
 
@@ -367,14 +368,16 @@ def _operation_flow_index(flow: Any, output: str) -> dict[str, str]:
     return operations
 
 
-def validate_operation_flow_update(before: dict[str, Any] | None, body: str, output: str) -> None:
-    """Check that a rewrite retains a readable body declaration."""
-    if before is None:
-        return
-    from codd.generator import _extract_operation_flow_contract
+def validate_operation_flow_update(before: ParsedFrontmatter | str, after: str, output: str) -> None:
+    """Check that the complete document to be saved still exposes its body declaration."""
+    from codd.frontmatter import design_operation_flow
 
-    flow = _extract_operation_flow_contract(body, strict=True)
-    if flow is None or (before.get("operations") and not flow.get("operations")):
+    original = design_operation_flow(before)
+    if original is None or original[0] is None:
+        return
+
+    proposed = design_operation_flow(after, strict=True)
+    if proposed is None or (flow := proposed[0]) is None:
         raise ValueError(f"{output}: rewrite must retain the operation_flow body declaration")
     _operation_flow_index(flow, output)
 

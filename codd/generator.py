@@ -46,8 +46,8 @@ from codd.design_consistency import (
 )
 from codd.e2e_harness import resolve_e2e_harness
 from codd.frontmatter import (
-    codd_block, design_operation_flow, design_prompt_excerpt, has_operation_flow_mirror, parse_frontmatter,
-    read_frontmatter,
+    RESTORATION_METADATA_KEYS, codd_block, design_operation_flow, design_prompt_excerpt, design_reader_text,
+    has_operation_flow_mirror, parse_frontmatter, read_frontmatter, render_frontmatter,
 )
 from codd.languages import resolve_test_framework_guidance
 from codd.path_safety import resolve_project_path
@@ -882,7 +882,7 @@ class _DesignRewrite:
             end += 2 if body.startswith("\r\n", end) else 1
             source = body[start:end]
         numbered = "\n".join(f"{number}: {line}" for number, line in enumerate(lines, 1))
-        context = "\n\n".join(f"{doc.path}:\n{doc.content}" for doc in dependencies)
+        context = "\n\n".join(f"{doc.path}:\n{design_reader_text(doc.content)}" for doc in dependencies)
         dependency_paths = {doc.path for doc in dependencies}
         requirements = "\n\n".join(
             f"{doc.path}:\n{doc.content}" for doc in self.requirements if doc.path not in dependency_paths
@@ -929,16 +929,17 @@ class _DesignRewrite:
                 self.proposal["violation"] = exc.audit_excerpt(lines, proposal)
             raise
         _validate_generated_body(artifact.title, updated, output_path=artifact.output)
-        declaration = design_operation_flow(original)
-        if declaration is not None:
-            validate_operation_flow_update(declaration[0], updated, artifact.output)
-        elif not original.error:
-            metadata = original.mapping if original.has_block else {"codd": {}}
-            codd_meta = codd_block(metadata, fallback_top_level=True)
-            assert codd_meta is not None
-            if _lift_operation_flow(codd_meta, updated, previous_body=body):
-                frontmatter = yaml.safe_dump(metadata, allow_unicode=True, sort_keys=False)
-                prefix = f"---\n{frontmatter}---\n" + body[:start]
+        if original.error:
+            return prefix + updated
+        if design_operation_flow(original) is not None:
+            rendered = prefix + updated
+            validate_operation_flow_update(original, rendered, artifact.output)
+            return rendered
+        metadata = original.mapping if original.has_block else {"codd": {}}
+        codd_meta = codd_block(metadata, fallback_top_level=True)
+        assert codd_meta is not None
+        if _lift_operation_flow(codd_meta, updated, previous_body=body):
+            prefix = render_frontmatter(metadata) + body[:start]
         return prefix + updated
 
     def _select_scope(
@@ -1631,11 +1632,9 @@ def _reconcile_upstream_design(
                         + str(last_error),
                     ])),
                 )
-                declaration = design_operation_flow(contents[reporter] or "")
-                if declaration is not None and declaration[0] is not None:
-                    rewritten = drafts[reporter]
-                    assert rewritten is not None
-                    validate_operation_flow_update(declaration[0], parse_frontmatter(rewritten).body, reporter)
+                rewritten = drafts[reporter]
+                assert rewritten is not None
+                validate_operation_flow_update(contents[reporter] or "", rewritten, reporter)
             stage, document = "check regenerated documents", None
             enforce_design_consistency(project_root, config, complete=True, drafts=drafts, allow_missing=not complete)
         except (OSError, ValueError) as exc:
@@ -2090,11 +2089,11 @@ def _build_depended_by_map(artifacts: list[WaveArtifact]) -> dict[str, list[dict
 
 
 def _existing_operation_flow_mirror(path: Path | None) -> bool:
-    if path is None or path.suffix not in {".md", ".markdown"} or not path.is_file():
+    if path is None:
         return False
     try:
-        return has_operation_flow_mirror(read_frontmatter(path) or {})
-    except ValueError:
+        return path.is_file() and has_operation_flow_mirror(read_frontmatter(path, strict=True) or {})
+    except (OSError, RecursionError, ValueError):
         return True
 
 
@@ -2146,12 +2145,7 @@ def _render_document(
         for key, value in restoration_meta.items():
             if value:
                 codd_block[key] = value
-    frontmatter = yaml.safe_dump(
-        {"codd": codd_block},
-        allow_unicode=True,
-        sort_keys=False,
-    )
-    return f"---\n{frontmatter}---\n\n{body.rstrip()}\n"
+    return f"{render_frontmatter({'codd': codd_block})}\n{body.rstrip()}\n"
 
 
 def _lift_operation_flow(metadata: dict[str, Any], body: str, *, previous_body: str | None = None) -> bool:
@@ -2228,7 +2222,7 @@ def extract_restoration_meta(body: str) -> dict[str, Any] | None:
     unaffected.
     """
 
-    recognized = ("provenance", "confidence_bands", "open_questions", "assumptions")
+    recognized = RESTORATION_METADATA_KEYS
     for match in re.finditer(
         r"```(?:yaml|yml)\s*\n(?P<body>.*?)\n```", body, flags=re.IGNORECASE | re.DOTALL
     ):
@@ -2578,10 +2572,11 @@ def _build_generation_prompt(
     elif doc_type == "design" and not reference_operation_flow:
         operation_model = build_operational_behavior_model_block(capabilities)
     lines.extend(operation_model)
+    dependency_texts = [(document, design_reader_text(document.content)) for document in dependency_documents]
     # A dependency can name the field even when the model block is absent.
     if strict_operation_flow and (
         any("`ui_pattern`" in line for line in operation_model)
-        or any("`ui_pattern`" in document.content for document in dependency_documents)
+        or any("`ui_pattern`" in text for _, text in dependency_texts)
     ):
         lines.append(
             f"When specifying `ui_pattern`, choose one of {ui_pattern_choices()}. "
@@ -2658,11 +2653,11 @@ def _build_generation_prompt(
         ]
     )
 
-    for document in dependency_documents:
+    for document, text in dependency_texts:
         lines.extend(
             [
                 f"--- BEGIN DEPENDENCY {document.path.as_posix()} ({document.node_id}) ---",
-                document.content.rstrip(),
+                text.rstrip(),
                 f"--- END DEPENDENCY {document.path.as_posix()} ---",
                 "",
             ]

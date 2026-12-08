@@ -10,7 +10,7 @@ from typing import Any, Mapping, Optional
 import yaml
 
 from codd.action_outcome import canonical_action_verb
-from codd.frontmatter import frontmatter_or_yaml_payload as _frontmatter_or_yaml_payload
+from codd.frontmatter import design_reader_text, frontmatter_or_yaml_payload as _frontmatter_or_yaml_payload
 from codd.path_safety import resolve_project_path
 from codd.requirements_meta import (
     normalize_operation_flow,
@@ -331,7 +331,7 @@ class ScenarioExtractor:
 
     def _parse_screen_flow(self, path: Path) -> list[dict]:
         """Parse route sections, user actions, and route tokens from screen-flow.md."""
-        text = path.read_text(encoding="utf-8")
+        text = design_reader_text(path.read_text(encoding="utf-8"))
         routes_by_path: dict[str, dict] = {}
         current: dict | None = None
 

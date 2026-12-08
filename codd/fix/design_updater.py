@@ -12,7 +12,7 @@ from typing import Callable
 from codd.design_consistency import validate_operation_flow_update
 from codd.fix.phenomenon_parser import PhenomenonAnalysis
 from codd.fix.templates_loader import load_template, render_template
-from codd.frontmatter import design_operation_flow, parse_frontmatter
+from codd.frontmatter import parse_frontmatter
 
 AiInvoke = Callable[[str], str]
 
@@ -100,12 +100,10 @@ def update_design_doc(
     if not allow_delete:
         _assert_no_required_section_removed(original, proposed)
 
-    declaration = design_operation_flow(original)
-    if declaration is not None:
-        try:
-            validate_operation_flow_update(declaration[0], parse_frontmatter(proposed).body, str(target_path))
-        except ValueError as exc:
-            raise DesignUpdateError(str(exc)) from exc
+    try:
+        validate_operation_flow_update(original, proposed, str(target_path))
+    except ValueError as exc:
+        raise DesignUpdateError(str(exc)) from exc
 
     diff = _make_diff(target_path, original, proposed)
     changed = original != proposed

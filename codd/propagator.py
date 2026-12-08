@@ -19,7 +19,6 @@ from codd.confidence import classify_band as _confidence_classify_band
 from codd.confidence import thresholds_from_config
 from codd.design_consistency import validate_operation_flow_update
 from codd.fixup_drift_strategies import FixProposal, get_strategy
-from codd.frontmatter import design_operation_flow, parse_frontmatter
 from codd.generator import (
     _invoke_ai_command,
     _resolve_ai_command,
@@ -267,11 +266,7 @@ def run_propagate(
             raw_body = _invoke_ai_command(resolved_ai_command, prompt)
             body = _sanitize_update_body(raw_body)
 
-            try:
-                _write_updated_doc(doc_path, current_content, body)
-            except _OperationFlowUpdateRejected as exc:
-                print(f"Warning: {exc}")
-                continue
+            _write_updated_doc(doc_path, current_content, body)
             updated.append(doc.node_id)
 
     return PropagationResult(changed_files, file_module_map, affected_docs, updated)
@@ -356,7 +351,6 @@ def run_verify(
 
     # Step 3: Auto-apply green band via AI
     updated: list[str] = []
-    rejected_paths: set[str] = set()
     if auto_apply:
         resolved_ai_command = _resolve_ai_command(config, ai_command, command_name="propagate")
 
@@ -377,16 +371,8 @@ def run_verify(
             )
             raw_body = _invoke_ai_command(resolved_ai_command, prompt)
             body = _sanitize_update_body(raw_body)
-            try:
-                _write_updated_doc(doc_path, current_content, body)
-            except _OperationFlowUpdateRejected as exc:
-                print(f"Warning: {exc}")
-                rejected_paths.add(doc.path)
-                continue
+            _write_updated_doc(doc_path, current_content, body)
             updated.append(doc.node_id)
-
-    if rejected_paths:
-        auto_apply = [vdoc for vdoc in auto_apply if vdoc.doc.path not in rejected_paths]
 
     # Step 4: Save state for --commit.
     #
@@ -1925,17 +1911,8 @@ def _sanitize_update_body(body: str) -> str:
     return normalized.strip() + "\n"
 
 
-class _OperationFlowUpdateRejected(ValueError):
-    """The proposed update cannot replace the document's operation flow."""
-
-
 def _write_updated_doc(doc_path: Path, original_content: str, new_body: str) -> None:
     """Replace the body of a design document while preserving frontmatter."""
     updated = render_updated_doc_content(original_content, new_body)
-    declaration = design_operation_flow(original_content)
-    if declaration is not None:
-        try:
-            validate_operation_flow_update(declaration[0], parse_frontmatter(updated).body, str(doc_path))
-        except ValueError as exc:
-            raise _OperationFlowUpdateRejected(str(exc)) from exc
+    validate_operation_flow_update(original_content, updated, str(doc_path))
     doc_path.write_text(updated, encoding="utf-8")

@@ -21,7 +21,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
-from codd.frontmatter import codd_block, read_frontmatter
+from codd.frontmatter import codd_block, design_reader_text, read_frontmatter
 from codd.operational_e2e_audit import (
     _BLOCKER_MARKER_RE,
     _COVER_MARKER_RE,
@@ -507,7 +507,7 @@ def parse_vb_table(markdown_text: str, *, source_doc: str = "") -> list[Verifiab
 
     behaviors: list[VerifiableBehavior] = []
     in_fence = False
-    for line in markdown_text.splitlines():
+    for line in design_reader_text(markdown_text).splitlines():
         if _FENCE_RE.match(line):
             in_fence = not in_fence
             continue
@@ -548,7 +548,7 @@ def parse_vb_references(markdown_text: str, *, source_doc: str = "") -> list[VBR
 
     refs: list[VBReference] = []
     in_fence = False
-    for line in markdown_text.splitlines():
+    for line in design_reader_text(markdown_text).splitlines():
         if _FENCE_RE.match(line):
             in_fence = not in_fence
             continue
