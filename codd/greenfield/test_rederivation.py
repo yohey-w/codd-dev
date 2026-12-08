@@ -243,10 +243,9 @@ def owning_task_for_path(
     1. A unique recorded writer owns it if that writer is still a candidate.
     2. PROVENANCE: the file's first ``@generated-from`` design node
        (path OR node-id) is matched to the task whose ``design_node`` equals it.
-       A single literal ``expected_outputs`` file declaration takes precedence
-       over a singleton provenance match. Within a shared provenance match, DECLARED evidence
+       Within that provenance-matched set, DECLARED evidence
        (``output_paths`` ∪ ``expected_outputs``) is ranked exact/glob (posix
-       ``fnmatch``) ABOVE dir-prefix.
+       ``fnmatch``) ABOVE dir-prefix; a singleton owns outright.
     3. No provenance match → the SAME declared-evidence ranking across ALL tasks.
     4. Nothing resolves → ``None`` (fail-closed; the caller keeps the honest
        terminal — ``pipeline.py`` re-derivation-did-not-apply path).
@@ -273,20 +272,7 @@ def owning_task_for_path(
         provenance_set = [t for t in candidates if _provenance_matches(t, prov_path, prov_node)]
         if provenance_set:
             if len(provenance_set) == 1:
-                from codd.greenfield.implement_test_feedback import DeclaredOutputs
-
-                if regular := regular_project_file(project_root, rel_path):
-                    path = Path(regular)
-                    root = project_root.resolve()
-                    declarers = [
-                        candidate for candidate in candidates
-                        if path in DeclaredOutputs(
-                            root, getattr(candidate, "expected_outputs", ()) or (), expand_globs=False,
-                        ).explicit_files
-                    ]
-                    if len(declarers) == 1:
-                        return declarers[0]
-                return provenance_set[0]
+                return provenance_set[0]  # provenance alone: a singleton owns outright
             ranked = _best_declared_owner(provenance_set, target)
             if ranked is not None:
                 return ranked
