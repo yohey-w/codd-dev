@@ -450,10 +450,11 @@ _E2E_DATA_CONDITIONS = (
     "- Describe the project's concrete test data sources, scope of isolation, and resources to clean up."
 )
 _E2E_PRECONDITION_SETUP = (
-    "- Describe how scenarios establish their preconditions. For preconditions a scenario does not verify, "
-    "specify the lightest setup that produces the same persisted state as the application would write, "
-    "without repeating application operations in each scenario. State that every action the scenario verifies "
-    "goes through the application's real entry point."
+    "- Describe how scenarios establish their preconditions. For stored records a scenario needs but does "
+    "not exercise, specify the lightest setup that leaves the same stored data as the application would write, "
+    "within the stated isolation and cleanup; when no such setup exists, they are created through the "
+    "application. State that every step the design requires a scenario to exercise goes through its real "
+    "entry point or trigger."
 )
 _E2E_COVERAGE_AXES = (
     "- Describe end-to-end evidence for design-time `operation_flow` and "
