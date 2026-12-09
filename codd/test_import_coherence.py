@@ -222,6 +222,15 @@ class _TestTree:
     def resolves(self, key: str) -> bool:
         return key in self.by_key
 
+    def has_submodule(self, key: str, name: str) -> bool:
+        """``from <package> import <name>`` also succeeds when ``<name>`` is a module inside that package."""
+        package = self.by_key.get(key)
+        child = self.by_key.get(f"{key}.{name}")
+        if package is None or child is None or not package.is_package_init:
+            return False
+        folder = PurePosixPath(package.rel).parent
+        return PurePosixPath(child.rel) in {folder / f"{name}.py", folder / name / "__init__.py"}
+
     def provided_names(self, key: str, _stack: tuple[str, ...] = ()) -> Any:
         """Names a target provides: a set[str], or ``_UNKNOWN`` if undecidable.
 
@@ -517,7 +526,7 @@ def check_test_import_coherence(
                 checked_imports += 1
                 if provided is _UNKNOWN:
                     continue  # undecidable target → conservatively do not flag
-                missing = [n for n in names if n not in provided]
+                missing = [n for n in names if n not in provided and not index.has_submodule(target_key, n)]
                 for symbol in missing:
                     findings.append(
                         TestImportCoherenceFinding(
