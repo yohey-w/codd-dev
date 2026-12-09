@@ -3822,6 +3822,10 @@ def _test_writing_guidance(
         "- When an end-to-end test needs existing records, set up or idempotently reset those "
         "preconditions in the test or its fixture. Do not trust mutable shared seed state unless "
         "the test recreates it or verifies that it is unchanged.\n"
+        "- For preconditions a scenario does not verify, use the lightest setup that produces the same "
+        "persisted state as the application would write, without repeating application operations in each scenario. "
+        "Drive every action the scenario verifies through the application's real entry point. "
+        "Choose setup methods permitted by the project's test rules.\n"
     )
     if e2e_modality == "browser":
         guidance += (

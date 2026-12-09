@@ -449,6 +449,12 @@ _WEB_E2E_SERVER_CONDITIONS = (
 _E2E_DATA_CONDITIONS = (
     "- Describe the project's concrete test data sources, scope of isolation, and resources to clean up."
 )
+_E2E_PRECONDITION_SETUP = (
+    "- Describe how scenarios establish their preconditions. For preconditions a scenario does not verify, "
+    "specify the lightest setup that produces the same persisted state as the application would write, "
+    "without repeating application operations in each scenario. State that every action the scenario verifies "
+    "goes through the application's real entry point."
+)
 _E2E_COVERAGE_AXES = (
     "- Describe end-to-end evidence for design-time `operation_flow` and "
     "verifiable behaviors. Cover positive, negative, persistence/readback, permission-boundary, "
@@ -492,6 +498,7 @@ def _python_http_e2e_doc_lines() -> list[str]:
         "- Specify the pytest fixture that starts and stops the server. No background server "
         "process may survive the test session.",
         _E2E_DATA_CONDITIONS,
+        _E2E_PRECONDITION_SETUP,
         "- Specify `tests/e2e/helpers/` or the E2E `conftest.py` as the shared helper location.",
         "- For local HTTPS, state how the client verifies the run-local certificate.",
     ]
@@ -616,6 +623,7 @@ def _build_test_doc_block(
                 *_WEB_E2E_SERVER_CONDITIONS,
                 "- In CI, the server MUST run in the background and pass its health check before tests start.",
                 _E2E_DATA_CONDITIONS,
+                _E2E_PRECONDITION_SETUP,
                 "- Specify `tests/e2e/helpers/` as the shared E2E helper location.",
                 "- Browser tests use real browser automation (e.g. Playwright `page`, Cypress `cy`).",
                 "- Browser tests require a headed or headless browser. Specify the browser launch configuration "
@@ -642,6 +650,7 @@ def _build_test_doc_block(
                 "- Do NOT use Playwright/Cypress, do NOT launch a browser, and do NOT start a web server.",
                 "- Specify the CLI entry point, arguments, and controlled working directory.",
                 _E2E_DATA_CONDITIONS,
+                _E2E_PRECONDITION_SETUP,
                 "- Specify the shared E2E helpers directory for CLI scenarios.",
             ]
         )
@@ -666,6 +675,7 @@ def _build_test_doc_block(
                 "- Provisioning: Specify the emulator/simulator or device-farm configuration and any "
                 "build/install step required to deploy the app under test before the suite runs.",
                 _E2E_DATA_CONDITIONS,
+                _E2E_PRECONDITION_SETUP,
                 "- Specify the shared E2E helpers directory for on-device scenarios.",
             ]
         )
