@@ -435,3 +435,28 @@ class TestPathEscapeJail:
         result = _check(tmp_path)
         assert not result.passed
         assert _symbols(result) == ["gone"]
+
+
+def test_helper_named_like_a_standard_library_module_does_not_claim_its_imports(tmp_path):
+    root = _base(tmp_path)
+    helpers = root / "tests" / "e2e" / "helpers"
+    helpers.mkdir(parents=True)
+    (helpers / "http.py").write_text("def get(url):\n    return url\n")
+    (root / "tests" / "e2e" / "test_board.py").write_text(
+        "from http import HTTPStatus\n"
+        "from http import client\n"
+        "from tests.e2e.helpers.http import get\n\n"
+        "def test_board():\n    assert get('/') and HTTPStatus.OK and client\n"
+    )
+    assert _check(root).passed
+
+    # A name neither the helper nor the standard library provides is still reported,
+    # and so is a missing name imported through the helper's own path.
+    (root / "tests" / "e2e" / "test_board.py").write_text(
+        "from http import no_such_name\n"
+        "from tests.e2e.helpers.http import HTTPStatus\n\n"
+        "def test_board():\n    assert no_such_name and HTTPStatus\n"
+    )
+    result = _check(root)
+    assert not result.passed
+    assert _symbols(result) == ["HTTPStatus", "no_such_name"]
