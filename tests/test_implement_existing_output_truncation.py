@@ -73,8 +73,8 @@ def test_implement_under_cap_prompt_fixed_baseline_sha256(tmp_path):
     put(tmp_path, "src/unit.py", "def preserve():\n    return 7\n")
     prompt = render(tmp_path, ["src/unit.py"], ["src/unit.py"])
     # Computed from the unmodified production implementation before this fix.
-    assert len(prompt) == 6706
-    assert hashlib.sha256(prompt.encode()).hexdigest() == "3385abb87e56448703f85099ae3f19f3da2b1dd1134a0420dd30f3bd2ad16397"
+    assert len(prompt) == 7070
+    assert hashlib.sha256(prompt.encode()).hexdigest() == "9020026201799d1db41b0d9d2e05ac7efa6b1b0b1a4e55bb763c85cdf46669e9"
 
 
 @pytest.mark.parametrize("limit", [None, -1, 0, "invalid", float("inf")],

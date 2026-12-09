@@ -1244,6 +1244,16 @@ class LayoutProfile:
             return (norm,) if norm else ()
         return ()
 
+    def optional_surface_placeholder_paths(self) -> tuple[str, ...]:
+        """Normalized scaffold placeholder paths for non-excluded optional surfaces."""
+        excluded = set(self.excluded_surface_paths())
+        return tuple(dict.fromkeys(
+            path
+            for surface in self.optional_surfaces
+            for rel in surface.paths
+            if (path := _norm_rel(rel)) and path not in excluded
+        ))
+
     def excluded_surface_paths(self) -> tuple[str, ...]:
         """Normalized paths of this profile's optional surfaces that are EXCLUDED.
 
@@ -1410,8 +1420,10 @@ def render_layout_placement_contract(profile: "LayoutProfile | None") -> str:
       contract (:func:`render_import_coherence_contract` rule 1), so re-emitting it
       here would DUPLICATE it; a path-relative stack (TypeScript/JS) has no import
       contract, so this is the ONLY place its source root is stated;
-    * the harness-owned config-file rule iff the profile declares any
-      ``harness_owned_scaffold_paths`` (else omitted).
+    * the harness-owned config-file rule lists scaffold paths after removing
+      the facade and optional surface placeholders;
+    * the placeholder rule is emitted when a non-excluded optional surface
+      has a concrete path.
 
     Returns ``""`` when ``profile`` is ``None`` (a stack with no resolved layout,
     e.g. Go) — there is nothing to project.
@@ -1503,16 +1515,16 @@ def render_layout_placement_contract(profile: "LayoutProfile | None") -> str:
                 )
 
     try:
-        # The FACADE file is carved out of the harness obligation (its content is
-        # SUT-authored), so it must NOT appear in the "do not author these" list —
-        # the model is now expected to populate it. Subtract it here (this rule
-        # reads the profile method directly, not the obligation authority).
-        facade = {_norm_rel(p) for p in profile.facade_output_paths()}
+        # Implementation tasks author the contents of the facade and any used placeholders.
+        placeholder_paths = profile.optional_surface_placeholder_paths()
+        authored_paths = {_norm_rel(p) for p in profile.facade_output_paths()}
+        authored_paths.update(placeholder_paths)
         scaffold_paths = tuple(
-            p for p in profile.harness_owned_scaffold_paths() if _norm_rel(p) not in facade
+            p for p in profile.harness_owned_scaffold_paths() if _norm_rel(p) not in authored_paths
         )
     except Exception:  # noqa: BLE001 — an ownership-resolution failure must never break the prompt.
         scaffold_paths = ()
+        placeholder_paths = ()
     if scaffold_paths:
         listed = ", ".join(f"`{p}`" for p in scaffold_paths)
         rules.append(
@@ -1522,6 +1534,16 @@ def render_layout_placement_contract(profile: "LayoutProfile | None") -> str:
             f"declare a runner/tool config file among your outputs — these are already "
             f"provided: {listed}. A config file you emit is dropped by the output-path "
             f"fence (and never changes how verify runs)."
+        )
+
+    if placeholder_paths:
+        listed = ", ".join(f"`{p}`" for p in placeholder_paths)
+        rules.append(
+            f"{len(rules) + 1}. OPTIONAL SURFACE PLACEHOLDERS — the harness creates "
+            f"unimplemented placeholders at {listed}. If the design uses one of these entry "
+            f"points to launch the product, one implementation task must write that entry "
+            f"point's contents and declare its path among its outputs. If no task writes a "
+            f"listed entry point's contents, neither the product nor its tests may launch through it."
         )
 
     try:
@@ -2624,10 +2646,7 @@ def harness_owned_output_paths(
     Resolves the active stack's :class:`LayoutProfile` from the loaded project
     ``config`` (``project.language`` / ``project.name`` / ``scan.*_dirs``) and
     returns its :meth:`LayoutProfile.harness_owned_scaffold_paths` as a normalized
-    frozenset. These are the files the harness SCAFFOLD owns — created by the
-    harness, NEVER authored by the SUT/AI (e.g. a C# ``src/<Pkg>/<Pkg>.csproj``
-    whose dependency manifest lives UNDER ``src/``, the first stack whose manifest
-    is classified SOURCE by the kind gate).
+    frozenset after removing the facade and optional surface placeholders.
 
     This is the SINGLE authority both the task deriver
     (:func:`codd.llm.plan_deriver.exclude_harness_owned_outputs`) and the implement
@@ -2662,19 +2681,14 @@ def harness_owned_output_paths(
         owned = frozenset(
             norm for rel in profile.harness_owned_scaffold_paths() if (norm := _norm_rel(rel))
         )
-        # Ownership carve-out: the package FACADE file's topology is harness-owned
-        # (the scaffold creates it) but its CONTENT is SUT-authored (public-API
-        # re-exports). Subtract it from the OBLIGATION authority so the deriver
-        # keeps it in a task's declared outputs and the kind/completeness contract
-        # imposes the source obligation on it — while the fence/orphan authority
-        # (harness_owned_scaffold_paths) still lists it, so the scaffold still
-        # creates it and it is never flagged an orphan. STRICT SUBSET: a stack
-        # whose profile declares no facade (facade_output_paths() == ()) is
-        # unchanged.
+        # The harness creates the facade and optional surface placeholders.
+        # Tasks that declare them supply their contents and are subject to the
+        # existing source-kind and completeness checks. The scaffold list still
+        # governs orphan exemptions and scoped write permissions.
         facade = frozenset(
             norm for rel in profile.facade_output_paths() if (norm := _norm_rel(rel))
         )
-        return owned - facade
+        return owned.difference(facade, profile.optional_surface_placeholder_paths())
     except Exception:  # noqa: BLE001 — fail-closed: no exemption, strict gate.
         return frozenset()
 

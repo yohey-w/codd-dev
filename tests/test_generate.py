@@ -492,10 +492,10 @@ def test_unmanaged_generation_prompts_match_legacy_bytes(tmp_path, mock_ai_cli):
     # The acceptance-criteria prompt retains its legacy bytes. The other three route
     # verification conditions to the test strategy.
     assert [hashlib.sha256(prompt.encode("utf-8")).hexdigest() for prompt in prompts] == [
-        "e3d31e09da3aca3b83717c25fdc0e248ce344557c9a06b9cdf650eeec447d5a5",
-        "6a0fee70eb4c0805a2e4ceedeedc5c9ae6de13d8aae2d0a7c5bfa47d01ab6402",
-        "cf0206fedf3df71768ab37e563913ad23c3a8b765330c025b3e10d6082286649",
-        "6ed6b6f9cd34175e54314a02bdd8e7272275a2dc937f30ff33b724d23c3cbc1d",
+        "968a7019277d48cdb1a3a36a3df4d57b138a2688b8fed4f2ad1741bc4443eecc",
+        "7d35e392e506201763ac123cf6f3f3315ea9f33c4ccd1c03b2955fd338d78185",
+        "53bff6e25f46b23e28f3ecb172f4ff3076e1ca7f1513e00029b4e12124c12a51",
+        "ecead1f17f86b792b2237aa006557d0b0abb179ca9ae47b2edddbe5db99d6d78",
     ]
 
 
@@ -515,7 +515,7 @@ def test_explicitly_disabled_generation_prompts_match_legacy_bytes(tmp_path, moc
 
     # Opting out of design consistency still routes verification conditions to the test strategy.
     assert hashlib.sha256(mock_ai_cli[2]["input"].encode("utf-8")).hexdigest() == (
-        "5ff2443732faa5c8358b08033cbc722f8aae485efe7b606f8053e8bb6beea69d"
+        "efd382900ecbc6bf5c3fc3c634d4338c07b90486afc54017279e2828a07eccc0"
     )
 
 

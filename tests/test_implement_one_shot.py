@@ -125,8 +125,8 @@ def test_unset_command_matches_pre_routing_prompts_and_writes(project, capsys):
     assert [role for role, _ in project.calls] == ["normal", "normal"]
     # Captured by running this fixture against the unmodified implementation.
     assert [hashlib.sha256(prompt.encode()).hexdigest() for _, prompt in project.calls] == [
-        "38d3c2aa87ce465190c4f99276d1fcb595dc95b5b6ace35bc1067bfc87cd5944",
-        "b1ed64c24e0f6d75c191c2cb1085f2f2acddb39084fb33c307de55af95a358e3",
+        "70838057a1f7424f9c257d4124e2c7549a4c3454af75a4904584be59e4dc7c6d",
+        "49146eb6571875a02988b37b341193e2d75fe34c95a389fa24b15b5650b6f9f1",
     ]
     assert result.generated_files == [project.root / OUTPUT]
     assert hashlib.sha256(result.generated_files[0].read_bytes()).hexdigest() == (
@@ -174,8 +174,8 @@ def test_existing_output_uses_prompt_coverage(project, size, capsys):
 
 
 @pytest.mark.parametrize("initial, prompt_hash", [
-    (None, "c4b765dd9562c98dc1a6d9e1f7cfc7a4c157e4d3a0e640ac9cd86501c28fc599"),
-    ("prior_value = 1\n", "4bbd9e774d54409b3cf65ecfb924b51131afccceb08181134c9b29fc9c86ec92"),
+    (None, "1654dae6522068eb8f6a5e4b916b04d85205c84c482da209348fb69d49496385"),
+    ("prior_value = 1\n", "9335371c4b47026270527b9bbdb235604139f74252b524a94fcb165d6477e605"),
 ], ids=["new", "existing-full"])
 def test_one_shot_preserves_main_prompt_and_output(project, initial, prompt_hash):
     if initial is not None:
@@ -544,9 +544,9 @@ def test_directory_dependency_artifacts_use_existing_budget(project, overflow):
 
 @pytest.mark.parametrize("producer_body, role, route, reason, digest", [
     ("value = 1\n", "one-shot", "one_shot", "complete_context",
-     "81a8c6d098a3c6a145330a999fe8e2189f2b87d89f6f90c171501fd90e802a2b"),
+     "f6ef1c41ef55f27bdfaef7284c81eb097884bf3bef6d752e75ed29ec6166266f"),
     (None, "normal", "standard", "incomplete_dependency_artifact",
-     "58bf661cdb269b53148b6175a4cdb072df50f2d2ebb7cd51764ca29cca0571ad"),
+     "5d650ace1459a51132c59b4d4627caeb322642a0d0b28290dfbdd5c159e223fc"),
 ], ids=["full", "missing"])
 def test_file_only_dependency_artifact_prompt_matches_baseline(project, producer_body, role, route, reason, digest):
     producer = "src/producer.py"

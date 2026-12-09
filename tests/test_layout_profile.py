@@ -607,7 +607,7 @@ class TestExcludedSurfaces:
         # authorities AND scaffolded — exclusion is strictly opt-in.
         profile, config = self._profile(excluded=False)
         assert self._MAIN in profile.harness_owned_scaffold_paths()
-        assert self._MAIN in harness_owned_output_paths(config)
+        assert self._MAIN not in harness_owned_output_paths(config)
         result = scaffold_layout(tmp_path, profile)
         assert (tmp_path / self._MAIN).is_file()
         assert self._MAIN in result.created
