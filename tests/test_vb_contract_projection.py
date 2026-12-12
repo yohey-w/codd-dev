@@ -318,7 +318,7 @@ def test_generator_vb_guidance_for_external_evidence(node_id, output, canonical)
         wave=1, node_id=node_id, output=output, title="Test design", depends_on=[], conventions=[],
     )
     prompt = _build_generation_prompt(artifact, [], [])
-    rules = [line for line in prompt.splitlines() if "only evidence" in line]
+    rules = [line for line in prompt.splitlines() if "independent external record" in line]
     if not canonical:
         assert "MUST NOT declare VB ids" in prompt
         assert "tests can observe" not in prompt
@@ -331,8 +331,9 @@ def test_generator_vb_guidance_for_external_evidence(node_id, output, canonical)
     for phrase in (
         "the project's tests can observe by running the system", "external system", "required environment",
         "Cover both obtaining and checking the result regardless of tool or measurement method.",
-        "The sole exception is when the only evidence allowed by the requirements must come from outside the project.",
-        "Keep that condition out of the VB table", "prose", "acceptance or release", "required record", "pass/fail",
+        "The sole exception is the part that requires an independent external record "
+        "no project test can obtain by exercising the system.",
+        "Keep that part out of the VB table", "prose", "acceptance or release", "required record", "pass/fail",
     ):
         assert phrase in rule
 

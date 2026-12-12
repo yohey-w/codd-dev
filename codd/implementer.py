@@ -4174,8 +4174,8 @@ def _build_implementation_prompt(
                 "- Absent such a declaration, do not generate a structural gate at all: assert the system's designed BEHAVIOR, not the shape of its source tree. The project's own toolchain owns its architecture, and a self-authored structural probe only adds a drift axis.",
                 "",
                 "Executed evidence only (a test must not wait for a person):",
-                "- You may prepare inputs and expected values. Fail the test if the specified conditions are not met or the test cannot observe the result in this run. Use synthetic results only to unit-test the checker.",
-                "- Do NOT write a test that reads a record a person fills in and passes or fails on its contents, and do not create such a record as an output file. Automate and assert what the test can observe. Leave the human check in the design and never fill in a person's verdict yourself.",
+                "- You may prepare inputs and expected values. Base the verdict only on results obtained by exercising the system in this run. Fail the test if the specified conditions are not met or the test cannot observe the result in this run. Use synthetic results only to unit-test the checker.",
+                "- Do NOT write a test that reads a record a person fills in and passes or fails on its contents, and do not create such a record as an output file. Automate and assert what the test can observe. Leave the human check in the design, never make it a test or a prerequisite for passing, and never fill in a person's verdict yourself.",
                 "- If a DECLARED verifiable behavior can only be confirmed by a person, record it as unverified with the explicit `codd: blocked vb=<id> reason=<short_reason>` marker rather than a test that waits for a person's record. Greenfield reports the ID and reason if it is still blocked at the end.",
                 "",
             ]
