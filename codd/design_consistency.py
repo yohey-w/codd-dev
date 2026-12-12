@@ -382,10 +382,17 @@ def behavior_prose_lines(text: str) -> Iterator[tuple[int, str]]:
 
     body = parse_frontmatter(text).body
     offset = len(text.splitlines()) - len(body.splitlines())
+    for number, line, opening in _body_lines(body):
+        if not opening:
+            yield number + offset, line
+
+
+def _body_lines(body: str) -> Iterator[tuple[int, str, bool]]:
+    """Yield physical prose lines and outer fence openings, never fence contents."""
     opened = None
     fence_depth = 0
     comment_open = False
-    for number, line in enumerate(body.splitlines(), offset + 1):
+    for number, line in enumerate(body.splitlines(), 1):
         quote = _QUOTE_PREFIX.match(line)
         depth = quote[0].count(">") if quote else 0
         content = line[quote.end():] if quote else line
@@ -397,7 +404,7 @@ def behavior_prose_lines(text: str) -> Iterator[tuple[int, str]]:
             comment = content.lstrip(" ")
             if comment_open or comment.startswith("<!--"):
                 comment_open = "-->" not in comment
-                yield number, line
+                yield number, line, False
                 continue
         candidate = _LIST_PREFIX.sub("", content) if opened is None else content
         fence = MARKDOWN_FENCE.fullmatch(candidate)
@@ -406,11 +413,12 @@ def behavior_prose_lines(text: str) -> Iterator[tuple[int, str]]:
             if opened is None:
                 opened = marker
                 fence_depth = depth
+                yield number, line, True
             elif marker.startswith(opened) and not tail.strip():
                 opened = None
         elif opened is None:
             # Indentation alone is not code: nested list items and their continuation paragraphs are prose.
-            yield number, line
+            yield number, line, False
 
 
 _PARAGRAPH_START = re.compile(r"^\s*(?:#{1,6}\s|\||(?:[-+*]|\d+[.)])\s|>)")
@@ -610,12 +618,35 @@ def validate_operation_flow_update(before: ParsedFrontmatter | str, after: str, 
         raise ValueError(f"{output}: rewrite must retain the operation_flow body declaration")
 
 
+def _document_operation_flows(
+    text: str, output: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Read the body declaration and its legacy metadata for the same document."""
+    from codd.frontmatter import codd_block, design_operation_flow, parse_frontmatter
+    from codd.generator import _extract_operation_flow_contract
+    from codd.requirements_meta import normalize_operation_flow
+
+    frontmatter = parse_frontmatter(text, yaml_loader=StrictDesignLoader)
+    if frontmatter.error:
+        raise ValueError(f"{output}: {frontmatter.error_message}")
+    try:
+        declaration = design_operation_flow(frontmatter, strict=True)
+        body_flow = (_extract_operation_flow_contract(frontmatter.body, strict=True)
+                     if declaration is None else declaration[0])
+    except ValueError as exc:
+        raise ValueError(f"{output}: {exc}") from exc
+    metadata_flow = normalize_operation_flow(
+        (codd_block(frontmatter.mapping, fallback_top_level=True) or {}).get("operation_flow"),
+        strict=True,
+        source=f"{output}: operation_flow frontmatter",
+    )
+    return body_flow, metadata_flow
+
+
 def validate_document_role(
     artifact: WaveArtifact, text: str, *, required: bool, operation_flow_owner_elsewhere: bool = False,
 ) -> BehaviorContract | None:
-    from codd.frontmatter import codd_block, design_operation_flow, parse_frontmatter
-    from codd.generator import _extract_operation_flow_contract
-    from codd.requirements_meta import normalize_operation_flow, operation_flow_operations
+    from codd.requirements_meta import operation_flow_operations
 
     contract = parse_behavior_contract(text, artifact.output)
     if contract is None:
@@ -632,20 +663,7 @@ def validate_document_role(
             f"{artifact.output}: behavior owners differ from wave_config. "
             f"Expected {list(artifact.behavior_owners)}, found {list(contract.owns)}."
         )
-    frontmatter = parse_frontmatter(text, yaml_loader=StrictDesignLoader)
-    if frontmatter.error:
-        raise ValueError(f"{artifact.output}: {frontmatter.error_message}")
-    try:
-        declaration = design_operation_flow(frontmatter, strict=True)
-        body_flow = (_extract_operation_flow_contract(frontmatter.body, strict=True)
-                     if declaration is None else declaration[0])
-    except ValueError as exc:
-        raise ValueError(f"{artifact.output}: {exc}") from exc
-    metadata_flow = normalize_operation_flow(
-        (codd_block(frontmatter.mapping, fallback_top_level=True) or {}).get("operation_flow"),
-        strict=True,
-        source=f"{artifact.output}: operation_flow frontmatter",
-    )
+    body_flow, metadata_flow = _document_operation_flows(text, artifact.output)
     if artifact.owns_operation_flow is False and operation_flow_owner_elsewhere and (
         body_flow is not None or metadata_flow is not None
     ):
@@ -866,6 +884,11 @@ def enforce_design_consistency(
     dependency_details: list[str] = []
     repair_feedback: dict[str, str] = {}
     if (complete or candidate_path) and not design_consistency_disabled(config):
+        # For a required check of staged drafts, an unassigned specification
+        # can still have a validated owner in the drafts themselves.
+        if required and drafts:
+            for spec, claims in owners.items():
+                planned_owners.setdefault(spec, set(claims))
         dependency_details, repair_feedback = _check_case_dependencies(
             wave_artifacts, owners, planned_owners,
             (case for case in chain(chain.from_iterable(cases.values()), pending_references)

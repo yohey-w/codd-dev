@@ -6,6 +6,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from difflib import SequenceMatcher, unified_diff
 from functools import partial
+import heapq
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -32,6 +33,7 @@ from codd.design_consistency import (
     CONTRACT_GUIDANCE,
     DesignConsistencyError,
     DesignDisagreement,
+    _body_lines,
     _contract_blocks,
     _depends_on,
     StrictDesignLoader,
@@ -80,6 +82,7 @@ from codd.test_environment import (
 from codd.verifiable_behavior_audit import (
     VB_BLOCKER_SCOPE_GUIDANCE,
     VB_TEST_EXECUTION_GUIDANCE,
+    _design_dod_ids,
     discover_vb_documents,
     is_canonical_vb_doc,
 )
@@ -396,6 +399,15 @@ def _resolve_layout_placement_contract(
 # canonical ids in a later column. This prevents two docs from declaring the
 # same numeric id with different semantics, which makes 100% VB coverage
 # structurally impossible (the implementer can only mark one id per behavior).
+_DOD_SCENARIO_GUIDANCE = (
+    "- For every stable `id` the owning design explicitly declares in `operation_flow` under `dod_obligations`, "
+    "write a standalone `obligation=<id>` in the scenario cell (third column or later) of each VB row that "
+    "verifies it. Use plain text or backticks, outside URLs, link destinations, HTML tags and comments. "
+    "Use exact, case-sensitive ids. Double-quote ids with spaces or special characters (e.g. `obligation=\"two words\"`) "
+    "and escape table pipes as `\\|`. Separate labels with whitespace, <br>, commas (including 、), colons "
+    "or parentheses. A comma list like `obligation=a, b` references both ids. Each id must appear at least once and "
+    "multiple VB rows may reference the same id. Do not copy the obligation text."
+)
 _TEST_DOC_CANONICAL_VB_HEAD = [
     "",
     "Design-to-test traceability (CRITICAL — this is the CANONICAL verifiable-behavior registry):",
@@ -405,6 +417,7 @@ _TEST_DOC_CANONICAL_VB_HEAD = [
     "- Every verifiable behavior must map to at least one test scenario — if a design document specifies a transition chain (e.g. action → intermediate state → final state), each link in the chain requires a separate assertion.",
     "- Include a traceability section that lists each verifiable behavior and its corresponding test scenario(s). Flag any behavior that lacks coverage.",
     "- Write that traceability section as a Markdown table whose FIRST column is a stable verifiable-behavior id of the form `VB-<id>` (e.g. `VB-01`, `VB-AUTH-02`), one row per verifiable behavior. Header wording and language are free; CoDD machine-parses the `VB-` id in the first cell (`codd test audit`), so never merge multiple behaviors into one row and never omit the id column.",
+    _DOD_SCENARIO_GUIDANCE,
     "- Each VB id must be ATOMIC — name exactly one behavior. Never use range or list shorthand in an id (no `VB-EVAL-02..06`, no `VB-02,03`, no `VB-02〜06`); write one row with a distinct atomic id per behavior instead. A range id cannot be honestly covered by a single test marker, and its members would read as permanently uncovered.",
     "- Declare each behavior under exactly one stable id; do not split one behavior across two ids or reuse an id for two different behaviors.",
     "- A VB id is IMMUTABLE once issued: never renumber, rename, or repurpose an existing id in a later revision. Downstream test markers (`codd: covers vb=<id>`) bind to the id, so changing it silently orphans every test that covered it. To retire a behavior, remove its row; to add one, mint a fresh id.",
@@ -935,6 +948,123 @@ def _reconciliation_guidance(omit_verification_conditions: bool) -> str:
     return _RECONCILIATION_GUIDANCE + _verification_guidance(omit_verification_conditions)
 
 
+def _reconciliation_body(body: str) -> tuple[str, str, str, list[str]]:
+    start = len(body) - len(body.lstrip("\r\n"))
+    end = max(start, len(body.rstrip("\r\n")))
+    source = body[start:end]
+    lines = source.splitlines()
+    # The first trailing separator belongs to the last numbered line.
+    # Later separators are the document's trailing blank lines.
+    if lines and lines[-1] and source.endswith(lines[-1]) and end < len(body):
+        end += 2 if body.startswith("\r\n", end) else 1
+        source = body[start:end]
+    return body[:start], source, body[end:], lines
+
+
+def _number_reconciliation_lines(lines: list[str]) -> str:
+    return "\n".join(f"{number}: {line}" for number, line in enumerate(lines, 1))
+
+
+def _reconciliation_body_lines(body: str) -> list[str]:
+    """Blank declarations in the anchor-free body without shifting the approved line numbers."""
+    _, source, _, _ = _reconciliation_body(body)
+    lines = source.splitlines(keepends=True)
+    for first, last in _contract_blocks(source):
+        lines[first:last + 1] = [""] * (last + 1 - first)
+    return lines
+
+
+def _parse_reconciliation_scope(data: Any, line_count: int) -> tuple[set[int], set[int]]:
+    if not isinstance(data, dict) or data.keys() != {"replace_lines", "insert_after"}:
+        raise ValueError("expected replace_lines and insert_after")
+    for key, minimum in (("replace_lines", 1), ("insert_after", 0)):
+        if not isinstance(data[key], list) or any(
+            type(i) is not int or not minimum <= i <= line_count for i in data[key]
+        ):
+            raise ValueError(f"invalid line numbers in {key}")
+    if not any(data.values()):
+        raise ValueError("no edit locations selected")
+    return set(data["replace_lines"]), set(data["insert_after"])
+
+
+def _select_same_wave_scopes(
+    artifacts: tuple[WaveArtifact, ...], rewrites: dict[str, _DesignRewrite],
+    evidence: str, ai_command: str, feedback: str, project_root: Path,
+) -> dict[str, _DesignRewrite]:
+    from codd.llm.plan_deriver import strip_json_fence
+
+    line_counts: dict[str, int] = {}
+    originals = []
+    for artifact in artifacts:
+        output = artifact.output
+        before = rewrites[output].before
+        original = parse_frontmatter(before, yaml_loader=StrictDesignLoader)
+        _, _, _, lines = _reconciliation_body(original.body)
+        line_counts[output] = len(lines)
+        contract = parse_behavior_contract(before, output)
+        assert contract is not None
+        assignments = [f"Owned specifications: {list(contract.owns)}"]
+        if artifact.owns_operation_flow:
+            assignments.append("This document owns the operation_flow.")
+        if artifact.owns_actor_facing:
+            assignments.append("This document owns the actor-facing surface and copy.")
+        ownership = "\n".join([*assignments, *_required_artifact_scope_guidance(artifact)])
+        frontmatter = _reconciliation_frontmatter(before, original.body)
+        originals.append(f"{output}:\n{ownership}\n{frontmatter}Original body:\n{_number_reconciliation_lines(lines)}")
+    validation = f"Latest validation:\n{feedback}\n\n" if feedback else ""
+    response = _invoke_ai_command(ai_command, (
+        "Select reconciliation edit locations for the reported disagreement between these documents.\n\n"
+        f"{with_requirement_appendix(evidence, project_root)}\n\n"
+        "Use the requirements and common upstream designs as authority. Use the two drafts and their assigned "
+        "responsibilities to locate the affected decisions. The order of the drafts and the order of the report "
+        "give neither draft authority over the other. Keep each decision in its owning document.\n"
+        "Select only the affected lines, including any affected anchors and behavior declarations. Select one "
+        "or both drafts as needed and omit any draft that needs no change. Lines are numbered from 1; use 0 in "
+        "insert_after for an insertion before line 1.\n"
+        'Return JSON with exactly two fields: "edits" maps each selected output path to integer lists '
+        '"replace_lines" and "insert_after". If these sources leave the answer open, state one consistent '
+        'answer in "provisional_decision" for all selected drafts. Otherwise use an empty string.\n\n'
+        f"{validation}" + "\n\n".join(originals)
+    ))
+    excerpt = _reconciliation_audit_excerpt(response)
+    for rewrite in rewrites.values():
+        rewrite.scope_response = excerpt
+    try:
+        data = json.loads(strip_json_fence(response))
+        if (not isinstance(data, dict) or data.keys() != {"edits", "provisional_decision"}
+                or not isinstance(data["edits"], dict) or not isinstance(data["provisional_decision"], str)):
+            raise ValueError("expected edits and a provisional_decision string")
+        edits = data["edits"]
+        if not edits:
+            raise ValueError("no documents selected")
+        if edits.keys() - line_counts.keys():
+            raise ValueError("edit locations must name only the reported documents")
+        scopes = {output: _parse_reconciliation_scope(scope, line_counts[output]) for output, scope in edits.items()}
+    except ValueError as exc:
+        raise ValueError(f"invalid reconciliation edit scope: {exc}") from exc
+
+    guidance = (
+        "Only the requirements and common upstream designs settle this reported disagreement. "
+        "Keep decisions in their owning documents and refer to the owner's section in prose for decisions "
+        "outside your responsibility. Use case_ref only for available owner cases reachable through the plan. "
+        "Preserve unrelated decisions and declarations, and clear only reports you have resolved."
+    )
+    if decision := data["provisional_decision"]:
+        guidance += (
+            "\nApply this provisional decision within your assigned scope and state it in the body "
+            f"where your document owns the decision:\n{decision}"
+        )
+    return {
+        output: replace(rewrites[output], scope=scope, same_wave_context=guidance)
+        for output, scope in scopes.items()
+    }
+
+
+def _reconciliation_frontmatter(before: str, body: str) -> str:
+    frontmatter = before.removesuffix(body)
+    return f"Original frontmatter (reference only):\n{frontmatter.rstrip()}\n\n" if frontmatter else ""
+
+
 @dataclass
 class _DesignRewrite:
     before: str
@@ -944,13 +1074,26 @@ class _DesignRewrite:
     scope_response: dict[str, Any] | None = None
     proposal: dict[str, Any] | None = None
     requirements: tuple[DependencyDocument, ...] = ()
+    same_wave_context: str = ""
+    reports: tuple[tuple[DesignDisagreement, _DesignRewrite], ...] = ()
+    edits: list[tuple[int, int, int, int]] | None = None
 
-    def audit_details(self) -> dict[str, Any]:
+    def audit_scope(self) -> dict[str, Any]:
         scope = None
         if self.scope is not None:
             replace_lines, insert_after = self.scope
             scope = {"replace_lines": sorted(replace_lines), "insert_after": sorted(insert_after)}
-        return {"scope": scope, "scope_response": self.scope_response, "proposal": self.proposal}
+        return {"scope": scope, "scope_response": self.scope_response}
+
+    def audit_reports(self) -> list[dict[str, Any]]:
+        return [asdict(issue) | selection.audit_scope() for issue, selection in self.reports]
+
+    def audit_details(self) -> dict[str, Any]:
+        source = self.reports[0][1] if len(self.reports) == 1 else self
+        details = source.audit_scope() | {"proposal": self.proposal}
+        if len(self.reports) > 1:
+            details["reports"] = self.audit_reports()
+        return details
 
     def draft(
         self, artifact: WaveArtifact, dependencies: list[DependencyDocument],
@@ -958,19 +1101,25 @@ class _DesignRewrite:
         test_environment_guidance: tuple[str, ...] = (),
         omit_verification_conditions: bool = False,
     ) -> str:
+        proposed = self.propose(
+            artifact, dependencies, ai_command, feedback, project_root,
+            test_environment_guidance=test_environment_guidance,
+            omit_verification_conditions=omit_verification_conditions,
+        )
+        return proposed()
+
+    def propose(
+        self, artifact: WaveArtifact, dependencies: list[DependencyDocument],
+        ai_command: str, feedback: str | None, project_root: Path, *,
+        test_environment_guidance: tuple[str, ...] = (),
+        omit_verification_conditions: bool = False,
+    ) -> Callable[[], str]:
+        """Get the full proposal now. Apply it once all the original drafts have been read."""
         original = parse_frontmatter(self.before, yaml_loader=StrictDesignLoader)
-        body = original.body
-        start = len(body) - len(body.lstrip("\r\n"))
-        end = max(start, len(body.rstrip("\r\n")))
-        prefix = self.before.removesuffix(body) + body[:start]
-        source = body[start:end]
-        lines = source.splitlines()
-        # The first trailing separator belongs to the last numbered line.
-        # Later separators are the document's trailing blank lines.
-        if lines and lines[-1] and source.endswith(lines[-1]) and end < len(body):
-            end += 2 if body.startswith("\r\n", end) else 1
-            source = body[start:end]
-        numbered = "\n".join(f"{number}: {line}" for number, line in enumerate(lines, 1))
+        leading, source, suffix, lines = _reconciliation_body(original.body)
+        prefix = self.before.removesuffix(original.body) + leading
+        numbered = _number_reconciliation_lines(lines)
+
         context = "\n\n".join(
             f"{doc.path}:\n{design_reader_text(doc.content, preserve_behavior_anchors=True)}"
             for doc in dependencies
@@ -982,25 +1131,49 @@ class _DesignRewrite:
         if requirements:
             context += f"\n\nRequirement documents:\n{requirements}"
         context = with_requirement_appendix(context, project_root)
-        if self.scope is None:
-            self.selecting_scope = True
-            self.scope = self._select_scope(
-                artifact, lines, len(prefix.splitlines()), numbered, context, ai_command,
-                omit_verification_conditions=omit_verification_conditions,
-            )
-            self.selecting_scope = False
-        replace_lines, insert_after = self.scope
+        # Select each earlier-wave issue separately when it overlaps a pair.
+        # Only the request for the full proposal uses the union of the scopes.
+        selections = [selection for _, selection in self.reports] or [self]
+        for selection in selections:
+            if selection.scope is None:
+                self.selecting_scope = True
+                selection.scope_response = None
+                selection.scope = selection._select_scope(
+                    artifact, lines, len(prefix.splitlines()), numbered, context, ai_command,
+                    omit_verification_conditions=omit_verification_conditions,
+                )
+                self.selecting_scope = False
+        if len(selections) > 1:
+            self.scope = (set(), set())
+            for selection in selections:
+                assert selection.scope is not None
+                self.scope[0].update(selection.scope[0])
+                self.scope[1].update(selection.scope[1])
+            self.edits = []
+        else:
+            self.scope = selections[0].scope
+        scope = self.scope
+        assert scope is not None
+        replace_lines, insert_after = scope
         ownership_scope = "\n".join(_required_artifact_scope_guidance(artifact))
         if ownership_scope:
             ownership_scope += "\n\n"
         environment_rules = "\n".join(test_environment_guidance)
         if environment_rules:
             environment_rules += "\n"
+        report = f"Reported disagreements:\n{self.reasons}\n\n" if self.reasons else ""
+        reference_heading = "Fixed dependency documents"
+        guidance = _reconciliation_guidance(omit_verification_conditions)
+        frontmatter = ""
+        if self.same_wave_context:
+            reference_heading = "Reference documents"
+            guidance = f"{self.same_wave_context}\n\n{_verification_guidance(omit_verification_conditions)}"
+            frontmatter = _reconciliation_frontmatter(self.before, original.body)
         prompt = _inject_lexicon(
             f"Reconcile the Markdown document at {artifact.output}.\nNode ID: {artifact.node_id}\n"
-            f"Reported disagreements:\n{self.reasons}\n\nFixed dependency documents:\n{context}\n\n"
+            f"{report}{reference_heading}:\n{context}\n\n"
             f"{feedback or ''}\n\n{CONTRACT_GUIDANCE}\n\n"
-            f"{_reconciliation_guidance(omit_verification_conditions)}\n\n"
+            f"{guidance}\n\n"
             "Return the full Markdown body, preserving every line outside the approved edit scope verbatim. "
             "Within the approved lines, retain clauses unrelated to the disagreement. "
             "Keep the existing ownership and any declaration unrelated to these disagreements. "
@@ -1009,6 +1182,7 @@ class _DesignRewrite:
             f"New lines may be inserted after these lines only (0 means before line 1): {sorted(insert_after)}\n\n"
             f"{ownership_scope}"
             f"{environment_rules}"
+            f"{frontmatter}"
             f"Original body (numbered for reference):\n{numbered}",
             project_root,
         )
@@ -1018,25 +1192,31 @@ class _DesignRewrite:
         if self.proposal["truncated"]:
             change = "\n".join(unified_diff(lines, proposal, n=1, lineterm=""))
             self.proposal["change"] = _reconciliation_audit_excerpt(change)
-        try:
-            updated = _apply_reconciliation_scope(artifact.output, source, proposal, self.scope, suffix=body[end:])
-        except _ReconciliationScopeError as exc:
-            if self.proposal["truncated"]:
-                self.proposal["violation"] = exc.audit_excerpt(lines, proposal)
-            raise
-        _validate_generated_body(artifact.title, updated, output_path=artifact.output)
-        if original.error:
+
+        def apply() -> str:
+            try:
+                updated = _apply_reconciliation_scope(
+                    artifact.output, source, proposal, scope, suffix=suffix, edits=self.edits,
+                )
+            except _ReconciliationScopeError as exc:
+                if self.proposal["truncated"]:
+                    self.proposal["violation"] = exc.audit_excerpt(lines, proposal)
+                raise
+            _validate_generated_body(artifact.title, updated, output_path=artifact.output)
+            if original.error:
+                return prefix + updated
+            if design_operation_flow(original) is not None:
+                rendered = prefix + updated
+                validate_operation_flow_update(original, rendered, artifact.output)
+                return rendered
+            metadata = original.mapping if original.has_block else {"codd": {}}
+            codd_meta = codd_block(metadata, fallback_top_level=True)
+            assert codd_meta is not None
+            if _lift_operation_flow(codd_meta, updated, previous_body=original.body):
+                return render_frontmatter(metadata) + leading + updated
             return prefix + updated
-        if design_operation_flow(original) is not None:
-            rendered = prefix + updated
-            validate_operation_flow_update(original, rendered, artifact.output)
-            return rendered
-        metadata = original.mapping if original.has_block else {"codd": {}}
-        codd_meta = codd_block(metadata, fallback_top_level=True)
-        assert codd_meta is not None
-        if _lift_operation_flow(codd_meta, updated, previous_body=body):
-            prefix = render_frontmatter(metadata) + body[:start]
-        return prefix + updated
+
+        return apply
 
     def _select_scope(
         self, artifact: WaveArtifact, lines: list[str], line_offset: int, numbered: str, context: str, ai_command: str,
@@ -1072,23 +1252,14 @@ class _DesignRewrite:
         try:
             from codd.llm.plan_deriver import strip_json_fence
 
-            data = json.loads(strip_json_fence(response))
-            if not isinstance(data, dict) or data.keys() != {"replace_lines", "insert_after"}:
-                raise ValueError("expected replace_lines and insert_after")
-            for key, minimum in (("replace_lines", 1), ("insert_after", 0)):
-                if not isinstance(data[key], list) or any(
-                    type(i) is not int or not minimum <= i <= len(lines) for i in data[key]
-                ):
-                    raise ValueError(f"invalid line numbers in {key}")
-            if not any(data.values()):
-                raise ValueError("no edit locations selected")
+            return _parse_reconciliation_scope(json.loads(strip_json_fence(response)), len(lines))
         except ValueError as exc:
             raise ValueError(f"{artifact.output}: invalid reconciliation edit scope: {exc}") from exc
-        return set(data["replace_lines"]), set(data["insert_after"])
 
 
 def _apply_reconciliation_scope(
     output: str, source: str, new: list[str], scope: tuple[set[int], set[int]], *, suffix: str = "",
+    edits: list[tuple[int, int, int, int]] | None = None,
 ) -> str:
     """Apply the approved line edits to the snapshot, preserving untouched bytes."""
     replace_lines, insert_after = scope
@@ -1099,12 +1270,15 @@ def _apply_reconciliation_scope(
         required[number - 1] = required[number] + (number not in replace_lines)
     # A state counts consumed original and proposal lines. An insertion stays
     # at the same original gap, while a deletion emits zero proposal lines.
-    pending = [(0, 0)]
+    pending = [(0, 0, (0, 0))]
+    costs = {(0, 0): (0, 0)}
     parents: dict[tuple[int, int], tuple[int, int] | None] = {(0, 0): None}
     goal = (old_count, new_count)
     progress = (0, 0, 0)
     while pending:
-        current = pending.pop()
+        unmatched, changes, current = pending.pop() if edits is None else heapq.heappop(pending)
+        if edits is not None and costs[current] != (unmatched, changes):
+            continue
         if current == goal:
             break
         i, j = current
@@ -1115,15 +1289,27 @@ def _apply_reconciliation_scope(
         editable = i + 1 in replace_lines
         candidates = []
         if i < old_count and editable:
-            candidates.append((i + 1, j))
+            candidates.append(((i + 1, j), 1))
         if j < new_count and i in insert_after:
-            candidates.append((i, j + 1))
+            candidates.append(((i, j + 1), 1))
         if i < old_count and j < new_count and (editable or old[i] == new[j]):
-            candidates.append((i + 1, j + 1))
-        for candidate in candidates:
-            if candidate not in parents:
-                parents[candidate] = current
-                pending.append(candidate)
+            candidates.append(((i + 1, j + 1), 0 if old[i] == new[j] else 2))
+        for candidate, skipped in candidates:
+            if edits is None:
+                # Keep the original first legal alignment for a single scope.
+                if candidate in parents:
+                    continue
+                pending.append((0, 0, candidate))
+            else:
+                # With multiple reports, minimize unmatched lines on both sides
+                # (old + new - 2 * matches), then prefer one replacement over a
+                # deletion and insertion. A shift alone must not count as edits.
+                cost = unmatched + skipped, changes + (skipped != 0)
+                if candidate in costs and costs[candidate] <= cost:
+                    continue
+                costs[candidate] = cost
+                heapq.heappush(pending, (*cost, candidate))
+            parents[candidate] = current
     else:
         i, _, j = progress
         raise _reconciliation_scope_error(output, old[i:], new[j:], scope, original_offset=i, proposal_offset=j)
@@ -1134,6 +1320,10 @@ def _apply_reconciliation_scope(
     while (previous := parents[current]) is not None:
         i, j = current
         original, proposed = previous
+        if edits is not None and (i == original or j == proposed or old[original] != new[proposed]):
+            # Keep the accepted slices in reverse order so each report's edits
+            # can be applied independently without renumbering subsequent lines.
+            edits.append((original, i, proposed, j))
         if j != proposed:
             original_indices.append(original if i != original else None)
         current = previous
@@ -1235,7 +1425,8 @@ def generate_wave(
             result = generate_artifact(artifact=artifact, feedback=feedback, rejected=rejected)
         except DesignConsistencyError as exc:
             result = _reconcile_upstream_design(
-                project_root, config, artifacts, generate_artifact, exc, feedback=feedback, rejected=rejected,
+                project_root, config, artifacts, generate_artifact, exc,
+                ai_command=ai_command, feedback=feedback, rejected=rejected,
             )
             if result is None:
                 raise
@@ -1273,6 +1464,9 @@ def _artifact_generator(
     )
 
 
+_PendingRewrite = tuple[Callable[[], str], Callable[[str, dict[str, str | None]], None]]
+
+
 def _generate_one_artifact(
     *,
     artifact: WaveArtifact,
@@ -1289,10 +1483,13 @@ def _generate_one_artifact(
     environment_language: str | None,
     layout_placement: str = "",
     feedback: str | None,
+    vb_registry_repair: bool = False,
     drafts: dict[str, str | None] | None = None,
     context: tuple[WaveArtifact, ...] = (),
     rewrite: _DesignRewrite | None = None,
     rejected: dict[str, str] | None = None,
+    pending_rewrites: dict[str, _PendingRewrite] | None = None,
+    require_consistency: bool = False,
 ) -> GenerationResult:
     """Render ONE artifact's document and write it.
 
@@ -1323,10 +1520,31 @@ def _generate_one_artifact(
     omit_verification_conditions = _omit_verification_conditions(project_root, config, artifact.output)
     # Cited peers use their planned paths even if a pre-existing file shadows
     # their node id. Additional context does not change the rendered dependencies.
+    dependency_drafts = drafts
+    if require_consistency and drafts:
+        # Path(peer.output) normalizes "." and repeated separators. Keep the
+        # original plan keys for consistency checks, publishing and the audit.
+        dependency_drafts = {Path(output).as_posix(): text for output, text in drafts.items()}
     dependency_documents = _load_dependency_documents(
         project_root, artifact.depends_on + [{"id": peer.node_id} for peer in context],
-        document_node_paths | {peer.node_id: Path(peer.output) for peer in context}, drafts=drafts,
+        document_node_paths | {peer.node_id: Path(peer.output) for peer in context}, drafts=dependency_drafts,
     )
+    include_dod_guidance = True
+    if is_canonical_vb_doc(artifact.node_id, artifact.output):
+        obligations = _design_dod_ids(project_root, config)
+        include_dod_guidance = bool(obligations)
+        if vb_registry_repair and feedback and obligations:
+            # Regeneration replaces the entire registry. Supply definitions for
+            # owners absent from its actual inputs without changing dependencies.
+            supplied = {document.path for document in dependency_documents}
+            extra: dict[str, dict[str, Any]] = {}
+            for key, (owner, definition) in obligations.items():
+                if Path(owner) not in supplied:
+                    extra.setdefault(owner, {})[key] = definition
+            if extra:
+                feedback += "\n\nDesign obligation definitions by owner:\n" + yaml.safe_dump(
+                    extra, allow_unicode=True, sort_keys=False,
+                )
     environment_guidance: tuple[str, ...] = ()
     root = project_root.resolve()
     # Wave outputs are written verbatim. Verification strips whitespace from
@@ -1364,18 +1582,28 @@ def _generate_one_artifact(
 
     if rewrite is not None:
         assert drafts is not None
-        text = rewrite.draft(
+        propose = rewrite.propose(
             artifact, dependency_documents, resolved_ai_command,
             "\n".join(filter(None, [feedback, reference_feedback()])), project_root,
             test_environment_guidance=environment_guidance,
             omit_verification_conditions=omit_verification_conditions,
         )
-        enforce_design_consistency(project_root, config, candidate=(artifact.output, text), drafts=drafts)
-        try:
-            check_environment(text)
-        except MissingTestEnvironment as exc:
-            _warn_missing_test_environment(exc)
-        drafts[artifact.output] = text
+
+        def check_rewrite(text: str, proposed: dict[str, str | None]) -> None:
+            enforce_design_consistency(
+                project_root, config, candidate=(artifact.output, text), drafts=proposed, required=require_consistency,
+            )
+            try:
+                check_environment(text)
+            except MissingTestEnvironment as exc:
+                _warn_missing_test_environment(exc)
+
+        if pending_rewrites is not None:
+            pending_rewrites[artifact.output] = propose, check_rewrite
+        else:
+            text = propose()
+            check_rewrite(text, drafts)
+            drafts[artifact.output] = text
         return GenerationResult(node_id=artifact.node_id, path=output_path, status="generated")
     if not managed and drafts is None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1404,7 +1632,9 @@ def _generate_one_artifact(
         text = render(body)
         if validate_contract:
             try:
-                enforce_design_consistency(project_root, config, candidate=(artifact.output, text), drafts=drafts)
+                enforce_design_consistency(
+                    project_root, config, candidate=(artifact.output, text), drafts=drafts, required=require_consistency,
+                )
             except DesignConsistencyError as exc:
                 if rejected is not None and any(
                     artifact.output == issue.reporter or artifact.output in issue.documents for issue in exc.disagreements
@@ -1430,6 +1660,7 @@ def _generate_one_artifact(
         test_environment_guidance=environment_guidance,
         behavior_retry_feedback=reference_feedback,
         omit_verification_conditions=omit_verification_conditions,
+        include_dod_guidance=include_dod_guidance,
     )
     if drafts is not None:
         drafts[artifact.output] = render(body)
@@ -1449,6 +1680,7 @@ def regenerate_artifact(
     feedback: str | None = None,
     ai_command: str | None = None,
     environment_language: str | None = None,
+    vb_registry_repair: bool = False,
 ) -> GenerationResult:
     """Regenerate a SINGLE wave artifact in place, scoped to one document.
 
@@ -1492,7 +1724,7 @@ def regenerate_artifact(
     generate_artifact = _artifact_generator(
         project_root, config, artifacts, ai_command, environment_language=environment_language,
     )
-    return generate_artifact(artifact=matched[0], feedback=feedback)
+    return generate_artifact(artifact=matched[0], feedback=feedback, vb_registry_repair=vb_registry_repair)
 
 
 def reconcile_generated_design(
@@ -1515,7 +1747,7 @@ def reconcile_generated_design(
             project_root, config, artifacts, ai_command, environment_language=environment_language,
         )
         if _reconcile_upstream_design(
-            project_root, config, artifacts, generate_artifact, exc, complete=wave is None,
+            project_root, config, artifacts, generate_artifact, exc, ai_command=ai_command, complete=wave is None,
         ) is None:
             raise
     except (OSError, ValueError):
@@ -1591,11 +1823,12 @@ def _reconcile_upstream_design(
     generate_artifact: Callable[..., GenerationResult],
     original: DesignConsistencyError,
     *,
+    ai_command: str | None = None,
     feedback: str | None = None,
     complete: bool = False,
     rejected: dict[str, str] | None = None,
 ) -> GenerationResult | None:
-    """Rewrite later parties and recheck reporters before saving any draft."""
+    """Rewrite affected parties and recheck reporters before saving any draft."""
     from codd.planner import _load_requirement_documents
 
     budget = _body_max_retries(config)
@@ -1620,6 +1853,7 @@ def _reconcile_upstream_design(
 
     reporters = sorted({issue.reporter for issue in original.disagreements}, key=rank.__getitem__)
     rewrites: dict[str, list[DesignDisagreement]] = {}
+    same_wave_reports: dict[int, list[tuple[tuple[str, ...], DesignDisagreement]]] = {}
     reports_by_output: dict[str, list[DesignDisagreement]] = {reporter: [] for reporter in reporters}
     for issue in original.disagreements:
         peers = [path for path in issue.documents if path != issue.reporter]
@@ -1634,12 +1868,16 @@ def _reconcile_upstream_design(
         target = max(issue.documents, key=rank.__getitem__)
         for path in peers:
             if path != target and by_output[path].wave == by_output[target].wave:
-                return skip(f"{target} and {path} are in the same wave.")
-        rewrites.setdefault(target, []).append(issue)
+                pair = tuple(sorted(set(peers)))
+                if len(pair) != 2 or issue.reporter in issue.documents:
+                    return skip(f"{target} and {path} are in the same wave.")
+                same_wave_reports.setdefault(by_output[target].wave, []).append((pair, issue))
+                break
+        else:
+            rewrites.setdefault(target, []).append(issue)
         reports_by_output[issue.reporter].append(issue)
 
     targets = sorted(rewrites, key=rank.__getitem__)
-    affected = set(reporters) | set(targets)
     cited = {path for issue in original.disagreements for path in issue.documents}
     rejected = rejected or {}
     paths: dict[str, Path] = {}
@@ -1688,11 +1926,52 @@ def _reconcile_upstream_design(
     except (OSError, ValueError) as exc:
         return skip(f"Could not read requirement documents: {exc}")
 
-    def body(text: str) -> str:
-        return without_behavior_contract(parse_frontmatter(strip_behavior_anchors(text)).body).strip()
+    def body(text: str, anchor_ids: set[str] | None) -> str:
+        prose = parse_frontmatter(strip_behavior_anchors(text, anchor_ids)).body
+        # Regeneration normalizes line endings even when no prose changed.
+        return prose.replace("\r\n", "\n").replace("\r", "\n") if anchor_ids is not None else prose
 
     def context(outputs: set[str]) -> tuple[WaveArtifact, ...]:
         return tuple(by_output[output] for output in sorted(outputs, key=rank.__getitem__))
+
+    def describe(issues: list[DesignDisagreement], follow: list[str] | None = None) -> str:
+        description = "\n".join(f"- {' and '.join(issue.documents)}: {issue.quote}" for issue in issues)
+        if follow is not None:
+            description += f"\n\nEarlier design documents to follow: {', '.join(follow)}"
+        return description
+
+    for reports in same_wave_reports.values():
+        reports.sort(key=lambda report: report[0])
+    resolved_command = _resolve_ai_command(config, ai_command, command_name="generate") if same_wave_reports else ""
+    if same_wave_reports:
+        generate_artifact = partial(generate_artifact, require_consistency=True)
+    same_wave_selections: dict[tuple[tuple[str, ...], str], dict[str, _DesignRewrite]] = {}
+    recheck = (
+        "The cited upstream documents have been rewritten. Check them again. "
+        "Report any remaining disagreements. Clear reports resolved by the provisional decisions."
+    )
+    waves = sorted(set(same_wave_reports) | {by_output[output].wave for output in targets})
+
+    def evidence_for(pair: tuple[str, ...], issue: DesignDisagreement, drafts: dict[str, str | None]) -> str:
+        candidates = [by_output[path] for path in sorted(contents) if path not in pair]
+        left, right = (by_output[path].node_id for path in pair)
+        direct = set(dependencies[left]).intersection(dependencies[right])
+        upstreams = [upstream for upstream in candidates if upstream.node_id in direct] or [
+            upstream for upstream in candidates
+            if all(_depends_on(node, upstream.node_id, dependencies) for node in (left, right))
+        ]
+        common = []
+        for upstream in upstreams:
+            text = drafts[upstream.output]
+            if text is None:
+                raise ValueError(f"Common upstream document {upstream.output} is missing.")
+            common.append(f"{upstream.output}:\n{design_reader_text(text, preserve_behavior_anchors=True)}")
+        requirement_text = "\n\n".join(f"{doc.path}:\n{doc.content}" for doc in requirements)
+        return (
+            f"Reported disagreements:\n{describe([issue])}\n\n"
+            f"Requirement documents:\n{requirement_text}\n\n"
+            "Common upstream designs:\n" + "\n\n".join(common)
+        )
 
     scoped_rewrites: dict[str, _DesignRewrite] = {}
     attempted_rewrites: dict[str, list[str]] = {}
@@ -1700,62 +1979,196 @@ def _reconcile_upstream_design(
     last_error: OSError | ValueError = original
     for number in range(1, budget + 1):
         drafts = contents | dict.fromkeys(reporters)
+        reporter_evidence: dict[str, list[str]] = {}
+        retry_feedback = "" if last_error is original else str(last_error)
         attempt_rewrites: dict[str, _DesignRewrite] = {}
+        attempt_issues = {output: list(issues) for output, issues in rewrites.items()}
+        stage, document = "rewrite", None
         try:
             results = {}
-            for output in targets:
+
+            def draft_rewrite(
+                output: str, rewrite_inputs: dict[str, str | None],
+                selection: _DesignRewrite | None = None, pending: dict[str, _PendingRewrite] | None = None,
+            ) -> None:
+                nonlocal stage, document
                 stage, document = "rewrite", output
-                before = contents[output]
-                assert before is not None
-                issues = rewrites[output]
-                follow = {path for issue in issues for path in issue.documents if path != output}
-                attempted_rewrites[output] = [peer.output for peer in context(follow)]
-                # A reporter being rewritten also needs to reassess any of its
-                # third-party reports using the documents already updated.
-                issues = reports_by_output.get(output, issues)
+                if output in rewrites:
+                    before = contents[output]
+                    assert before is not None
+                    original_issues = rewrites[output]
+                    follow = {path for issue in original_issues for path in issue.documents if path != output}
+                    attempted_rewrites[output] = [peer.output for peer in context(follow)]
+                    # A reporter being rewritten also needs to reassess its third-party reports.
+                    issues = reports_by_output.get(output, original_issues)
+                    reasons = describe(issues, attempted_rewrites[output])
+                    rewrite = scoped_rewrites.setdefault(
+                        output, _DesignRewrite(before, reasons, requirements=requirements),
+                    )
+                    if output in reporter_evidence:
+                        # This scoped rewrite is also the reporter's recheck. A subsequent
+                        # unrestricted regeneration could undo it or change protected lines.
+                        rewrite.reasons = "\n\n".join(filter(None, [
+                            reasons, feedback, *reporter_evidence[output], recheck,
+                        ]))
+                    rewrite.scope_response = None
+                    if selection is not None:
+                        # Keep the pair out of each earlier-wave scope selection.
+                        # Reuse these selections across attempts, never the combined prompt.
+                        if not rewrite.reports:
+                            for issue in original_issues:
+                                peers = [path for path in attempted_rewrites[output] if path in issue.documents]
+                                rewrite.reports += ((issue, _DesignRewrite(before, describe([issue], peers))),)
+                        rewrite = replace(rewrite, reports=rewrite.reports + selection.reports)
+                        rewrite.same_wave_context = (
+                            f"{selection.same_wave_context}\nFor separate disagreements with earlier designs, "
+                            "follow the earlier designs identified in the report above."
+                        )
+                        cited_paths = {path for issue in attempt_issues[output] for path in issue.documents}
+                        for path in sorted(cited_paths - follow - {output}):
+                            rewrite.same_wave_context += f"\n\nOriginal peer {path}:\n{contents[path]}"
+                else:
+                    assert selection is not None
+                    issues = attempt_issues[output]
+                    rewrite = selection
                 peers = context({path for issue in issues for path in issue.documents if path != output})
-                reasons = "\n".join(f"- {' and '.join(issue.documents)}: {issue.quote}" for issue in issues)
-                reasons += f"\n\nEarlier design documents to follow: {', '.join(attempted_rewrites[output])}"
-                rewrite = scoped_rewrites.setdefault(output, _DesignRewrite(before, reasons, requirements=requirements))
                 attempt_rewrites[output] = rewrite
                 rewrite.selecting_scope = False
-                rewrite.scope_response = None
                 rewrite.proposal = None
+                diagnostic = f"Latest validation:\n{last_error}"
+                if selection is not None and last_error is original:
+                    diagnostic = None  # The selection already includes the relevant reports.
                 results[output] = generate_artifact(
-                    artifact=by_output[output], drafts=drafts, context=peers, body_max_retries=0,
-                    rewrite=rewrite,
-                    feedback=f"Latest validation:\n{last_error}",
+                    artifact=by_output[output], drafts=rewrite_inputs, context=peers, body_max_retries=0,
+                    rewrite=rewrite, pending_rewrites=pending,
+                    feedback=diagnostic,
                 )
-                after = drafts[output]
-                if after is None or body(before) == body(after):
+
+            def check_changed(output: str) -> None:
+                before, after = contents[output], drafts[output]
+                assert before is not None
+                # Dropping a declaration must not turn its surviving anchor into new prose.
+                anchor_ids = None
+                if same_wave_reports:
+                    anchor_ids = behavior_anchor_ids(before) | behavior_anchor_ids(after or "")
+                old_body = body(before, anchor_ids)
+                new_body = body(after, anchor_ids) if after is not None else ""
+                original_body = without_behavior_contract(old_body).strip()
+                if after is None or original_body == without_behavior_contract(new_body).strip():
                     raise ValueError(f"{output}: reconciliation did not change the document body")
+                rewrite = attempt_rewrites.get(output)
+                if rewrite is None or rewrite.edits is None:
+                    return
+                old, new = _reconciliation_body_lines(old_body), _reconciliation_body_lines(new_body)
+                for issue, selection in rewrite.reports:
+                    assert selection.scope is not None
+                    replace_lines, insert_after = selection.scope
+                    changed = old.copy()
+                    for start, end, new_start, new_end in rewrite.edits:
+                        allowed = start in insert_after if start == end else end in replace_lines
+                        if allowed:
+                            changed[start:end] = new[new_start:new_end]
+                    if "".join(changed).strip() == original_body:
+                        raise ValueError(
+                            f"{output}: reconciliation did not change the document body "
+                            f"for {issue.reporter}: {issue.quote}"
+                        )
+
+            for wave in waves:
+                wave_targets = [output for output in targets if by_output[output].wave == wave]
+                selected: dict[str, _DesignRewrite] = {}
+                paired_originals: dict[str, str | None] = {}
+                for pair, issue in same_wave_reports.get(wave, ()):
+                    key = pair, issue.quote
+                    stage, document = "select edit scope", ", ".join(pair)
+                    evidence = evidence_for(pair, issue, drafts)
+                    if key not in same_wave_selections:
+                        candidates = {}
+                        for output in pair:
+                            before = contents[output]
+                            assert before is not None
+                            candidates[output] = _DesignRewrite(before, "")
+                        try:
+                            same_wave_selections[key] = _select_same_wave_scopes(
+                                tuple(by_output[output] for output in pair), candidates,
+                                evidence, resolved_command, retry_feedback, project_root,
+                            )
+                        except (OSError, ValueError):
+                            for output, candidate in candidates.items():
+                                if output in selected:
+                                    selected[output].reports += ((issue, candidate),)
+                                else:
+                                    attempt_rewrites[output] = candidate
+                            raise
+                    reporter_evidence.setdefault(issue.reporter, []).append(evidence)
+                    paired_originals.update({output: contents[output] for output in pair})
+                    for output, selection in same_wave_selections[key].items():
+                        attempt_issues.setdefault(output, []).append(issue)
+                        rewrite = selected.setdefault(output, _DesignRewrite(selection.before, ""))
+                        # Preserve every report for the audit, but give the writer
+                        # each shared selection and its provisional decision once.
+                        if all(previous is not selection for _, previous in rewrite.reports):
+                            rewrite.same_wave_context = "\n\n".join(filter(None, [
+                                rewrite.same_wave_context, evidence, selection.same_wave_context,
+                            ]))
+                        rewrite.reports += ((issue, selection),)
+                        attempt_rewrites[output] = rewrite
+
+                pending: dict[str, _PendingRewrite] = {}
+                for output in sorted(set(wave_targets) | selected.keys(), key=rank.__getitem__):
+                    if output not in selected:
+                        draft_rewrite(output, drafts)
+                        check_changed(output)
+                    elif not pending:
+                        # Both requests see the original peers. Only after collecting every
+                        # response do we apply and validate edits against the combined drafts.
+                        originals = drafts | paired_originals
+                        for target, selection in sorted(selected.items()):
+                            draft_rewrite(target, originals, selection, pending)
+                        for target, (propose, _) in pending.items():
+                            document = target
+                            drafts[target] = propose()
+                            check_changed(target)
+                        for target, (_, check) in pending.items():
+                            document = target
+                            proposal = drafts[target]
+                            assert proposal is not None
+                            check(proposal, drafts)
 
             # Check rewritten documents first. Only third-party reporters still
             # need regeneration, with the same gate applied to every draft.
             stage, document = "check rewritten documents", None
-            enforce_design_consistency(project_root, config, complete=True, drafts=drafts, allow_missing=True)
+            enforce_design_consistency(
+                project_root, config, complete=True, drafts=drafts, allow_missing=True, required=bool(same_wave_reports),
+            )
             for reporter in reporters:
                 if reporter in rewrites:
                     continue
                 stage, document = "regenerate reporter", reporter
                 peers = {path for issue in reports_by_output[reporter] for path in issue.documents}
+                evidence = "\n\n".join(reporter_evidence.get(reporter, ()))
+                before = contents[reporter]
                 results[reporter] = generate_artifact(
                     artifact=by_output[reporter], drafts=drafts,
-                    context=context(peers), body_max_retries=0,
+                    context=context(peers - {reporter}), body_max_retries=0,
                     feedback="\n\n".join(filter(None, [
                         feedback,
-                        "The cited upstream documents have been rewritten. Check them again. "
-                        "Report any remaining disagreements. Clear reports resolved by the provisional decisions.\n"
-                        + str(last_error),
+                        f"{recheck}\n{last_error}",
+                        evidence,
                     ])),
                 )
                 rewritten = drafts[reporter]
                 assert rewritten is not None
-                validate_operation_flow_update(contents[reporter] or "", rewritten, reporter)
+                validate_operation_flow_update(before or "", rewritten, reporter)
+                if reporter in reporter_evidence:
+                    check_changed(reporter)
             stage, document = "check regenerated documents", None
-            enforce_design_consistency(project_root, config, complete=True, drafts=drafts, allow_missing=not complete)
+            enforce_design_consistency(
+                project_root, config, complete=True, drafts=drafts, allow_missing=not complete,
+                required=bool(same_wave_reports),
+            )
         except (OSError, ValueError) as exc:
-            if stage == "rewrite" and rewrite.selecting_scope:
+            if stage == "rewrite" and document in attempt_rewrites and attempt_rewrites[document].selecting_scope:
                 stage = "select edit scope"
             attempts.append(_ReconciliationAttempt(number, stage, document, str(exc), {
                 output: rewrite.audit_details() for output, rewrite in attempt_rewrites.items()
@@ -1763,6 +2176,12 @@ def _reconcile_upstream_design(
             last_error = exc
             continue
 
+        targets_written = sorted(attempt_issues, key=rank.__getitem__)
+        updates = {output: drafts[output] for output in [*targets_written, *reporters]}
+        if same_wave_reports:
+            updates = {output: draft for output, draft in updates.items()
+                       if draft is not None and draft.encode("utf-8") != snapshots[output]}
+        affected = set(updates)
         # Existing dependents remain in place only after the check above. Their
         # prose may need review beyond the declared cases the checker can compare.
         review = [
@@ -1770,7 +2189,6 @@ def _reconcile_upstream_design(
             and any(_depends_on(artifact.node_id, by_output[path].node_id, dependencies) for path in affected)
             and (project_root / artifact.output).is_file()
         ]
-        updates = {output: drafts[output] for output in [*targets, *reporters]}
         diff = []
         for output, after in updates.items():
             assert after is not None
@@ -1788,12 +2206,16 @@ def _reconcile_upstream_design(
                     fromfile=f"{output} ({label})", tofile=f"{output} (provisional)", n=1, lineterm="",
                 ))
         change = "\n".join(diff)
-        entries = [
-            {"reporter": issue.reporter, "documents": issue.documents, "quote": issue.quote,
-             "rewritten": output, "change": change, "review_dependents": review}
-            for output in targets for issue in rewrites[output]
-        ]
-        _publish_reconciled_design(project_root, paths, snapshots, updates, entries)
+        entries = []
+        for output in targets_written:
+            if output not in updates:
+                continue
+            rewrite = attempt_rewrites[output]
+            reports = (rewrite.audit_reports() if len(rewrite.reports) > 1
+                       else [asdict(issue) for issue in attempt_issues[output]])
+            for report in reports:
+                entries.append(report | {"rewritten": output, "change": change, "review_dependents": review})
+        _publish_reconciled_design(project_root, paths, snapshots, updates, entries, same_wave=bool(same_wave_reports))
         return results[reporters[0]]
     _report_reconciliation_failure(
         project_root, artifacts, original, rewrites=attempted_rewrites, attempts=tuple(attempts),
@@ -1807,6 +2229,8 @@ def _publish_reconciled_design(
     snapshots: dict[str, bytes | None],
     drafts: dict[str, str | None],
     entries: list[dict[str, Any]],
+    *,
+    same_wave: bool = False,
 ) -> None:
     log = resolve_project_path(project_root, DESIGN_RECONCILIATION_LOG)
     if log is None or log in paths.values() or (log.exists() and not log.is_file()):
@@ -1835,16 +2259,37 @@ def _publish_reconciled_design(
         if (log.read_bytes() if log.is_file() else None) != previous_log:
             raise ValueError("Design reconciliation log changed during publication; retry generation")
         pending_log.replace(log)
-    except BaseException:
+    except BaseException as exc:
+        failures = []
         for output in reversed(written):
             previous = snapshots[output]
-            if previous is None:
-                paths[output].unlink(missing_ok=True)
-            else:
-                paths[output].write_bytes(previous)
+            path = paths[output]
+            if same_wave and previous is not None:
+                try:
+                    if path.is_file() and path.read_bytes() == previous:
+                        continue
+                except OSError:
+                    pass  # The file may still be writable. Try the snapshot below.
+            try:
+                if previous is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_bytes(previous)
+            except OSError as error:
+                if not same_wave:
+                    raise
+                failures.append(f"{output}: {error}")
+        details = f"\nCould not restore: {', '.join(failures)}" if failures else ""
+        if same_wave and pending_log is not None:
+            try:
+                pending_log.unlink(missing_ok=True)
+            except OSError as error:
+                details += f"\nCould not remove {pending_log}: {error}"
+        if details:
+            raise OSError(f"{exc}{details}") from exc
         raise
     finally:
-        if pending_log is not None:
+        if not same_wave and pending_log is not None:
             pending_log.unlink(missing_ok=True)
 
 
@@ -2385,7 +2830,15 @@ def _read_operation_flow_contract(
 ) -> tuple[dict[str, Any] | None, re.Match[str] | None]:
     found = None
     fence = None
+    # Documents without a behavior contract do not undergo role validation.
+    # Only actual outer fences can declare a flow there. Keep the existing
+    # strict diagnostics over the full source for role-checked documents.
+    openings = None
+    if strict and not has_behavior_contract(body):
+        openings = {n for n, _, opening in _body_lines(body) if opening}
     for match in re.finditer(r"```(?:yaml|yml)\s*\n(?P<body>.*?)\n```", body, flags=re.IGNORECASE | re.DOTALL):
+        if openings is not None and body.count("\n", 0, match.start()) + 1 not in openings:
+            continue
         yaml_body = match.group("body")
         try:
             loader = StrictDesignLoader if strict else yaml.SafeLoader
@@ -2596,6 +3049,7 @@ def _generate_document_body(
     test_environment_guidance: tuple[str, ...] = (),
     behavior_retry_feedback: Callable[[], str] | None = None,
     *, omit_verification_conditions: bool = False,
+    include_dod_guidance: bool = True,
 ) -> str:
     """Generate one document body with a bounded validation-feedback retry loop.
 
@@ -2622,6 +3076,7 @@ def _generate_document_body(
             strict_operation_flow=required_contract,
             test_environment_guidance=test_environment_guidance,
             omit_verification_conditions=omit_verification_conditions,
+            include_dod_guidance=include_dod_guidance,
         )
         prompt = _inject_project_context(prompt, project_root)
         try:
@@ -2710,6 +3165,7 @@ def _build_generation_prompt(
     strict_operation_flow: bool | None = None,
     test_environment_guidance: tuple[str, ...] = (),
     *, omit_verification_conditions: bool = False,
+    include_dod_guidance: bool = True,
 ) -> str:
     if capabilities is None:
         capabilities = WEB_FALLBACK_CAPABILITIES
@@ -2874,14 +3330,15 @@ def _build_generation_prompt(
         )
 
     if doc_type == "test":
-        lines.extend(
-            _build_test_doc_block(
-                capabilities,
-                node_id=artifact.node_id,
-                output_path=artifact.output,
-                project_language=project_language,
-            )
+        guidance = _build_test_doc_block(
+            capabilities,
+            node_id=artifact.node_id,
+            output_path=artifact.output,
+            project_language=project_language,
         )
+        if not include_dod_guidance:
+            guidance.remove(_DOD_SCENARIO_GUIDANCE)
+        lines.extend(guidance)
     lines.extend(test_environment_guidance)
 
     if doc_type == "operations":
