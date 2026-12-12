@@ -329,9 +329,10 @@ def test_generator_vb_guidance_for_external_evidence(node_id, output, canonical)
     rule = rules[0]
     assert rule.startswith("- Declare a VB for every outcome")
     for phrase in (
-        "tests can observe", "external system", "required environment",
-        "record produced outside", "project's test run", "out of the VB table",
-        "prose", "acceptance or release", "required record", "pass/fail",
+        "the project's tests can observe by running the system", "external system", "required environment",
+        "Cover both obtaining and checking the result regardless of tool or measurement method.",
+        "The sole exception is when the only evidence allowed by the requirements must come from outside the project.",
+        "Keep that condition out of the VB table", "prose", "acceptance or release", "required record", "pass/fail",
     ):
         assert phrase in rule
 

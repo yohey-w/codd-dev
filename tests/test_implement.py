@@ -1284,6 +1284,9 @@ def test_test_generation_prompt_forbids_a_test_that_waits_for_a_persons_record()
     regeneration that carries returned test failures."""
     for prompt in (_test_authoring_prompt(), _test_authoring_prompt("1 failed: tests/test_x.py::test_review")):
         assert "Executed evidence only (a test must not wait for a person)" in prompt
+        assert "You may prepare inputs and expected values." in prompt
+        assert "Fail the test if the specified conditions are not met or the test cannot observe the result in this run." in prompt
+        assert "Use synthetic results only to unit-test the checker." in prompt
         assert "Do NOT write a test that reads a record a person fills in" in prompt
         assert "do not create such a record as an output file" in prompt
         assert "never fill in a person's verdict yourself" in prompt

@@ -4142,7 +4142,7 @@ def _build_implementation_prompt(
         lines.extend(
             [
                 "Verifiable-behavior traceability markers (release-blocking — the implement stage gate fails the build on any gap):",
-                "- The design and its dependency test documents declare verifiable behaviors in a traceability table whose first column is `VB-<id>`. Reconcile EVERY declared VB id against the tests you write: write a real test that PROVES each observable behavior and mark it with `codd: covers vb=<id>`. Use `codd: blocked vb=<id> reason=<short_reason>` to record a behavior no project test run can observe. Never leave a declared VB silently uncovered.",
+                "- The design and its dependencies list `VB-<id>` in the first column of the traceability table. Reconcile EVERY declared VB id against the tests you write. Prove each observable behavior by running the system under the specified conditions and asserting on the observed result. Mark the proving test with `codd: covers vb=<id>`. Use `codd: blocked vb=<id> reason=<short_reason>` only for a behavior no project test run can observe. Never leave a declared VB silently uncovered.",
                 f"- {VB_TEST_EXECUTION_GUIDANCE}",
                 f"- {VB_BLOCKER_SCOPE_GUIDANCE}",
                 "- A `codd: covers vb=<id>` marker is a CLAIM that the test proves that behavior. Only attach it to a test that (a) is actually executed — not `it.skip`/`test.todo`/`describe.skip`/`@pytest.mark.skip`/disabled — and (b) contains at least one assertion that would FAIL if the behavior were broken. A marker on an empty test, a skipped test, or a smoke test with no assertion is a false coverage claim and the authenticity gate will reject it. If no proving test exists, create or extend a real one FIRST, then mark it — do not add the marker to make the gate pass.",
@@ -4171,8 +4171,8 @@ def _build_implementation_prompt(
                 "- Absent such a declaration, do not generate a structural gate at all: assert the system's designed BEHAVIOR, not the shape of its source tree. The project's own toolchain owns its architecture, and a self-authored structural probe only adds a drift axis.",
                 "",
                 "Executed evidence only (a test must not wait for a person):",
-                "- A test's verdict must come only from what the test itself executes and observes in this run. Do NOT write a test that reads a record a person fills in — a review result, an observation log, a sign-off or an approval — and passes or fails on its contents, and do not create such a record as an output file. This run cannot produce a person's verdict, so a suite that waits for one can never pass honestly.",
-                "- When the design asks for a check that only a person can make, automate the part an executed test can observe and assert that part. Leave the human check where the design states it: do not restate it as a test, and never fill in a person's verdict yourself.",
+                "- You may prepare inputs and expected values. Fail the test if the specified conditions are not met or the test cannot observe the result in this run. Use synthetic results only to unit-test the checker.",
+                "- Do NOT write a test that reads a record a person fills in and passes or fails on its contents, and do not create such a record as an output file. Automate and assert what the test can observe. Leave the human check in the design and never fill in a person's verdict yourself.",
                 "- If a DECLARED verifiable behavior can only be confirmed by a person, record it as unverified with the explicit `codd: blocked vb=<id> reason=<short_reason>` marker rather than a test that waits for a person's record. Greenfield reports the ID and reason if it is still blocked at the end.",
                 "",
             ]
