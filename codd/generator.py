@@ -6,6 +6,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from difflib import SequenceMatcher, unified_diff
 from functools import partial
+import heapq
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -932,9 +933,9 @@ def _number_reconciliation_lines(lines: list[str]) -> str:
     return "\n".join(f"{number}: {line}" for number, line in enumerate(lines, 1))
 
 
-def _reconciliation_body_lines(text: str) -> list[str]:
-    """Ignore anchors and declarations without shifting the approved line numbers."""
-    _, source, _, _ = _reconciliation_body(parse_frontmatter(strip_behavior_anchors(text)).body)
+def _reconciliation_body_lines(body: str) -> list[str]:
+    """Blank declarations in the anchor-free body without shifting the approved line numbers."""
+    _, source, _, _ = _reconciliation_body(body)
     lines = source.splitlines(keepends=True)
     for first, last in _contract_blocks(source):
         lines[first:last + 1] = [""] * (last + 1 - first)
@@ -1237,12 +1238,15 @@ def _apply_reconciliation_scope(
         required[number - 1] = required[number] + (number not in replace_lines)
     # A state counts consumed original and proposal lines. An insertion stays
     # at the same original gap, while a deletion emits zero proposal lines.
-    pending = [(0, 0)]
+    pending = [(0, 0, (0, 0))]
+    costs = {(0, 0): (0, 0)}
     parents: dict[tuple[int, int], tuple[int, int] | None] = {(0, 0): None}
     goal = (old_count, new_count)
     progress = (0, 0, 0)
     while pending:
-        current = pending.pop()
+        unmatched, changes, current = pending.pop() if edits is None else heapq.heappop(pending)
+        if edits is not None and costs[current] != (unmatched, changes):
+            continue
         if current == goal:
             break
         i, j = current
@@ -1253,15 +1257,27 @@ def _apply_reconciliation_scope(
         editable = i + 1 in replace_lines
         candidates = []
         if i < old_count and editable:
-            candidates.append((i + 1, j))
+            candidates.append(((i + 1, j), 1))
         if j < new_count and i in insert_after:
-            candidates.append((i, j + 1))
+            candidates.append(((i, j + 1), 1))
         if i < old_count and j < new_count and (editable or old[i] == new[j]):
-            candidates.append((i + 1, j + 1))
-        for candidate in candidates:
-            if candidate not in parents:
-                parents[candidate] = current
-                pending.append(candidate)
+            candidates.append(((i + 1, j + 1), 0 if old[i] == new[j] else 2))
+        for candidate, skipped in candidates:
+            if edits is None:
+                # Keep the original first legal alignment for a single scope.
+                if candidate in parents:
+                    continue
+                pending.append((0, 0, candidate))
+            else:
+                # With multiple reports, minimize unmatched lines on both sides
+                # (old + new - 2 * matches), then prefer one replacement over a
+                # deletion and insertion. A shift alone must not count as edits.
+                cost = unmatched + skipped, changes + (skipped != 0)
+                if candidate in costs and costs[candidate] <= cost:
+                    continue
+                costs[candidate] = cost
+                heapq.heappush(pending, (*cost, candidate))
+            parents[candidate] = current
     else:
         i, _, j = progress
         raise _reconciliation_scope_error(output, old[i:], new[j:], scope, original_offset=i, proposal_offset=j)
@@ -1471,9 +1487,14 @@ def _generate_one_artifact(
     omit_verification_conditions = _omit_verification_conditions(project_root, config, artifact.output)
     # Cited peers use their planned paths even if a pre-existing file shadows
     # their node id. Additional context does not change the rendered dependencies.
+    dependency_drafts = drafts
+    if require_consistency and drafts:
+        # Path(peer.output) normalizes "." and repeated separators. Keep the
+        # original plan keys for consistency checks, publishing and the audit.
+        dependency_drafts = {Path(output).as_posix(): text for output, text in drafts.items()}
     dependency_documents = _load_dependency_documents(
         project_root, artifact.depends_on + [{"id": peer.node_id} for peer in context],
-        document_node_paths | {peer.node_id: Path(peer.output) for peer in context}, drafts=drafts,
+        document_node_paths | {peer.node_id: Path(peer.output) for peer in context}, drafts=dependency_drafts,
     )
     environment_guidance: tuple[str, ...] = ()
     root = project_root.resolve()
@@ -1854,8 +1875,10 @@ def _reconcile_upstream_design(
     except (OSError, ValueError) as exc:
         return skip(f"Could not read requirement documents: {exc}")
 
-    def body(text: str) -> str:
-        return without_behavior_contract(parse_frontmatter(strip_behavior_anchors(text)).body).strip()
+    def body(text: str, anchor_ids: set[str] | None) -> str:
+        prose = parse_frontmatter(strip_behavior_anchors(text, anchor_ids)).body
+        # Regeneration normalizes line endings even when no prose changed.
+        return prose.replace("\r\n", "\n").replace("\r", "\n") if anchor_ids is not None else prose
 
     def context(outputs: set[str]) -> tuple[WaveArtifact, ...]:
         return tuple(by_output[output] for output in sorted(outputs, key=rank.__getitem__))
@@ -1871,8 +1894,7 @@ def _reconcile_upstream_design(
     resolved_command = _resolve_ai_command(config, ai_command, command_name="generate") if same_wave_reports else ""
     if same_wave_reports:
         generate_artifact = partial(generate_artifact, require_consistency=True)
-    # The wave and report index distinguish even identical quotes on the same pair.
-    same_wave_selections: dict[tuple[int, int], dict[str, _DesignRewrite]] = {}
+    same_wave_selections: dict[tuple[tuple[str, ...], str], dict[str, _DesignRewrite]] = {}
     recheck = (
         "The cited upstream documents have been rewritten. Check them again. "
         "Report any remaining disagreements. Clear reports resolved by the provisional decisions."
@@ -1974,18 +1996,24 @@ def _reconcile_upstream_design(
             def check_changed(output: str) -> None:
                 before, after = contents[output], drafts[output]
                 assert before is not None
-                original_body = body(before)
-                if after is None or original_body == body(after):
+                # Dropping a declaration must not turn its surviving anchor into new prose.
+                anchor_ids = None
+                if same_wave_reports:
+                    anchor_ids = behavior_anchor_ids(before) | behavior_anchor_ids(after or "")
+                old_body = body(before, anchor_ids)
+                new_body = body(after, anchor_ids) if after is not None else ""
+                original_body = without_behavior_contract(old_body).strip()
+                if after is None or original_body == without_behavior_contract(new_body).strip():
                     raise ValueError(f"{output}: reconciliation did not change the document body")
-                edits = attempt_rewrites[output].edits
-                if edits is None:
+                rewrite = attempt_rewrites.get(output)
+                if rewrite is None or rewrite.edits is None:
                     return
-                old, new = _reconciliation_body_lines(before), _reconciliation_body_lines(after)
-                for issue, selection in attempt_rewrites[output].reports:
+                old, new = _reconciliation_body_lines(old_body), _reconciliation_body_lines(new_body)
+                for issue, selection in rewrite.reports:
                     assert selection.scope is not None
                     replace_lines, insert_after = selection.scope
                     changed = old.copy()
-                    for start, end, new_start, new_end in edits:
+                    for start, end, new_start, new_end in rewrite.edits:
                         allowed = start in insert_after if start == end else end in replace_lines
                         if allowed:
                             changed[start:end] = new[new_start:new_end]
@@ -1999,8 +2027,8 @@ def _reconcile_upstream_design(
                 wave_targets = [output for output in targets if by_output[output].wave == wave]
                 selected: dict[str, _DesignRewrite] = {}
                 paired_originals: dict[str, str | None] = {}
-                for index, (pair, issue) in enumerate(same_wave_reports.get(wave, ())):
-                    key = wave, index
+                for pair, issue in same_wave_reports.get(wave, ()):
+                    key = pair, issue.quote
                     stage, document = "select edit scope", ", ".join(pair)
                     evidence = evidence_for(pair, issue, drafts)
                     if key not in same_wave_selections:
@@ -2026,10 +2054,13 @@ def _reconcile_upstream_design(
                     for output, selection in same_wave_selections[key].items():
                         attempt_issues.setdefault(output, []).append(issue)
                         rewrite = selected.setdefault(output, _DesignRewrite(selection.before, ""))
+                        # Preserve every report for the audit, but give the writer
+                        # each shared selection and its provisional decision once.
+                        if all(previous is not selection for _, previous in rewrite.reports):
+                            rewrite.same_wave_context = "\n\n".join(filter(None, [
+                                rewrite.same_wave_context, evidence, selection.same_wave_context,
+                            ]))
                         rewrite.reports += ((issue, selection),)
-                        rewrite.same_wave_context = "\n\n".join(filter(None, [
-                            rewrite.same_wave_context, evidence, selection.same_wave_context,
-                        ]))
                         attempt_rewrites[output] = rewrite
 
                 pending: dict[str, _PendingRewrite] = {}
@@ -2078,6 +2109,8 @@ def _reconcile_upstream_design(
                 rewritten = drafts[reporter]
                 assert rewritten is not None
                 validate_operation_flow_update(before or "", rewritten, reporter)
+                if reporter in reporter_evidence:
+                    check_changed(reporter)
             stage, document = "check regenerated documents", None
             enforce_design_consistency(
                 project_root, config, complete=True, drafts=drafts, allow_missing=not complete,
@@ -2131,7 +2164,7 @@ def _reconcile_upstream_design(
                        else [asdict(issue) for issue in attempt_issues[output]])
             for report in reports:
                 entries.append(report | {"rewritten": output, "change": change, "review_dependents": review})
-        _publish_reconciled_design(project_root, paths, snapshots, updates, entries)
+        _publish_reconciled_design(project_root, paths, snapshots, updates, entries, same_wave=bool(same_wave_reports))
         return results[reporters[0]]
     _report_reconciliation_failure(
         project_root, artifacts, original, rewrites=attempted_rewrites, attempts=tuple(attempts),
@@ -2145,6 +2178,8 @@ def _publish_reconciled_design(
     snapshots: dict[str, bytes | None],
     drafts: dict[str, str | None],
     entries: list[dict[str, Any]],
+    *,
+    same_wave: bool = False,
 ) -> None:
     log = resolve_project_path(project_root, DESIGN_RECONCILIATION_LOG)
     if log is None or log in paths.values() or (log.exists() and not log.is_file()):
@@ -2178,20 +2213,32 @@ def _publish_reconciled_design(
         for output in reversed(written):
             previous = snapshots[output]
             path = paths[output]
+            if same_wave and previous is not None:
+                try:
+                    if path.is_file() and path.read_bytes() == previous:
+                        continue
+                except OSError:
+                    pass  # The file may still be writable. Try the snapshot below.
             try:
-                if (path.read_bytes() if path.is_file() else None) == previous:
-                    continue
                 if previous is None:
                     path.unlink(missing_ok=True)
                 else:
                     path.write_bytes(previous)
             except OSError as error:
+                if not same_wave:
+                    raise
                 failures.append(f"{output}: {error}")
-        if failures:
-            raise OSError(f"{exc}\nCould not restore: {', '.join(failures)}") from exc
+        details = f"\nCould not restore: {', '.join(failures)}" if failures else ""
+        if same_wave and pending_log is not None:
+            try:
+                pending_log.unlink(missing_ok=True)
+            except OSError as error:
+                details += f"\nCould not remove {pending_log}: {error}"
+        if details:
+            raise OSError(f"{exc}{details}") from exc
         raise
     finally:
-        if pending_log is not None:
+        if not same_wave and pending_log is not None:
             pending_log.unlink(missing_ok=True)
 
 

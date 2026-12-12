@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -124,15 +125,22 @@ def _forbid_publication(monkeypatch, root):
         pytest.fail("attempted to publish unresolved drafts")
 
     original_open = io.open
+    original_replace = os.replace
 
     def watch(file, mode="r", *args, **kwargs):
         if set(mode) & set("wax+") and isinstance(file, (str, Path)) and Path(file).is_relative_to(root / "docs"):
             pytest.fail(f"opened {file} for writing during validation")
         return original_open(file, mode, *args, **kwargs)
 
+    def watch_replace(src, dst, *args, **kwargs):
+        if Path(dst).absolute().is_relative_to(root / "docs"):
+            pytest.fail(f"replaced {dst} during validation")
+        return original_replace(src, dst, *args, **kwargs)
+
     monkeypatch.setattr(generator, "_publish_reconciled_design", publish)
     monkeypatch.setattr("builtins.open", watch)
     monkeypatch.setattr(io, "open", watch)
+    monkeypatch.setattr(os, "replace", watch_replace)
 
 
 @pytest.mark.parametrize("entry", ["generate", "saved", "force"])
@@ -151,6 +159,11 @@ def test_only_missing_choice_is_rewritten(tmp_path, monkeypatch, entry, reverse,
     def select(prompt):
         assert "Use the requirements and common upstream designs as authority." in prompt
         assert "The order of the drafts and the order of the report give neither draft authority" in prompt
+        # Pin the entire request, including any instructions after the authority clause.
+        assert hashlib.sha256(prompt.encode()).hexdigest() == (
+            "e22022e3b2e52594fa8c2b9b61685a5644fda1a1543e3acf708cc84f1cd89b43" if reverse_report else
+            "a1a4ac3e07ef2715e5226687567cd12c3a69cad0799c590019911cfc60c70370"
+        )
         requirements = prompt.split("Requirement documents:\n")[1].split("Common upstream designs:")[0]
         value = requirements.split(" or ")[1].split(".")[0]
         return {
@@ -163,9 +176,10 @@ def test_only_missing_choice_is_rewritten(tmp_path, monkeypatch, entry, reverse,
     published = []
     publish = generator._publish_reconciled_design
 
-    def record(root, paths, snapshots, drafts, entries):
+    def record(root, paths, snapshots, drafts, entries, **kwargs):
+        assert all(draft.encode("utf-8") != snapshots[output] for output, draft in drafts.items())
         published.extend(drafts)
-        return publish(root, paths, snapshots, drafts, entries)
+        return publish(root, paths, snapshots, drafts, entries, **kwargs)
 
     monkeypatch.setattr(generator, "_publish_reconciled_design", record)
     if entry == "saved":
@@ -613,3 +627,252 @@ def test_each_report_needs_its_own_body_edit_and_audit(tmp_path, monkeypatch, pe
     assert {item["quote"]: item["scope_response"]["text"] for item in reports} == responses
     for item in reports:
         assert item["reporter"] == (REPORTER if item["quote"] == DISPUTE else SECOND)
+
+
+@pytest.mark.parametrize("saved", [True, False])
+@pytest.mark.parametrize("fault", ["same_wave", "other_wave", "restore", "cleanup"])
+def test_rollback_after_audit_failure(tmp_path, monkeypatch, saved, fault):
+    _project(tmp_path)
+    report = REPORT if fault != "other_wave" else _reports(
+        {"documents": [UPSTREAM, CHOICES], "quote": DISPUTE},
+        {"documents": [UPSTREAM, ROWS], "quote": "The predicates disagree."},
+    )
+    if saved:
+        _write(tmp_path, REPORTER, report)
+    rows = tmp_path / ROWS
+    choices = tmp_path / CHOICES
+    original = {path: path.read_bytes() for path in (choices, rows)}
+    log = _write(tmp_path, generator.DESIGN_RECONCILIATION_LOG, "{}\n")
+    proposals = {
+        CHOICES: _body(FIXED, "choices"),
+        ROWS: _body(CORRECT + " Other rows are hidden.", "rows", case=_owner_case("rows")),
+    }
+    replies = iter([RESOLVED] if saved else [report, RESOLVED])
+
+    def fake(command, prompt):
+        if prompt.startswith("Select reconciliation edit locations in "):
+            return json.dumps(LINE)
+        if prompt.startswith("Select reconciliation edit locations"):
+            return json.dumps({"edits": dict.fromkeys(proposals, LINE), "provisional_decision": ""})
+        for path, proposal in proposals.items():
+            if prompt.startswith(f"Reconcile the Markdown document at {path}."):
+                return proposal
+        assert "Node ID: test:review" in prompt
+        return next(replies)
+
+    read, write, unlink = Path.read_bytes, Path.write_bytes, Path.unlink
+    temp, restored = [], []
+
+    def fail_replace(path, target):
+        assert target == log and all(read(p) != original[p] for p in original)
+        temp.append(path)
+        raise PermissionError("audit replace failed")
+
+    def read_during_rollback(path):
+        if temp and path == rows and fault != "cleanup":
+            raise PermissionError("rows not readable")
+        return read(path)
+
+    def restore(path, data):
+        if temp and path in original:
+            assert data == original[path]
+            restored.append(path)
+            if path == rows and fault in ("restore", "cleanup"):
+                raise PermissionError("rows not writable")
+        return write(path, data)
+
+    def cleanup(path, *args, **kwargs):
+        if path in temp and fault == "cleanup":
+            raise PermissionError("audit cleanup failed")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(generator, "_invoke_ai_command", fake)
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    monkeypatch.setattr(Path, "read_bytes", read_during_rollback)
+    monkeypatch.setattr(Path, "write_bytes", restore)
+    monkeypatch.setattr(Path, "unlink", cleanup)
+    with pytest.raises(OSError, match="audit replace failed") as error:
+        if saved:
+            generator.reconcile_generated_design(tmp_path)
+        else:
+            generator.generate_wave(tmp_path, 4)
+    assert restored == [rows, choices]
+    assert read(choices) == original[choices] and read(log) == b"{}\n"
+    assert (tmp_path / REPORTER).exists() == saved
+    if saved:
+        assert (tmp_path / REPORTER).read_text() == report
+    if fault in ("restore", "cleanup"):
+        assert f"Could not restore: {ROWS}: rows not writable" in str(error.value)
+        assert read(rows) != original[rows]
+    else:
+        assert read(rows) == original[rows] and str(error.value) == "audit replace failed"
+    assert temp[0].exists() == ("audit cleanup failed" in str(error.value)) == (fault == "cleanup")
+
+
+@pytest.mark.parametrize("saved", [True, False])
+@pytest.mark.parametrize("role", ["case", "self", "reporter", "legacy", "crlf"])
+def test_declarations_alone_do_not_change_body(tmp_path, monkeypatch, saved, role):
+    _project(tmp_path)
+    report = REPORT
+    if role == "self":
+        extra = {"documents": [REPORTER, UPSTREAM], "quote": "Preserve the sort order."}
+        report = report.replace('"unresolved": [', f'"unresolved": [{json.dumps(extra)}, ')
+    elif role == "legacy":
+        report = _reports({"documents": [CHOICES, ROWS], "quote": DISPUTE})
+    elif role == "crlf":
+        report = report.replace("\n", "\r\n")
+    if saved:
+        _write(tmp_path, REPORTER, report)
+    declaration = {"replace_lines": [10], "insert_after": []}
+    edits = {ROWS: declaration} if role == "case" else {CHOICES: LINE}
+    cleared = _body(DISPUTE) if role == "legacy" else _body('<a id="b-report"></a>' + DISPUTE)
+    replies = iter(([report] if not saved else []) + [RESOLVED if role == "case" else cleared] * 2)
+
+    def fake(command, prompt):
+        if prompt.startswith(f"Select reconciliation edit locations in {REPORTER}."):
+            return json.dumps(declaration)
+        if prompt.startswith("Select reconciliation edit locations"):
+            return json.dumps({"edits": edits, "provisional_decision": ""})
+        if prompt.startswith(f"Reconcile the Markdown document at {ROWS}."):
+            return _body('<a id="b-example"></a>' + CORRECT, "rows")
+        if prompt.startswith(f"Reconcile the Markdown document at {CHOICES}."):
+            return _body(FIXED, "choices")
+        assert "Node ID: test:review" in prompt
+        return next(replies)
+
+    monkeypatch.setattr(generator, "_invoke_ai_command", fake)
+    _forbid_publication(monkeypatch, tmp_path)
+    with pytest.raises(DesignConsistencyError, match="failed after 2 attempts"):
+        if saved:
+            generator.reconcile_generated_design(tmp_path)
+        else:
+            generator.generate_wave(tmp_path, 4)
+    attempts = json.loads((tmp_path / generator.DESIGN_RECONCILIATION_FAILURE_LOG).read_text())["attempts"]
+    target = ROWS if role == "case" else REPORTER
+    assert all(f"{target}: reconciliation did not change the document body" in a["reason"] for a in attempts)
+
+
+@pytest.mark.parametrize("second", [REPORTER, SECOND])
+@pytest.mark.parametrize("reverse", [True, False])
+def test_identical_reports_share_selection_and_decision(tmp_path, monkeypatch, second, reverse):
+    _project(tmp_path)
+    first = {"documents": [CHOICES, ROWS], "quote": DISPUTE}
+    other = first | {"documents": [ROWS, CHOICES]} if reverse else first
+    if second == SECOND:
+        config = load_project_config(tmp_path)
+        config["wave_config"]["4"].append({"node_id": "test:second", "output": SECOND, "title": "Second"})
+        _write(tmp_path, "codd/codd.yaml", yaml.safe_dump(config))
+        _write(tmp_path, SECOND, _reports(other))
+        _write(tmp_path, REPORTER, _reports(first))
+    else:
+        _write(tmp_path, REPORTER, _reports(first, other))
+    decisions = iter(["Show the list.", "Show the detail."])
+    selected, rewrites = [], []
+
+    def fake(command, prompt):
+        if prompt.startswith("Select reconciliation edit locations"):
+            selected.append(prompt)
+            return json.dumps({"edits": {CHOICES: LINE, ROWS: LINE}, "provisional_decision": next(decisions)})
+        if prompt.startswith("Reconcile the Markdown document"):
+            rewrites.append(prompt)
+            if prompt.startswith(f"Reconcile the Markdown document at {CHOICES}."):
+                return _body(FIXED, "choices")
+            return _body(CORRECT + " Other rows are hidden.", "rows", case=_owner_case("rows"))
+        return RESOLVED
+
+    monkeypatch.setattr(generator, "_invoke_ai_command", fake)
+    generator.reconcile_generated_design(tmp_path)
+    assert len(selected) == 1 and len(rewrites) == 2
+    assert all(p.count("Show the list.") == 1 and "Show the detail." not in p for p in rewrites)
+    log = (tmp_path / generator.DESIGN_RECONCILIATION_LOG).read_text()
+    entries = [json.loads(line) for line in log.splitlines()]
+    for path in (CHOICES, ROWS):
+        reports = [entry for entry in entries if entry["rewritten"] == path]
+        assert [entry["reporter"] for entry in reports] == [REPORTER, second]
+        assert [entry["documents"] for entry in reports] == [first["documents"], other["documents"]]
+        assert reports[0]["scope_response"] == reports[1]["scope_response"]
+
+
+@pytest.mark.parametrize("saved", [True, False])
+@pytest.mark.parametrize("edit", ["delete", "adjacent", "nested", "insert", "both"])
+def test_shifted_lines_do_not_resolve_another_report(tmp_path, monkeypatch, saved, edit):
+    _project(tmp_path)
+    other = "The sort order disagrees."
+    report = _reports(*({"documents": [CHOICES, ROWS], "quote": quote} for quote in (DISPUTE, other)))
+    if saved:
+        _write(tmp_path, REPORTER, report)
+    original = _body(MISSING, "choices").replace('<a id=', 'Remove this.\nKeep this.\n<a id=')
+    _write(tmp_path, CHOICES, HEADER + original)
+    proposal = original.replace("Remove this.\n", "")
+    first, second = [5, 6], [6, 7]
+    if edit == "adjacent":
+        first = [5]
+    elif edit == "nested":
+        first, second = [5, 6, 7], [6]
+    elif edit == "insert":
+        proposal = original.replace("Remove this.", "Extra line.\nRemove this.")
+    elif edit == "both":
+        proposal = proposal.replace(MISSING, FIXED)
+
+    def select(prompt):
+        lines, position = (first, 4) if DISPUTE in prompt else (second, 7)
+        return {CHOICES: {"replace_lines": lines, "insert_after": [position] if edit == "insert" else []}}
+
+    calls = _fake_ai(monkeypatch, select, {CHOICES: proposal}, reports=[RESOLVED] if saved else [report, RESOLVED])
+
+    def run():
+        if saved:
+            generator.reconcile_generated_design(tmp_path)
+        else:
+            generator.generate_wave(tmp_path, 4)
+
+    if edit == "both":
+        run()
+        assert (tmp_path / CHOICES).read_text() == HEADER + proposal
+        return
+    _forbid_publication(monkeypatch, tmp_path)
+    with pytest.raises(DesignConsistencyError, match="failed after 2 attempts"):
+        run()
+    assert [name for name, _ in calls][-4:] == ["select", "select", CHOICES, CHOICES]
+    assert f"did not change the document body for {REPORTER}: {other}" in calls[-1][1]
+    assert (tmp_path / CHOICES).read_text() == HEADER + original
+
+
+@pytest.mark.parametrize("saved", [True, False])
+@pytest.mark.parametrize("path", ["./" + CHOICES, CHOICES.replace("/", "//")])
+@pytest.mark.parametrize("self_report", [True, False])
+def test_reporter_receives_current_draft_for_equivalent_path(tmp_path, monkeypatch, saved, path, self_report):
+    _project(tmp_path)
+    config = load_project_config(tmp_path)
+    config["wave_config"]["3"][0]["output"] = path
+    _write(tmp_path, "codd/codd.yaml", yaml.safe_dump(config))
+    issues = [{"documents": [path, ROWS], "quote": DISPUTE}]
+    if self_report:
+        issues.append({"documents": [REPORTER, UPSTREAM], "quote": "The setting is not remembered."})
+    report = _reports(*issues)
+    if saved:
+        _write(tmp_path, REPORTER, report)
+    reviews = []
+
+    def fake(command, prompt):
+        if prompt.startswith(f"Select reconciliation edit locations in {REPORTER}."):
+            return json.dumps({"replace_lines": [5, 10], "insert_after": []})
+        if prompt.startswith("Select reconciliation edit locations"):
+            return json.dumps({"edits": {path: LINE}, "provisional_decision": ""})
+        if prompt.startswith(f"Reconcile the Markdown document at {path}."):
+            return _body(FIXED, "choices")
+        assert "Node ID: test:review" in prompt
+        if "Check them again." not in prompt:
+            assert not saved
+            return report
+        reviews.append(prompt)
+        return RESOLVED if FIXED in prompt and MISSING not in prompt else report
+
+    monkeypatch.setattr(generator, "_invoke_ai_command", fake)
+    if saved:
+        generator.reconcile_generated_design(tmp_path)
+    else:
+        generator.generate_wave(tmp_path, 4)
+    [review] = reviews
+    assert FIXED in review and MISSING not in review and CORRECT in review
+    assert (tmp_path / CHOICES).read_text() == HEADER + _body(FIXED, "choices")
