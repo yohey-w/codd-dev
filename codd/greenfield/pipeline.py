@@ -1651,19 +1651,20 @@ class GreenfieldPipeline:
 
         issues = validate_vb_registry_completeness(project_root, config, strict=True)
         errors = [issue for issue in issues if issue.severity == "error"]
+        target = next((issue.source_doc for issue in errors if issue.obligation_id), _CANONICAL_VB_OUTPUT_PATH)
         attempt = 0
         while allow_repair and errors and attempt < max_attempts:
             attempt += 1
-            feedback = self._build_vb_registry_repair_feedback(project_root, config, errors)
+            feedback = self._build_vb_registry_repair_feedback(project_root, config, errors, target=target)
             self.echo(
                 f"[greenfield] generate VB-registry gate: {len(errors)} issue(s); "
-                f"re-generating {_CANONICAL_VB_OUTPUT_PATH} with repair feedback "
+                f"re-generating {target} with repair feedback "
                 f"(attempt {attempt}/{max_attempts})"
             )
             try:
                 generator_module.regenerate_artifact(
                     project_root,
-                    output_path=_CANONICAL_VB_OUTPUT_PATH,
+                    output_path=target,
                     feedback=feedback,
                     ai_command=self.ai_command,
                     **({"environment_language": self.language} if self.language is not None else {}),
@@ -1673,7 +1674,7 @@ class GreenfieldPipeline:
                 # failed — cannot repair. Fail honestly with the original gap.
                 raise StageError(
                     f"generate VB-registry gate: canonical registry repair could not run "
-                    f"({exc}); the canonical VB document ({_CANONICAL_VB_OUTPUT_PATH}) must "
+                    f"({exc}); the canonical VB document ({target}) must "
                     "declare every verifiable behavior as a first-column VB-* row."
                 ) from exc
             issues = validate_vb_registry_completeness(project_root, config, strict=True)
@@ -1683,7 +1684,7 @@ class GreenfieldPipeline:
             detail = "\n".join(f"  - {issue.message}" for issue in errors)
             raise StageError(
                 "generate VB-registry gate FAILED: the generated canonical verifiable-behavior "
-                f"registry ({_CANONICAL_VB_OUTPUT_PATH}) is still incomplete after "
+                f"registry ({target}) is still incomplete after "
                 f"{attempt} repair attempt(s):\n{detail}\n"
                 "Declare every real verifiable behavior exactly once as a first-column VB-* row "
                 "in the canonical doc so coverage/authenticity can certify the system."
@@ -1695,7 +1696,7 @@ class GreenfieldPipeline:
             )
 
     def _build_vb_registry_repair_feedback(
-        self, project_root: Path, config: dict[str, Any], errors: list[Any]
+        self, project_root: Path, config: dict[str, Any], errors: list[Any], *, target: str | None = None,
     ) -> str:
         """Repair feedback for the canonical-doc-scoped regeneration.
 
@@ -1715,6 +1716,7 @@ class GreenfieldPipeline:
             parse_vb_table,
         )
 
+        target = target or _CANONICAL_VB_OUTPUT_PATH
         # Scan the WHOLE test-doc tree (not just test_coverage.docs) so the
         # candidate-reference list mirrors what validate_vb_registry_completeness
         # saw (an AC doc that references VB ids is not in test_coverage.docs).
@@ -1743,7 +1745,7 @@ class GreenfieldPipeline:
             "The generated verifiable-behavior (VB) registry is incomplete.",
             "",
             "Canonical registry:",
-            f"- {_CANONICAL_VB_OUTPUT_PATH} declares {canonical_count} canonical VB-* row(s).",
+            f"- {target} declares {canonical_count} canonical VB-* row(s).",
         ]
         if candidates:
             lines.append("")
@@ -1751,11 +1753,15 @@ class GreenfieldPipeline:
             for vb_id in sorted(candidates):
                 docs = ", ".join(sorted(candidates[vb_id]))
                 lines.append(f"- {vb_id} (referenced in {docs})")
+        obligations = [issue.message for issue in errors if issue.obligation_id]
+        if obligations:
+            lines.extend(["", "Design obligation references in VB scenario cells:"])
+            lines.extend(f"- {message}" for message in obligations)
         lines.extend(
             [
                 "",
                 "Repair rules:",
-                f"- Rewrite ONLY {_CANONICAL_VB_OUTPUT_PATH}.",
+                f"- Rewrite ONLY {target}.",
                 "- Declare every real verifiable behavior exactly once as a first-column VB-* row.",
                 "- Use a referenced id only when it corresponds to a real behavior derived from "
                 "the requirements/design; fix a reference elsewhere only if its id is genuinely wrong.",
@@ -5401,6 +5407,7 @@ def _drive_vb_authenticity_rework(
     """
     from codd.vb_marker_authenticity import build_authenticity_report
     from codd.verifiable_behavior_audit import (
+        _blocked_dod_obligations,
         _normalize_vb_id,
         build_vb_coverage_audit,
         collect_declared_vb_ids,
@@ -5418,17 +5425,22 @@ def _drive_vb_authenticity_rework(
             project_root, config=config, profile=authenticity_profile, strict_observability=True
         )
 
-    def _uncovered():
-        return build_vb_coverage_audit(project_root, config=config).uncovered_rows
+    def _coverage_gaps():
+        report = build_vb_coverage_audit(project_root, config=config)
+        # Replacing the last covering marker with a blocker can clear an
+        # authenticity finding while losing coverage of a design obligation.
+        return report.uncovered_rows, _blocked_dod_obligations(project_root, config, report)
 
     baseline_ids = _declared_ids()
     auth = _authenticity()
-    uncovered = _uncovered()
-    prev_count = len(auth.violations) + len(uncovered)
+    uncovered, incomplete = _coverage_gaps()
+    prev_count = len(auth.violations) + len(uncovered) + len(incomplete)
 
     for round_no in range(1, max_rounds + 1):
         contract = render_vb_contract(collect_declared_vb_ids(project_root, config=config))
         feedback = _build_authenticity_rework_feedback(auth.violations, uncovered, contract=contract)
+        for obligation, vb_ids in incomplete.items():
+            feedback += f"\nDesign obligation `{obligation}` still needs coverage by one of {', '.join(vb_ids)}."
         echo(
             f"Test coverage gate: marker-authenticity gate found {len(auth.violations)} "
             "non-credible marker(s); re-running TEST tasks with findings + VB contract "
@@ -5459,15 +5471,15 @@ def _drive_vb_authenticity_rework(
             )
 
         auth = _authenticity()
-        uncovered = _uncovered()
-        if auth.passed and not uncovered:
+        uncovered, incomplete = _coverage_gaps()
+        if auth.passed and not uncovered and not incomplete:
             echo(
                 f"Test coverage gate: marker authenticity OK after {round_no} rework round(s) "
                 f"({len(auth.degraded_paths)} file(s) stage-1-only)."
             )
             return
 
-        new_count = len(auth.violations) + len(uncovered)
+        new_count = len(auth.violations) + len(uncovered) + len(incomplete)
         if new_count >= prev_count:
             echo(
                 f"Test coverage gate: authenticity findings did not shrink "
@@ -5480,14 +5492,18 @@ def _drive_vb_authenticity_rework(
     # Budget exhausted / aborted / rerun stalled — fail-closed on remaining findings.
     for violation in auth.violations:
         echo(violation.message)
+    for obligation, vb_ids in incomplete.items():
+        echo(f"Design obligation `{obligation}` is incomplete after rework. Blocked: {', '.join(vb_ids)}.")
     if auth.violations:
         raise StageError(_authenticity_failure_message(auth.violations))
     # Authenticity passed but coverage regressed during a rework round.
-    raise StageError(
-        "verifiable-behavior coverage gate failed for the implement stage: "
+    detail = (
         f"{len(uncovered)} declared verifiable behavior(s) became uncovered during "
         "authenticity rework (a fix removed a covering marker without replacing it)."
     )
+    if incomplete:
+        detail = f"design obligations still blocked after authenticity rework: {', '.join(incomplete)}."
+    raise StageError(f"verifiable-behavior coverage gate failed for the implement stage: {detail}")
 
 
 def _enforce_stage_coverage_gate(

@@ -17,11 +17,13 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
-from codd.frontmatter import codd_block, design_reader_text, read_frontmatter
+from codd.design_consistency import _operation_flow_owner_paths, is_behavior_owner_document
+from codd.e2e_extractor import _configured_doc_files
+from codd.frontmatter import codd_block, design_reader_text, frontmatter_or_yaml_payload, read_frontmatter
 from codd.operational_e2e_audit import (
     _BLOCKER_MARKER_RE,
     _COVER_MARKER_RE,
@@ -33,6 +35,7 @@ from codd.operational_e2e_audit import (
     _resolve_vb_scan_dirs,
 )
 from codd.path_safety import require_project_path, resolve_project_path
+from codd.requirements_meta import operation_flow_operations
 
 VB_AUDIT_CONTRACT_VERSION = "verifiable-behavior-audit/v1"
 VB_BLOCKER_SCOPE_GUIDANCE = (
@@ -59,6 +62,10 @@ _DEFAULT_VB_DOC_DIR = "docs/test"
 # the first and lets its greedy trailing-details group swallow the rest, so the
 # VB audit re-scans the matched span with this token regex to recover every id.
 _VB_TOKEN_RE = re.compile(r"vb\s*=\s*(?P<vb>[A-Za-z0-9_.:-]+)", re.IGNORECASE)
+
+# Only a labeled reference in a scenario cell identifies a design obligation.
+# Scenario names, operation ids and prose in the description are independent.
+_DOD_REF_RE = re.compile(r"(?<![\w.-])obligation\s*=\s*`?([^\s`|,;<>、，；)）\]]+)", re.IGNORECASE)
 
 # A ``VB-*`` token appearing anywhere in free text / a non-first table cell — a
 # REFERENCE to a canonical id, not a declaration. Anchored by id-boundary
@@ -241,13 +248,16 @@ class VBRegistryIssue:
       first-column ``VB-*`` rows.
     * ``unresolved_reference`` — a ``VB-*`` id referenced in a non-canonical
       doc's later columns is not declared in the canonical doc.
+    * ``missing_dod_reference`` / ``unknown_dod_reference`` — an explicit design
+      obligation has no canonical VB row, or a row references an unknown id.
     """
 
-    kind: str  # "missing_canonical_doc" | "empty_canonical_registry" | "unresolved_reference"
+    kind: str
     severity: str  # "error" | "warning"
     vb_id: str = ""
     source_doc: str = ""
     message: str = ""
+    obligation_id: str = ""
 
 
 # Range-shorthand atomicity: a VB id must name exactly ONE behavior. A
@@ -428,6 +438,7 @@ class VerifiableBehavior:
     description: str
     source_doc: str
     declared_scenarios: str = ""
+    obligation_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -578,6 +589,78 @@ def parse_vb_references(markdown_text: str, *, source_doc: str = "") -> list[VBR
     return refs
 
 
+def _explicit_dod_ids(obligations: Any) -> Iterator[str]:
+    """Use only explicit ids, never slugs derived from free-form descriptions."""
+    raw_ids: Iterable[Any]
+    if isinstance(obligations, dict):
+        # The keyed form maps each explicit id to its text.
+        raw_ids = obligations.keys()
+    elif isinstance(obligations, list):
+        raw_ids = (item.get("id") for item in obligations if isinstance(item, dict))
+    else:
+        return
+    for raw_id in raw_ids:
+        if isinstance(raw_id, str) and raw_id.strip():
+            yield raw_id.strip()
+        elif type(raw_id) is int:
+            yield str(raw_id)
+
+
+def _design_dod_ids(project_root: Path, config: dict[str, Any]) -> dict[str, str]:
+    """Map explicit obligation ids to their owners, without deriving ids or E2E defaults."""
+    owners = _operation_flow_owner_paths(config)
+    if not owners:
+        # Older projects do not assign operation_flow ownership in the wave plan.
+        owners = {
+            doc for path in _configured_doc_files(project_root, config)
+            if is_behavior_owner_document(doc := _rel_path(path, project_root))
+        }
+    ids: dict[str, str] = {}
+    for doc in sorted(owners):
+        path = resolve_project_path(project_root, doc)
+        if path is None:
+            continue
+        try:
+            payload = frontmatter_or_yaml_payload(path, design_flow=True) or {}
+        except ValueError:
+            # Invalid YAML scalars (e.g. impossible dates) can also raise
+            # ValueError. Treat them like other unreadable frontmatter.
+            continue
+        for mapping in (payload, codd_block(payload) or {}):
+            for operation in operation_flow_operations(mapping.get("operation_flow")):
+                for obligation_id in _explicit_dod_ids(operation.get("dod_obligations")):
+                    ids.setdefault(obligation_id, doc)
+    return ids
+
+
+def _canonical_vb_rows(
+    by_doc: dict[str, list[VerifiableBehavior]],
+) -> tuple[str | None, list[VerifiableBehavior]]:
+    return next(
+        ((doc, rows) for doc, rows in by_doc.items() if is_canonical_vb_doc(output_path=doc)),
+        (None, []),
+    )
+
+
+def _linked_dod_ids(project_root: Path, config: dict[str, Any]) -> dict[str, set[str]]:
+    """Resolve links before VB deduplication or a coverage doc pin can hide them."""
+    docs = [
+        path for path in discover_vb_documents(project_root, config=_config_without_doc_pin(config))
+        if is_canonical_vb_doc(output_path=path.as_posix())
+    ]
+    if not docs:
+        return {}
+    _, rows = _canonical_vb_rows(parse_vb_tables_by_doc(project_root, docs=docs))
+    links: dict[str, set[str]] = {}
+    for row in rows:
+        if refs := _DOD_REF_RE.findall(row.declared_scenarios):
+            links.setdefault(_normalize_vb_id(row.vb_id), set()).update(refs)
+    if not links:
+        return {}
+    ids = _design_dod_ids(project_root, config).keys()
+    return {key: known for key, refs in links.items() if (known := refs & ids)}
+
+
 def validate_vb_registry_completeness(
     project_root: Path | str,
     config: dict[str, Any] | None = None,
@@ -597,6 +680,8 @@ def validate_vb_registry_completeness(
     * ``unresolved_reference`` (error when ``strict``, else warning) — a ``VB-*``
       referenced in a non-canonical doc's later columns is not declared in the
       canonical doc.
+    * Explicit design obligation ids and the canonical VB scenario references
+      must resolve in both directions.
 
     Reuses :func:`parse_vb_tables_by_doc` (declarations per doc) and
     :func:`parse_vb_references` (references per doc), and the module's canonical-
@@ -623,8 +708,7 @@ def validate_vb_registry_completeness(
     # Resolve the canonical doc among the discovered docs (path-based, since at
     # audit time only paths on disk are known). The declared-id universe is read
     # ONLY from that canonical doc — references never contribute declarations.
-    canonical_docs = [doc for doc in behaviors_by_doc if is_canonical_vb_doc(output_path=doc)]
-    canonical_doc = canonical_docs[0] if canonical_docs else None
+    canonical_doc, canonical_rows = _canonical_vb_rows(behaviors_by_doc)
 
     issues: list[VBRegistryIssue] = []
 
@@ -642,16 +726,9 @@ def validate_vb_registry_completeness(
                 ),
             )
         )
-        # Without a canonical doc there is no declared universe to resolve
-        # references against; reporting per-reference "unresolved" on top of the
-        # missing-doc error would be noise. The missing-doc error is the signal.
-        return issues
 
-    declared_ids = {
-        _normalize_vb_id(behavior.vb_id) for behavior in behaviors_by_doc.get(canonical_doc, [])
-    }
-
-    if not declared_ids:
+    declared_ids = {_normalize_vb_id(behavior.vb_id) for behavior in canonical_rows}
+    if canonical_doc and not declared_ids:
         issues.append(
             VBRegistryIssue(
                 kind="empty_canonical_registry",
@@ -666,6 +743,41 @@ def validate_vb_registry_completeness(
                 ),
             )
         )
+
+    obligations = _design_dod_ids(project_root, config)
+    if obligations:
+        referenced: set[str] = set()
+        for row in canonical_rows:
+            refs = set(_DOD_REF_RE.findall(row.declared_scenarios))
+            referenced.update(refs)
+            for unknown in sorted(refs - obligations.keys()):
+                issues.append(VBRegistryIssue(
+                    kind="unknown_dod_reference",
+                    severity="error" if strict else "warning",
+                    obligation_id=unknown,
+                    vb_id=row.vb_id,
+                    source_doc=row.source_doc,
+                    message=(
+                        f"Row `{row.vb_id}` in `{canonical_doc}` references unknown design obligation "
+                        f"`{unknown}`. Correct or remove `obligation={unknown}` in its scenario cell."
+                    ),
+                ))
+        for missing in sorted(obligations.keys() - referenced):
+            issues.append(VBRegistryIssue(
+                kind="missing_dod_reference",
+                severity="error" if strict else "warning",
+                obligation_id=missing,
+                source_doc=canonical_doc or _CANONICAL_VB_OUTPUT_PATH,
+                message=(
+                    f"Design obligation `{missing}` in `{obligations[missing]}` has no VB row. "
+                    f"Include `obligation={missing}` in the scenario cell of each row that verifies it."
+                ),
+            ))
+
+    if canonical_doc is None:
+        # Without a canonical doc there is no declared VB universe against
+        # which to resolve other documents' references.
+        return issues
 
     # Unresolved references: a VB-* referenced in a NON-canonical doc's later
     # columns that the canonical registry does not declare. (References inside the
@@ -823,19 +935,22 @@ def collect_declared_vb_ids(
 ) -> list[VerifiableBehavior]:
     """Public projection of the declared verifiable-behavior universe.
 
-    Returns the SAME deduplicated ``VerifiableBehavior`` list
-    (``vb_id`` + ``description`` + ``source_doc``) that
-    :func:`build_vb_coverage_audit` reconciles against markers and that the
-    marker-authenticity gate's stage-1 orphan check builds its declared-id set
-    from. This is a behavior-invariant re-exposure of that single truth source
-    (it simply delegates to :func:`load_verifiable_behaviors`) so the
-    implement-prompt contract projection (:func:`render_vb_contract`) reads the
-    EXACT set the deterministic gates enforce — the prompt-side "closed id
-    list" can never drift from the gate-side declared set, because both come
-    from here. Empty when the project declares no VB table.
+    Use the same deduplicated rows as the coverage and authenticity gates.
+    Only project references that resolve to ids declared by a design owner.
     """
 
-    return load_verifiable_behaviors(project_root, config=config, docs=docs)
+    project_root = Path(project_root).resolve()
+    rows = load_verifiable_behaviors(project_root, config=config, docs=docs)
+    if not rows:
+        return rows
+    if config is None:
+        config = _load_optional_config(project_root)
+    links = _linked_dod_ids(project_root, config)
+    return [
+        replace(row, obligation_ids=tuple(sorted(refs)))
+        if (refs := links.get(_normalize_vb_id(row.vb_id))) else row
+        for row in rows
+    ]
 
 
 def render_vb_contract(
@@ -888,13 +1003,22 @@ def render_vb_contract(
         "is the design's concern, resolved in the VB registry, never in test "
         "code). The valid ids are:",
     ]
+    has_obligations = False
     for behavior in behaviors:
         vb_id = behavior.vb_id.strip()
         description = (behavior.description or "").strip()
         source = (behavior.source_doc or "").strip()
         suffix = f" (declared in {source})" if source else ""
         detail = f" — {description}" if description else ""
+        if behavior.obligation_ids:
+            has_obligations = True
+            detail += f" (design obligations: {', '.join(behavior.obligation_ids)})"
         lines.append(f"   - {vb_id}{detail}{suffix}")
+    if has_obligations:
+        lines.append(
+            "Each design obligation needs at least one covered VB among the rows that reference it. "
+            "A blocked VB leaves the obligation incomplete unless another such VB is covered."
+        )
     lines.extend(
         [
             "",
@@ -1334,6 +1458,31 @@ def format_gap_feedback(rows: Sequence[VBAuditRow]) -> str:
     return "\n".join(lines)
 
 
+def _blocked_dod_obligations(
+    project_root: Path, config: dict[str, Any], report: VBAuditReport, *, design_node: str | None = None,
+) -> dict[str, list[str]]:
+    """A covered VB anywhere satisfies its obligation, even for a module-scoped run."""
+    blocked = [row for row in report.rows if row.coverage_status == "blocked"]
+    # A doc pin may exclude a canonical row. Its blocked marker is still
+    # evidence of a blocker, while an orphan covers marker cannot prove it.
+    orphan_blockers = {marker.vb_id for marker in report.orphan_vb_markers if marker.marker_kind == "blocked"}
+    if not blocked and not orphan_blockers:
+        return {}
+    links = _linked_dod_ids(project_root, config)
+    if not links:
+        return {}
+    covered = {
+        ref for row in report.rows if row.coverage_status == "covered"
+        for ref in links.get(_normalize_vb_id(row.vb_id), ())
+    }
+    scoped = scope_uncovered_rows(blocked, project_root=project_root, design_node=design_node)
+    by_id: dict[str, list[str]] = {}
+    for vb_id in [row.vb_id for row in scoped] + sorted(orphan_blockers):
+        for ref in sorted(links.get(_normalize_vb_id(vb_id), set()) - covered):
+            by_id.setdefault(ref, []).append(vb_id)
+    return by_id
+
+
 def run_implement_coverage_gate(
     project_root: Path | str,
     *,
@@ -1348,8 +1497,8 @@ def run_implement_coverage_gate(
     """Audit VB coverage after an implement run; retry with feedback, then gate.
 
     Returns ``True`` when the gate passes (or does not apply) and ``False``
-    when uncovered VBs remain after the bounded retries. Projects without any
-    VB table are unaffected: the gate announces that and passes.
+    when uncovered VBs remain after the bounded retries or an explicit design
+    obligation is left with only blocked evidence.
     """
 
     project_root = Path(project_root).resolve()
@@ -1362,6 +1511,7 @@ def run_implement_coverage_gate(
 
     emit_error = echo_error or echo
     report = build_vb_coverage_audit(project_root, config=config)
+    incomplete = _blocked_dod_obligations(project_root, config, report, design_node=design_node)
     if not report.rows:
         if require_vb_table(config) and _project_has_something_to_certify(project_root, config):
             emit_error(
@@ -1377,8 +1527,9 @@ def run_implement_coverage_gate(
                 "its criteria some other way."
             )
             return False
-        echo("Test coverage gate: no VB table found in test documents — nothing to audit.")
-        return True
+        if not incomplete:
+            echo("Test coverage gate: no VB table found in test documents — nothing to audit.")
+            return True
 
     # Scoped to THIS call's own design node (when it declares module(s)): a
     # design-node-targeted implement retry must only be judged, and fed
@@ -1399,6 +1550,7 @@ def run_implement_coverage_gate(
         rerun(format_gap_feedback(relevant))
         report = build_vb_coverage_audit(project_root, config=config)
         relevant = scope_uncovered_rows(report.uncovered_rows, project_root=project_root, design_node=design_node)
+        incomplete = _blocked_dod_obligations(project_root, config, report, design_node=design_node)
 
     for orphan in report.orphan_vb_markers:
         emit_error(orphan.message)
@@ -1413,11 +1565,17 @@ def run_implement_coverage_gate(
                     f"  {row.vb_id} — covers: {', '.join(row.matched_tests)}; "
                     f"blocked: {', '.join(row.blocker_evidence)}. {row.suggested_next_action}"
                 )
-    if relevant:
-        emit_error(
-            f"Test coverage gate FAILED: {len(relevant)} of {report.summary['vb_count']} "
-            "verifiable behavior(s) have no `codd: covers vb=` marker:"
-        )
+    if relevant or incomplete:
+        for obligation, vb_ids in incomplete.items():
+            emit_error(
+                f"Test coverage gate FAILED: design obligation `{obligation}` is incomplete. "
+                f"No referencing VB is covered. Blocked: {', '.join(vb_ids)}."
+            )
+        if relevant:
+            emit_error(
+                f"Test coverage gate FAILED: {len(relevant)} of {report.summary['vb_count']} "
+                "verifiable behavior(s) have no `codd: covers vb=` marker:"
+            )
         for row in relevant:
             description = f" — {row.description}" if row.description else ""
             emit_error(f"  ✗ {row.vb_id}{description} ({row.source_doc})")
