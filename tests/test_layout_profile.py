@@ -603,11 +603,12 @@ class TestExcludedSurfaces:
         assert set(result.created) == set(profile.harness_owned_scaffold_paths())
 
     def test_without_exclusion_main_present_and_created(self, tmp_path):
-        # CONTROL (unchanged legacy path): no exclusion ⇒ __main__ owned by BOTH
-        # authorities AND scaffolded — exclusion is strictly opt-in.
+        # CONTROL: no exclusion ⇒ __main__ is scaffolded and stays in the scaffold
+        # authority, but a task may declare it and author its contents, so it is
+        # not in the dropped-output authority — exclusion is strictly opt-in.
         profile, config = self._profile(excluded=False)
         assert self._MAIN in profile.harness_owned_scaffold_paths()
-        assert self._MAIN in harness_owned_output_paths(config)
+        assert self._MAIN not in harness_owned_output_paths(config)
         result = scaffold_layout(tmp_path, profile)
         assert (tmp_path / self._MAIN).is_file()
         assert self._MAIN in result.created

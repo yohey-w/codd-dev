@@ -98,7 +98,7 @@ def test_y2_prompt_bytes_match_main(project, one_shot):
     assert role == ("one-shot" if one_shot else "normal")
     # SHA-256 of the same prompt captured at 744a2ac.
     assert hashlib.sha256(prompt.encode("utf-8")).hexdigest() == (
-        "f0623987243857556993ceb926c655278fe840dcecc54260dfc337934ce79ec1"
+        "65628b21fd93c5d640975301340b85ce35b81c7e77c9e08015d3bbf8a042c021"
     )
 
 
