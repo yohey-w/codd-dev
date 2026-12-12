@@ -32,6 +32,7 @@ from codd.design_consistency import (
     CONTRACT_GUIDANCE,
     DesignConsistencyError,
     DesignDisagreement,
+    _body_lines,
     _contract_blocks,
     _depends_on,
     StrictDesignLoader,
@@ -399,10 +400,11 @@ def _resolve_layout_placement_contract(
 # structurally impossible (the implementer can only mark one id per behavior).
 _DOD_SCENARIO_GUIDANCE = (
     "- For every stable `id` the owning design explicitly declares in `operation_flow` under `dod_obligations`, "
-    "include a standalone `obligation=<id>` in the scenario cell (third column or later) of each VB row that "
-    "verifies it. Use the exact id (e.g. `obligation=step.1`). Double-quote ids with spaces or special "
-    "characters (e.g. `obligation=\"two words\"`) and escape table pipes as `\\|`. "
-    "Separate references with spaces. Reference every id at least once. Multiple ids may share a cell, and "
+    "write a standalone `obligation=<id>` in the scenario cell (third column or later) of each VB row that "
+    "verifies it. Use plain text or backticks, outside URLs, link destinations, HTML tags and comments. "
+    "Use exact, case-sensitive ids. Double-quote ids with spaces or special characters (e.g. `obligation=\"two words\"`) "
+    "and escape table pipes as `\\|`. Separate labels with whitespace, <br>, commas (including 、), colons "
+    "or parentheses. A comma list like `obligation=a, b` references both ids. Each id must appear at least once and "
     "multiple VB rows may reference the same id. Do not copy the obligation text."
 )
 _TEST_DOC_CANONICAL_VB_HEAD = [
@@ -1279,6 +1281,7 @@ def _generate_one_artifact(
     environment_language: str | None,
     layout_placement: str = "",
     feedback: str | None,
+    vb_registry_repair: bool = False,
     drafts: dict[str, str | None] | None = None,
     context: tuple[WaveArtifact, ...] = (),
     rewrite: _DesignRewrite | None = None,
@@ -1321,7 +1324,7 @@ def _generate_one_artifact(
     if is_canonical_vb_doc(artifact.node_id, artifact.output):
         obligations = _design_dod_ids(project_root, config)
         include_dod_guidance = bool(obligations)
-        if feedback and obligations:
+        if vb_registry_repair and feedback and obligations:
             # Regeneration replaces the entire registry. Supply definitions for
             # owners absent from its actual inputs without changing dependencies.
             supplied = {document.path for document in dependency_documents}
@@ -1456,6 +1459,7 @@ def regenerate_artifact(
     feedback: str | None = None,
     ai_command: str | None = None,
     environment_language: str | None = None,
+    vb_registry_repair: bool = False,
 ) -> GenerationResult:
     """Regenerate a SINGLE wave artifact in place, scoped to one document.
 
@@ -1499,7 +1503,7 @@ def regenerate_artifact(
     generate_artifact = _artifact_generator(
         project_root, config, artifacts, ai_command, environment_language=environment_language,
     )
-    return generate_artifact(artifact=matched[0], feedback=feedback)
+    return generate_artifact(artifact=matched[0], feedback=feedback, vb_registry_repair=vb_registry_repair)
 
 
 def reconcile_generated_design(
@@ -2392,7 +2396,15 @@ def _read_operation_flow_contract(
 ) -> tuple[dict[str, Any] | None, re.Match[str] | None]:
     found = None
     fence = None
+    # Documents without a behavior contract do not undergo role validation.
+    # Only actual outer fences can declare a flow there. Keep the existing
+    # strict diagnostics over the full source for role-checked documents.
+    openings = None
+    if strict and not has_behavior_contract(body):
+        openings = {n for n, _, opening in _body_lines(body) if opening}
     for match in re.finditer(r"```(?:yaml|yml)\s*\n(?P<body>.*?)\n```", body, flags=re.IGNORECASE | re.DOTALL):
+        if openings is not None and body.count("\n", 0, match.start()) + 1 not in openings:
+            continue
         yaml_body = match.group("body")
         try:
             loader = StrictDesignLoader if strict else yaml.SafeLoader

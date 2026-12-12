@@ -90,7 +90,8 @@ class RederivationOutcome:
     #: that verify (not from an oracle / implement-gate rejection, which never ran
     #: verify). The caller may reuse it when that verify left the tree unchanged.
     verify_result: Any = None
-    implement_gate_failed: bool = False
+    # Transient driver state, not part of the serialized outcome.
+    implement_gate_failed = False
 
     @property
     def ran(self) -> bool:
@@ -629,12 +630,13 @@ def run_test_rederivation(
         gate()
     except Exception as exc:  # noqa: BLE001 — a failed implement-side gate is RED, not a crash.
         echo(f"[greenfield] test re-derivation: regenerated test failed the implement-side gate ({exc}).")
-        return RederivationOutcome(
+        rejected = RederivationOutcome(
             STATUS_RED, trigger=trigger, rederived_paths=eligible_paths,
             rederived_tasks=eligible_task_ids, skipped_paths=skipped,
             reason=f"regenerated test failed implement-side gate: {exc}",
-            implement_gate_failed=True,
         )
+        rejected.implement_gate_failed = True
+        return rejected
 
     # GREEN is decided ONLY by a fresh verify.
     result = verify()
@@ -769,6 +771,14 @@ def _configured_test_dirs(config: Mapping[str, Any] | None) -> list[str]:
     return ["tests/"]
 
 
+def _obligation_coverage_enabled(config: Mapping[str, Any]) -> bool:
+    from codd.verifiable_behavior_audit import coverage_gate_enabled
+
+    options = config.get("greenfield")
+    enabled = options.get("coverage_gate") if isinstance(options, Mapping) else None
+    return (enabled is None or bool(enabled)) and coverage_gate_enabled(config)
+
+
 def _default_implement_gate(
     project_root: Path, config: Mapping[str, Any] | None, echo: Callable[[str], None]
 ) -> Callable[[], None]:
@@ -785,13 +795,12 @@ def _default_implement_gate(
             from codd.verifiable_behavior_audit import (
                 _blocked_dod_obligations,
                 build_vb_coverage_audit,
-                coverage_gate_enabled,
             )
             from codd.vb_marker_authenticity import build_authenticity_report
         except Exception:  # noqa: BLE001 — no VB machinery ⇒ nothing to gate.
             return
         report = build_vb_coverage_audit(project_root, config=cfg)
-        if coverage_gate_enabled(cfg) and (incomplete := _blocked_dod_obligations(project_root, cfg, report)):
+        if _obligation_coverage_enabled(cfg) and (incomplete := _blocked_dod_obligations(project_root, cfg, report)):
             raise _ImplementGateError(f"design obligations still blocked after re-derivation: {', '.join(incomplete)}.")
         uncovered = report.uncovered_rows
         if uncovered:

@@ -1667,6 +1667,7 @@ class GreenfieldPipeline:
                     output_path=target,
                     feedback=feedback,
                     ai_command=self.ai_command,
+                    **({"vb_registry_repair": True} if any(issue.obligation_id for issue in errors) else {}),
                     **({"environment_language": self.language} if self.language is not None else {}),
                 )
             except (FileNotFoundError, ValueError) as exc:
@@ -1711,9 +1712,9 @@ class GreenfieldPipeline:
             _config_without_doc_pin,
             _iter_doc_texts,
             _normalize_vb_id,
+            _vb_table_rows,
             is_canonical_vb_doc,
             parse_vb_references,
-            parse_vb_table,
         )
 
         target = target or _CANONICAL_VB_OUTPUT_PATH
@@ -1722,13 +1723,17 @@ class GreenfieldPipeline:
         # saw (an AC doc that references VB ids is not in test_coverage.docs).
         doc_texts = _iter_doc_texts(project_root, config=_config_without_doc_pin(config))
         canonical_count = 0
+        obligations = [issue.message for issue in errors if issue.obligation_id]
+        previous_rows = []
         declared: set[str] = set()
         for doc, text in doc_texts:
             if not is_canonical_vb_doc(output_path=doc):
                 continue
-            rows = parse_vb_table(text, source_doc=doc)
-            canonical_count += len(rows)
-            declared.update(_normalize_vb_id(row.vb_id) for row in rows)
+            for vb_id, raw, _ in _vb_table_rows(text):
+                canonical_count += 1
+                declared.add(_normalize_vb_id(vb_id))
+                if obligations and doc == target:
+                    previous_rows.append(f"|{raw}|")
 
         # Collect unresolved references (id -> the docs that reference it) as the
         # CANDIDATE list only — never auto-inserted into the canonical table.
@@ -1753,10 +1758,12 @@ class GreenfieldPipeline:
             for vb_id in sorted(candidates):
                 docs = ", ".join(sorted(candidates[vb_id]))
                 lines.append(f"- {vb_id} (referenced in {docs})")
-        obligations = [issue.message for issue in errors if issue.obligation_id]
         if obligations:
             lines.extend(["", "Design obligation references in VB scenario cells:"])
             lines.extend(f"- {message}" for message in obligations)
+            if previous_rows:
+                lines.extend(["", "Preserve these existing VB ids, behaviors and scenarios when fixing references:"])
+                lines.extend(previous_rows)
         lines.extend(
             [
                 "",
@@ -3638,6 +3645,7 @@ class GreenfieldPipeline:
             record.pop("verification_warnings", None)
             runner = partial(
                 _default_verify_runner,
+                coverage_gate=options.get("coverage_gate"),
                 record_flake=lambda message: record.setdefault("verification_warnings", []).append(message),
             )
         detail = str(
@@ -5845,6 +5853,7 @@ def _default_verify_runner(
     max_repair_attempts: int,
     echo: Callable[[str], None],
     record_flake: Callable[[str], None] | None = None,
+    coverage_gate: bool | None = None,
 ) -> str:
     """``codd verify --auto-repair --max-attempts N --repair-mode automatic``."""
 
@@ -5913,6 +5922,11 @@ def _default_verify_runner(
         # RED, a BOUNDED FIXPOINT loop re-enters re-derivation while follow-up repair
         # keeps surfacing FRESH blocked tests for DISTINCT tasks (the per-task budget
         # bounds it → no oscillation) before the honest terminal.
+        # The resolved run option (including CLI overrides) takes precedence.
+        if coverage_gate is not None:
+            section = config.get("greenfield")
+            options = dict(section) if isinstance(section, Mapping) else {}
+            config = {**config, "greenfield": {**options, "coverage_gate": coverage_gate}}
         rederived = _drive_test_rederivation(
             project_root, outcome, config, ai_command, echo,
             run_repair=_run_repair, verification=verification,
@@ -5959,6 +5973,7 @@ def _drive_test_rederivation(
     from codd.greenfield.test_rederivation import (
         STATUS_GREEN,
         _default_implement_gate,
+        _obligation_coverage_enabled,
         blocked_test_paths,
         rederivation_enabled,
         run_test_rederivation,
@@ -6112,11 +6127,11 @@ def _drive_test_rederivation(
 
         any_ran = True
         if rederived.verify_result is None:
-            from codd.verifiable_behavior_audit import _design_dod_ids, coverage_gate_enabled
+            from codd.verifiable_behavior_audit import _design_dod_ids
 
             # An oracle rejection can return before the implement gate runs.
             # Verify alone cannot certify an obligation-bearing suite in either case.
-            if coverage_gate_enabled(config) and _design_dod_ids(project_root, config):
+            if _obligation_coverage_enabled(config) and _design_dod_ids(project_root, config):
                 if rederived.implement_gate_failed:
                     raise StageError(rederived.reason)
                 try:

@@ -80,6 +80,7 @@ def test_only_canonical_prompt_requests_dod_references():
     rule = next(line for line in prompt("test:test-strategy", STRATEGY).splitlines() if "obligation=<id>" in line)
     assert "dod_obligations" in rule and "scenario" in rule and "multiple VB rows" in rule
     assert 'obligation="two words"' in rule and "standalone" in rule and r"\|" in rule
+    assert "obligation=a, b" in rule and "plain text" in rule and "<br>" in rule
     assert "obligation=<id>" not in prompt("test:acceptance", "docs/test/acceptance.md")
 
 
@@ -155,6 +156,8 @@ wave_config:
     assert issue.message in prompt and f"Rewrite ONLY {STRATEGY}" in prompt
     assert "Preserve the sign." in prompt
     feedback = prompt.split("--- REVIEW FEEDBACK", 1)[1]
+    assert "| VB-01 | obligation=sum.sign | S1 obligation=sum.ok |" in feedback
+    assert "| VB-02 | Example |" not in feedback
     if "design:compute" in dependencies:
         assert "Preserve the sign." not in feedback
     else:
@@ -162,6 +165,35 @@ wave_config:
         assert f"--- BEGIN DEPENDENCY {OWNER}" not in prompt
     assert (project / OWNER).read_text() == DESIGN
     assert validate_vb_registry_completeness(project) == []
+
+
+def test_normal_feedback_does_not_add_dod_definitions(tmp_path, monkeypatch):
+    _write(tmp_path / OWNER, DESIGN)
+    _write(tmp_path / "codd/codd.yaml", f"""\
+project: {{name: calc, language: python}}
+wave_config:
+  1:
+  - node_id: design:compute
+    output: {OWNER}
+    title: Compute
+  2:
+  - node_id: test:test-strategy
+    output: {STRATEGY}
+    title: Test Strategy
+""")
+    calls = []
+
+    def generate(command, prompt):
+        calls.append(prompt)
+        return "# Test Strategy\n\n## Traceability\n\n" + ROWS + (
+            "\n```codd-test-environment\nversion: 1\npackages: []\nassets: []\n```\n"
+        )
+
+    monkeypatch.setattr(generator, "_invoke_ai_command", generate)
+    generator.generate_wave(tmp_path, 2, ai_command="fake", feedback="Prefer short sentences.")
+    [prompt] = calls
+    assert "Prefer short sentences." in prompt and "obligation=<id>" in prompt
+    assert "Preserve the sign." not in prompt
 
 
 def test_repair_targets_the_audited_strategy(tmp_path, monkeypatch):
@@ -306,6 +338,29 @@ def test_rederivation_keeps_blocked_dod_failure(project, monkeypatch, driver):
     assert (project / path).read_text() == BLOCKED + COVERED
 
 
+@pytest.mark.parametrize("section", [{"greenfield": {"coverage_gate": False}}, {"test_coverage": {"gate": False}}])
+def test_rederivation_respects_coverage_opt_out(project, monkeypatch, section):
+    path = "tests/test_calc.py"
+    _write(project / "calc.py", "def add(a, b):\n    return a + b\n")
+    _write(project / STRATEGY, ROWS.replace("obligation=sum.ok obligation=sum.sign", "obligation=sum.sign"))
+    _write(project / path, "# @generated-by: codd implement\n" + COVERED)
+    task = pipeline.ImplementTaskRef("calc", "design:compute", (path,), expected_outputs=(path,))
+    monkeypatch.setattr(pipeline, "_default_task_lister", lambda root: [task])
+    monkeypatch.setattr(implementer, "implement_tasks", lambda *a, **kw: _write(project / path, BLOCKED + COVERED))
+    monkeypatch.setattr(implement_oracle, "run_implement_oracle_gate", lambda *a, **kw: SimpleNamespace(passed=True))
+    detail = pipeline._drive_test_rederivation(
+        project, SimpleNamespace(blocked_test_paths=[path]), section, None, lambda msg: None,
+        verification=SimpleNamespace(verify=lambda: SimpleNamespace(passed=True, executed_anything=True)),
+        run_repair=lambda seed: pytest.fail("unexpected repair"),
+    )
+    assert "tasks: calc" in detail
+    assert (project / path).read_text() == BLOCKED + COVERED
+    # The pre-existing uncovered-row check is unconditional, even with the opt-out.
+    _write(project / path, COVERED)
+    with pytest.raises(RuntimeError, match="uncovered"):
+        test_rederivation._default_implement_gate(project, section, lambda msg: None)()
+
+
 @pytest.mark.parametrize("row", [
     r"Left \| obligation=sum.ok | S2",
     "URL | https://example.invalid/?obligation=sum.ok",
@@ -313,6 +368,16 @@ def test_rederivation_keeps_blocked_dod_failure(project, monkeypatch, driver):
     'Not standalone | obligation="sum.ok"suffix',
     "Comment | S2 <!-- obligation=sum.ok -->",
     "Comment <!-- | obligation=sum.ok --> | S2",
+    "Link | [S2](/search?q=1,obligation=sum.ok)",
+    'Link | [S2](/q(a) "example obligation=sum.ok only")',
+    'HTML | <span title="example obligation=sum.ok only">S2</span>',
+    'HTML | <span title="a > b | obligation=sum.ok here">S2</span>',
+    "HTML | It's <span title='example obligation=sum.ok here'>S2</span>",
+    "Link | [S2](/search(1) 'title ) obligation=sum.ok here')",
+    "Link | Don't [follow](/search(1) 'title ) obligation=sum.ok here')",
+    "URL | /search?q=1,obligation=sum.ok",
+    "URL | data:,obligation=sum.ok",
+    "URL | `GET /items?filter=a,obligation=sum.ok`",
 ])
 def test_only_independent_scenario_references_count(project, row):
     second = f"| VB-02 | {row} | obligation=sum.sign |\n"
@@ -323,6 +388,90 @@ def test_only_independent_scenario_references_count(project, row):
     passed = run_implement_coverage_gate(project, design_node=None, output_paths=["tests/"])
     assert ([issue.obligation_id for issue in issues], passed) == (["sum.ok"], False)
     assert collect_declared_vb_ids(project)[1].obligation_ids == ("sum.sign",)
+
+
+@pytest.mark.parametrize("row", [
+    "| VB-01 | Add | S1 obligation=sum.ok | <!-- note -->",
+    "<!-- note --> | VB-01 | Add | S1 obligation=sum.ok |",
+    "| VB-01 <!-- note --> | Add | S1 obligation=sum.ok |",
+])
+def test_rejected_vb_row_cannot_reference_obligations(project, row):
+    _write(project / STRATEGY, row + "\n| VB-02 | Subtract | S2 obligation=sum.sign |\n")
+    assert [r.vb_id for r in collect_declared_vb_ids(project)] == ["VB-02"]
+    [issue] = validate_vb_registry_completeness(project)
+    assert issue.kind == "missing_dod_reference" and issue.obligation_id == "sum.ok"
+
+
+def test_commented_scenario_provides_no_coverage(project):
+    _write(project / STRATEGY, (
+        "| VB-01 | Add | S1 obligation=sum.ok obligation=sum.sign |\n"
+        "<!--\n| VB-02 | Other | S2 obligation=sum.ok obligation=sum.sign |\n-->\n"
+    ))
+    _write(project / "tests/test_calc.py", BLOCKED + COVERED)
+    assert collect_declared_vb_ids(project)[1].obligation_ids == ()
+    assert not run_implement_coverage_gate(project, design_node=None, output_paths=["tests/"])
+
+
+def test_only_link_destinations_are_opaque(project):
+    row = "| VB-01 | Add | [S1](/a) (obligation=sum.ok) [S2](/b) obligation=sum.sign |\n"
+    _write(project / STRATEGY, row)
+    assert validate_vb_registry_completeness(project) == []
+    _write(project / STRATEGY, row.replace("(obligation=sum.ok)", "obligation=sum.ok:extra"))
+    issues = validate_vb_registry_completeness(project)
+    assert {(i.kind, i.obligation_id) for i in issues} == {
+        ("missing_dod_reference", "sum.ok"), ("unknown_dod_reference", "sum.ok:extra"),
+    }
+    _write(project / OWNER, DESIGN.replace("sum.sign", '"a](/b)"'))
+    _write(project / STRATEGY, row.replace("obligation=sum.sign", 'obligation="a](/b)"'))
+    assert collect_declared_vb_ids(project)[0].obligation_ids == ("a](/b)", "sum.ok")
+    assert validate_vb_registry_completeness(project) == []
+
+
+@pytest.mark.parametrize("prose", ["Use `<!--` to start an HTML comment.", r"Use \<!-- to start a comment."])
+def test_comment_syntax_in_prose_keeps_real_flow(project, prose):
+    _check_body_obligations(project, DESIGN.split("```yaml")[0] + prose + "\n", planned=True)
+
+
+@pytest.mark.parametrize("header", [
+    "", "---\ncodd:\n  node_id: design:compute\n---\n",
+    "---\ncodd:\n  type: design\n  operation_flow: null\n---\n",
+    "---\noperation_flow: {operations: [{id: stale}]}\ncodd: {type: design}\n---\n",
+    "---\noperation_flow: {operations: [{id: stale, dod_obligations: {old: Old}}]}\ncodd: {type: design}\n---\n",
+])
+def test_legacy_owner_matches_design_consistency(project, header):
+    _check_body_obligations(project, header, planned="stale" in header)
+
+
+def _check_body_obligations(project, prefix, planned):
+    text = prefix + "```codd-behavior\nowns: {}\ncases: []\n```\n" + DESIGN.split("---\n")[-1]
+    _write(project / OWNER, text)
+    role = {"owns_operation_flow": True} if planned else {}
+    owner = generator.WaveArtifact(1, "design:compute", OWNER, "Compute", [], [], **role)
+    assert list(validate_document_role(owner, text, required=True).operations) == ["add"]
+    config = {"wave_config": {1: [{"output": OWNER, **role}]}}
+    _write(project / STRATEGY, ROWS.replace("obligation=sum.sign", ""))
+    gaps = validate_vb_registry_completeness(project, config)
+    _write(project / STRATEGY, ROWS)
+    _write(project / "tests/test_calc.py", BLOCKED + SECOND_BLOCKED)
+    passed = run_implement_coverage_gate(project, config=config, design_node=None, output_paths=["tests/"])
+    assert ([i.obligation_id for i in gaps], passed) == (["sum.sign"], False)
+    assert validate_vb_registry_completeness(project, config) == []
+
+
+@pytest.mark.parametrize("refs", [
+    "参照：`obligation=a`、`obligation=b`", "参照:（obligation=a）【obligation=b】",
+    "参照`obligation=a`と`obligation=b`", "obligation=a:obligation=b",
+    "obligation=a, b", "obligation=a、b", "obligation=a<br/>`obligation=b`",
+])
+def test_scenario_lists_match_whole_ids(project, refs):
+    _write(project / OWNER, DESIGN.replace("sum.ok", "a").replace("sum.sign", "b"))
+    row = f"| VB-01 | Apply | {refs} |\n"
+    _write(project / STRATEGY, row)
+    assert validate_vb_registry_completeness(project) == []
+    assert collect_declared_vb_ids(project)[0].obligation_ids == ("a", "b")
+    _write(project / STRATEGY, row + "| VB-02 | Other | 参照：`obligation=ghost` |\n")
+    [issue] = validate_vb_registry_completeness(project)
+    assert (issue.kind, issue.vb_id, issue.obligation_id) == ("unknown_dod_reference", "VB-02", "ghost")
 
 
 @pytest.mark.parametrize("metadata", ["", "  node_id: design:compute", "  type: design\n  operation_flow: null"])
@@ -359,6 +508,8 @@ def test_example_flow_is_not_a_declaration(project, wrapper, real):
     ("step.1", "**obligation=step.1**"),
     ("step.1", "__obligation=step.1__"),
     ("step.1", r"obligation=step.1\|S3"),
+    ("step:1", "obligation=step:1"),
+    ("a<b>c", 'obligation="a<b>c"'),
     ("left|right", r'obligation="left\|right"'),
     ('a"b', r'obligation="a\"b"'),
     ("https://id.invalid/step", 'obligation="https://id.invalid/step"'),
@@ -425,3 +576,5 @@ wave_config:
     [prompt] = calls
     assert "obligation=<id>" not in prompt
     assert set(asdict(issue)) == {"kind", "severity", "vb_id", "source_doc", "message"}
+    assert "obligation_ids" not in asdict(collect_declared_vb_ids(project)[0])
+    assert "implement_gate_failed" not in asdict(test_rederivation.RederivationOutcome("red"))
