@@ -492,7 +492,7 @@ def test_unmanaged_generation_prompts_match_legacy_bytes(tmp_path, mock_ai_cli):
     # Only the rejection guidance changed in the acceptance-criteria prompt. The other three route
     # verification conditions to the test strategy.
     assert [hashlib.sha256(prompt.encode("utf-8")).hexdigest() for prompt in prompts] == [
-        "fda58178b0d59c4055b3620f7d83d84173e6d7397aa7ea33928ee628aa780bfb",
+        "e10f6087f6c994ba1b269064b9b5ae806b835177f7528d8621bc76777f44e230",
         "6a0fee70eb4c0805a2e4ceedeedc5c9ae6de13d8aae2d0a7c5bfa47d01ab6402",
         "cf0206fedf3df71768ab37e563913ad23c3a8b765330c025b3e10d6082286649",
         "6ed6b6f9cd34175e54314a02bdd8e7272275a2dc937f30ff33b724d23c3cbc1d",

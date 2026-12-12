@@ -436,7 +436,8 @@ TEST_CERTIFICATE_RULE = (
 REJECTED_INPUTS_RULE = (
     "- For new rejection tests, you may loop over all inputs in one scenario only if you assert "
     "rejection and unchanged state for each input. Run cases that change the clock last. "
-    "Keep every VB, input and boundary case."
+    "Keep every VB, input and boundary case, including during repairs. "
+    "Never merge existing tests or change their case IDs during repair."
 )
 
 
