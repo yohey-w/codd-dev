@@ -415,8 +415,9 @@ def test_implementer_explains_blocked_in_its_own_section(implementer_prompt):
 def test_implementer_reconciles_blocked_only_when_project_tests_cannot_observe(implementer_prompt):
     line = next(line for line in implementer_prompt.splitlines() if "Reconcile EVERY declared VB id" in line)
     assert (
-        "write a real test that PROVES each observable behavior and mark it with `codd: covers vb=<id>`. "
-        "Use `codd: blocked vb=<id> reason=<short_reason>` to record a behavior no project test run can observe. "
+        "Prove each observable behavior by running the system under the specified conditions "
+        "and asserting on the observed result. Mark the proving test with `codd: covers vb=<id>`. "
+        "Use `codd: blocked vb=<id> reason=<short_reason>` only for a behavior no project test run can observe. "
         "Never leave a declared VB silently uncovered."
     ) in line
 
