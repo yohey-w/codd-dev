@@ -90,6 +90,7 @@ class RederivationOutcome:
     #: that verify (not from an oracle / implement-gate rejection, which never ran
     #: verify). The caller may reuse it when that verify left the tree unchanged.
     verify_result: Any = None
+    implement_gate_failed: bool = False
 
     @property
     def ran(self) -> bool:
@@ -632,6 +633,7 @@ def run_test_rederivation(
             STATUS_RED, trigger=trigger, rederived_paths=eligible_paths,
             rederived_tasks=eligible_task_ids, skipped_paths=skipped,
             reason=f"regenerated test failed implement-side gate: {exc}",
+            implement_gate_failed=True,
         )
 
     # GREEN is decided ONLY by a fresh verify.
@@ -780,11 +782,18 @@ def _default_implement_gate(
     def _gate() -> None:
         cfg = dict(config or {})
         try:
-            from codd.verifiable_behavior_audit import build_vb_coverage_audit
+            from codd.verifiable_behavior_audit import (
+                _blocked_dod_obligations,
+                build_vb_coverage_audit,
+                coverage_gate_enabled,
+            )
             from codd.vb_marker_authenticity import build_authenticity_report
         except Exception:  # noqa: BLE001 — no VB machinery ⇒ nothing to gate.
             return
-        uncovered = build_vb_coverage_audit(project_root, config=cfg).uncovered_rows
+        report = build_vb_coverage_audit(project_root, config=cfg)
+        if coverage_gate_enabled(cfg) and (incomplete := _blocked_dod_obligations(project_root, cfg, report)):
+            raise _ImplementGateError(f"design obligations still blocked after re-derivation: {', '.join(incomplete)}.")
+        uncovered = report.uncovered_rows
         if uncovered:
             raise _ImplementGateError(
                 f"{len(uncovered)} declared verifiable behavior(s) became uncovered "

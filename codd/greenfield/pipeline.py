@@ -5495,15 +5495,20 @@ def _drive_vb_authenticity_rework(
     for obligation, vb_ids in incomplete.items():
         echo(f"Design obligation `{obligation}` is incomplete after rework. Blocked: {', '.join(vb_ids)}.")
     if auth.violations:
-        raise StageError(_authenticity_failure_message(auth.violations))
-    # Authenticity passed but coverage regressed during a rework round.
-    detail = (
-        f"{len(uncovered)} declared verifiable behavior(s) became uncovered during "
-        "authenticity rework (a fix removed a covering marker without replacing it)."
-    )
+        message = _authenticity_failure_message(auth.violations)
+        if not incomplete:
+            raise StageError(message)
+    else:
+        message = "verifiable-behavior coverage gate failed for the implement stage:"
+    details = []
+    if uncovered:
+        details.append(
+            f"{len(uncovered)} declared verifiable behavior(s) became uncovered during "
+            "authenticity rework (a fix removed a covering marker without replacing it)."
+        )
     if incomplete:
-        detail = f"design obligations still blocked after authenticity rework: {', '.join(incomplete)}."
-    raise StageError(f"verifiable-behavior coverage gate failed for the implement stage: {detail}")
+        details.append(f"design obligations still blocked after authenticity rework: {', '.join(incomplete)}.")
+    raise StageError(f"{message} {' '.join(details)}")
 
 
 def _enforce_stage_coverage_gate(
@@ -5953,6 +5958,7 @@ def _drive_test_rederivation(
     """
     from codd.greenfield.test_rederivation import (
         STATUS_GREEN,
+        _default_implement_gate,
         blocked_test_paths,
         rederivation_enabled,
         run_test_rederivation,
@@ -6105,6 +6111,18 @@ def _drive_test_rederivation(
             return None  # nothing ever re-derived → keep the original honest terminal
 
         any_ran = True
+        if rederived.verify_result is None:
+            from codd.verifiable_behavior_audit import _design_dod_ids, coverage_gate_enabled
+
+            # An oracle rejection can return before the implement gate runs.
+            # Verify alone cannot certify an obligation-bearing suite in either case.
+            if coverage_gate_enabled(config) and _design_dod_ids(project_root, config):
+                if rederived.implement_gate_failed:
+                    raise StageError(rederived.reason)
+                try:
+                    _default_implement_gate(project_root, config, echo)()
+                except RuntimeError as exc:
+                    raise StageError(f"{rederived.reason}: {exc}") from exc
         # RED after re-derivation. When the RED came from the re-derivation's own
         # fresh verify and that verify left the tree unchanged, reuse that result
         # instead of verifying the same tree again. Otherwise (an oracle /

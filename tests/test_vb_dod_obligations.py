@@ -1,8 +1,14 @@
 """Trace explicit design obligations through the canonical VB table and its markers."""
 
+from dataclasses import asdict
+from types import SimpleNamespace
+import warnings
+
 import pytest
 
-from codd import generator
+from codd import generator, implement_oracle, implementer
+from codd.design_consistency import validate_document_role
+from codd.greenfield import pipeline, test_rederivation
 from codd.greenfield.pipeline import GreenfieldPipeline, StageError, _enforce_stage_coverage_gate
 from codd.project_types import resolve_layout_profile
 from codd.verifiable_behavior_audit import (
@@ -73,6 +79,7 @@ def test_only_canonical_prompt_requests_dod_references():
 
     rule = next(line for line in prompt("test:test-strategy", STRATEGY).splitlines() if "obligation=<id>" in line)
     assert "dod_obligations" in rule and "scenario" in rule and "multiple VB rows" in rule
+    assert 'obligation="two words"' in rule and "standalone" in rule and r"\|" in rule
     assert "obligation=<id>" not in prompt("test:acceptance", "docs/test/acceptance.md")
 
 
@@ -99,7 +106,10 @@ def test_only_planned_owner_supplies_dod_ids(project):
     assert issue.obligation_id == "sum.sign" and OWNER in issue.message
 
 
-def test_missing_dod_id_reaches_repair(project, monkeypatch):
+@pytest.mark.parametrize("dependencies", ['["design:compute"]', '["design:caller"]', '[]'],
+                         ids=["direct", "indirect", "none"])
+def test_missing_dod_id_reaches_repair(project, monkeypatch, dependencies):
+    _write(project / "docs/design/caller.md", "# Caller\n")
     _write(project / "codd/codd.yaml", f"""\
 project: {{name: calc, language: python}}
 ai_command: fake-test-author
@@ -108,11 +118,15 @@ wave_config:
   - node_id: design:compute
     output: {OWNER}
     title: Compute
+  - node_id: design:caller
+    output: docs/design/caller.md
+    title: Caller
+    depends_on: ["design:compute"]
   "2":
   - node_id: test:test-strategy
     output: {STRATEGY}
     title: Test Strategy
-    depends_on: ["design:compute"]
+    depends_on: {dependencies}
 """)
     # The description, examples and a reference-only document cannot fill a gap.
     _write(project / STRATEGY, (
@@ -129,8 +143,9 @@ wave_config:
     def repair(command, prompt):
         assert command == "fake-test-author"
         calls.append(prompt)
+        rows = ROWS if "Preserve the sign." in prompt else ROWS.replace("obligation=sum.sign", "")
         return (
-            "# Test Strategy\n\n## Traceability\n\n" + ROWS
+            "# Test Strategy\n\n## Traceability\n\n" + rows
             + "\n```codd-test-environment\nversion: 1\npackages: []\nassets: []\n```\n"
         )
 
@@ -139,6 +154,12 @@ wave_config:
     [prompt] = calls
     assert issue.message in prompt and f"Rewrite ONLY {STRATEGY}" in prompt
     assert "Preserve the sign." in prompt
+    feedback = prompt.split("--- REVIEW FEEDBACK", 1)[1]
+    if "design:compute" in dependencies:
+        assert "Preserve the sign." not in feedback
+    else:
+        assert "Add both operands." in prompt
+        assert f"--- BEGIN DEPENDENCY {OWNER}" not in prompt
     assert (project / OWNER).read_text() == DESIGN
     assert validate_vb_registry_completeness(project) == []
 
@@ -246,3 +267,161 @@ def test_no_explicit_dod_ids_keeps_existing_verdicts(project):
     assert run_implement_coverage_gate(project, design_node=None, output_paths=["tests/"])
     _write(project / "tests/test_calc.py", "")
     assert not run_implement_coverage_gate(project, design_node=None, output_paths=["tests/"])
+
+
+@pytest.mark.parametrize("driver", ["gate", "verify", "oracle-rejected"])
+def test_rederivation_keeps_blocked_dod_failure(project, monkeypatch, driver):
+    path = "tests/test_calc.py"
+    _write(project / "calc.py", "def add(a, b):\n    return a + b\n")
+    _write(project / STRATEGY, ROWS.replace("obligation=sum.ok obligation=sum.sign", "obligation=sum.sign"))
+    _write(project / path, "# @generated-by: codd implement\n" + COVERED + (
+        "# codd: covers vb=VB-01\ndef test_positive():\n    assert add(1, 2) == 4\n"
+    ))
+    task = pipeline.ImplementTaskRef("calc", "design:compute", (path,), expected_outputs=(path,))
+    outcome = SimpleNamespace(blocked_test_paths=[path])
+    messages = []
+
+    def rewrite(*args, **kwargs):
+        _write(project / path, BLOCKED + COVERED)
+
+    def verify():
+        return SimpleNamespace(passed=True, executed_anything=True, failures=[], warnings=[])
+
+    if driver != "gate":
+        monkeypatch.setattr(pipeline, "_default_task_lister", lambda root: [task])
+        monkeypatch.setattr(implementer, "implement_tasks", rewrite)
+        oracle = SimpleNamespace(passed=driver == "verify", findings=[SimpleNamespace(message="missing test")])
+        monkeypatch.setattr(implement_oracle, "run_implement_oracle_gate", lambda *a, **kw: oracle)
+        with pytest.raises(StageError, match="sum.ok"):
+            pipeline._drive_test_rederivation(
+                project, outcome, {}, None, messages.append, verification=SimpleNamespace(verify=verify),
+                run_repair=lambda seed: pytest.fail("unexpected repair"),
+            )
+    else:
+        result = test_rederivation.run_test_rederivation(
+            project, outcome=outcome, config={}, tasks=[task], implement_runner=rewrite,
+            verify=verify, echo=messages.append,
+        )
+        assert result.status == test_rederivation.STATUS_RED and "sum.ok" in result.reason
+    assert (project / path).read_text() == BLOCKED + COVERED
+
+
+@pytest.mark.parametrize("row", [
+    r"Left \| obligation=sum.ok | S2",
+    "URL | https://example.invalid/?obligation=sum.ok",
+    "URL | https://example.invalid/?param=a,obligation=sum.ok",
+    'Not standalone | obligation="sum.ok"suffix',
+    "Comment | S2 <!-- obligation=sum.ok -->",
+    "Comment <!-- | obligation=sum.ok --> | S2",
+])
+def test_only_independent_scenario_references_count(project, row):
+    second = f"| VB-02 | {row} | obligation=sum.sign |\n"
+    _write(project / STRATEGY, "| VB-01 | Add | S1 |\n" + second)
+    issues = validate_vb_registry_completeness(project)
+    _write(project / STRATEGY, "| VB-01 | Add | S1 obligation=sum.ok |\n" + second)
+    _write(project / "tests/test_calc.py", BLOCKED + COVERED)
+    passed = run_implement_coverage_gate(project, design_node=None, output_paths=["tests/"])
+    assert ([issue.obligation_id for issue in issues], passed) == (["sum.ok"], False)
+    assert collect_declared_vb_ids(project)[1].obligation_ids == ("sum.sign",)
+
+
+@pytest.mark.parametrize("metadata", ["", "  node_id: design:compute", "  type: design\n  operation_flow: null"])
+def test_planned_owner_body_matches_design_consistency(project, metadata):
+    text = f"---\ncodd:\n{metadata}\n---\n" if metadata else ""
+    text += "```codd-behavior\nowns: {}\ncases: []\n```\n" + DESIGN.split("---\n")[-1]
+    _write(project / OWNER, text)
+    _write(project / STRATEGY, ROWS.replace("obligation=sum.sign", ""))
+    owner = generator.WaveArtifact(1, "design:compute", OWNER, "Compute", [], [], owns_operation_flow=True)
+    assert "add" in validate_document_role(owner, text, required=True).operations
+    config = {"wave_config": {1: [{"output": OWNER, "owns_operation_flow": True}]}}
+    [issue] = validate_vb_registry_completeness(project, config)
+    assert issue.obligation_id == "sum.sign"
+    assert collect_declared_vb_ids(project, config=config)[0].obligation_ids == ("sum.ok",)
+
+
+@pytest.mark.parametrize("wrapper", [
+    "````markdown\n{}\n````", "<!--\n{}\n-->", "````markdown\n````~\n{}\n````", "~~~yaml\n{}\n~~~",
+])
+@pytest.mark.parametrize("real", [False, True])
+def test_example_flow_is_not_a_declaration(project, wrapper, real):
+    example = DESIGN.split("---\n")[-1].replace("sum.ok", "other.id")
+    text = DESIGN.split("```yaml")[0] + wrapper.format(example) + "\n"
+    if real:
+        text += DESIGN.split("---\n")[-1]
+    _write(project / OWNER, text)
+    _write(project / STRATEGY, ROWS.replace("obligation=sum.sign", ""))
+    issues = validate_vb_registry_completeness(project)
+    assert [i.obligation_id for i in issues] == (["sum.sign"] if real else [])
+
+
+@pytest.mark.parametrize(("value", "ref"), [
+    ("step.1", "obligation=step.1。"),
+    ("step.1", "**obligation=step.1**"),
+    ("step.1", "__obligation=step.1__"),
+    ("step.1", r"obligation=step.1\|S3"),
+    ("left|right", r'obligation="left\|right"'),
+    ('a"b', r'obligation="a\"b"'),
+    ("https://id.invalid/step", 'obligation="https://id.invalid/step"'),
+    ("two words", 'obligation="two words"'),
+    ("two words", "obligation=`two words`"),
+])
+def test_delimited_reference_is_exact(project, value, ref):
+    _write(project / OWNER, DESIGN.replace("sum.sign", value))
+    _write(project / STRATEGY, ROWS.replace("obligation=sum.sign", ref))
+    assert validate_vb_registry_completeness(project) == []
+    assert value in collect_declared_vb_ids(project)[1].obligation_ids
+    _write(project / "tests/test_calc.py", SECOND_BLOCKED + COVERED.replace("VB-02", "VB-01"))
+    assert not run_implement_coverage_gate(project, design_node=None, output_paths=["tests/"])
+
+
+@pytest.mark.parametrize("deep", [False, True], ids=["unknown-ui", "deep-yaml"])
+def test_no_ids_read_quietly(project, deep):
+    text = DESIGN.split("    dod_obligations:")[0] + "    ui_pattern: unknown\n```\n"
+    if deep:
+        text = "---\nexample: " + "[" * 700 + "x" + "]" * 700 + "\n---\n"
+    _write(project / OWNER, text)
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        assert validate_vb_registry_completeness(project) == []
+        assert "sum.ok" not in render_vb_contract(collect_declared_vb_ids(project))
+        assert not seen
+
+
+@pytest.mark.parametrize("extra", ["", "# codd: covers vb=VB-99\n"])
+def test_rework_reports_both_coverage_gaps(project, extra):
+    path = project / "tests/test_calc.py"
+    _write(path, BLOCKED + COVERED.replace("assert result == -2", "pass"))
+    with pytest.raises(StageError) as error:
+        _stage(project, [], rerun=lambda *args: _write(path, BLOCKED + extra), scope_resolver=lambda docs: None)
+    assert "1 declared verifiable behavior(s) became uncovered" in str(error.value)
+    assert "sum.ok" in str(error.value)
+    if extra:
+        assert "marker-authenticity gate failed" in str(error.value)
+
+
+def test_no_ids_preserve_issue_fields_and_repair_prompt(project, monkeypatch):
+    _write(project / OWNER, DESIGN.replace("id: sum.", "name: sum."))
+    _write(project / STRATEGY, "# Empty\n")
+    _write(project / "codd/codd.yaml", f"""\
+project: {{name: calc, language: python}}
+ai_command: fake-test-author
+wave_config:
+  1:
+  - node_id: test:test-strategy
+    output: {STRATEGY}
+    title: Test Strategy
+""")
+    [issue] = validate_vb_registry_completeness(project)
+    calls = []
+
+    def repair(command, prompt):
+        calls.append(prompt)
+        return "# Test Strategy\n\n## Traceability\n\n" + ROWS + (
+            "\n```codd-test-environment\nversion: 1\npackages: []\nassets: []\n```\n"
+        )
+
+    monkeypatch.setattr(generator, "_invoke_ai_command", repair)
+    GreenfieldPipeline()._enforce_generate_vb_registry_gate(project, {})
+    [prompt] = calls
+    assert "obligation=<id>" not in prompt
+    assert set(asdict(issue)) == {"kind", "severity", "vb_id", "source_doc", "message"}

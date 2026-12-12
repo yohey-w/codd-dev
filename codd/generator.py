@@ -80,6 +80,7 @@ from codd.test_environment import (
 from codd.verifiable_behavior_audit import (
     VB_BLOCKER_SCOPE_GUIDANCE,
     VB_TEST_EXECUTION_GUIDANCE,
+    _design_dod_ids,
     discover_vb_documents,
     is_canonical_vb_doc,
 )
@@ -396,6 +397,14 @@ def _resolve_layout_placement_contract(
 # canonical ids in a later column. This prevents two docs from declaring the
 # same numeric id with different semantics, which makes 100% VB coverage
 # structurally impossible (the implementer can only mark one id per behavior).
+_DOD_SCENARIO_GUIDANCE = (
+    "- For every stable `id` the owning design explicitly declares in `operation_flow` under `dod_obligations`, "
+    "include a standalone `obligation=<id>` in the scenario cell (third column or later) of each VB row that "
+    "verifies it. Use the exact id (e.g. `obligation=step.1`). Double-quote ids with spaces or special "
+    "characters (e.g. `obligation=\"two words\"`) and escape table pipes as `\\|`. "
+    "Separate references with spaces. Reference every id at least once. Multiple ids may share a cell, and "
+    "multiple VB rows may reference the same id. Do not copy the obligation text."
+)
 _TEST_DOC_CANONICAL_VB_HEAD = [
     "",
     "Design-to-test traceability (CRITICAL — this is the CANONICAL verifiable-behavior registry):",
@@ -405,7 +414,7 @@ _TEST_DOC_CANONICAL_VB_HEAD = [
     "- Every verifiable behavior must map to at least one test scenario — if a design document specifies a transition chain (e.g. action → intermediate state → final state), each link in the chain requires a separate assertion.",
     "- Include a traceability section that lists each verifiable behavior and its corresponding test scenario(s). Flag any behavior that lacks coverage.",
     "- Write that traceability section as a Markdown table whose FIRST column is a stable verifiable-behavior id of the form `VB-<id>` (e.g. `VB-01`, `VB-AUTH-02`), one row per verifiable behavior. Header wording and language are free; CoDD machine-parses the `VB-` id in the first cell (`codd test audit`), so never merge multiple behaviors into one row and never omit the id column.",
-    "- For every stable `id` the owning design explicitly declares in `operation_flow` under `dod_obligations`, include `obligation=<id>` in the scenario cell (third column or later) of each VB row that verifies it. Reference every such id at least once. Multiple ids may share a cell (repeat `obligation=<id>` for each), and multiple VB rows may reference the same id. Use the exact ids without copying the obligation text.",
+    _DOD_SCENARIO_GUIDANCE,
     "- Each VB id must be ATOMIC — name exactly one behavior. Never use range or list shorthand in an id (no `VB-EVAL-02..06`, no `VB-02,03`, no `VB-02〜06`); write one row with a distinct atomic id per behavior instead. A range id cannot be honestly covered by a single test marker, and its members would read as permanently uncovered.",
     "- Declare each behavior under exactly one stable id; do not split one behavior across two ids or reuse an id for two different behaviors.",
     "- A VB id is IMMUTABLE once issued: never renumber, rename, or repurpose an existing id in a later revision. Downstream test markers (`codd: covers vb=<id>`) bind to the id, so changing it silently orphans every test that covered it. To retire a behavior, remove its row; to add one, mint a fresh id.",
@@ -1308,6 +1317,22 @@ def _generate_one_artifact(
         project_root, artifact.depends_on + [{"id": peer.node_id} for peer in context],
         document_node_paths | {peer.node_id: Path(peer.output) for peer in context}, drafts=drafts,
     )
+    include_dod_guidance = True
+    if is_canonical_vb_doc(artifact.node_id, artifact.output):
+        obligations = _design_dod_ids(project_root, config)
+        include_dod_guidance = bool(obligations)
+        if feedback and obligations:
+            # Regeneration replaces the entire registry. Supply definitions for
+            # owners absent from its actual inputs without changing dependencies.
+            supplied = {document.path for document in dependency_documents}
+            extra: dict[str, dict[str, Any]] = {}
+            for key, (owner, definition) in obligations.items():
+                if Path(owner) not in supplied:
+                    extra.setdefault(owner, {})[key] = definition
+            if extra:
+                feedback += "\n\nDesign obligation definitions by owner:\n" + yaml.safe_dump(
+                    extra, allow_unicode=True, sort_keys=False,
+                )
     environment_guidance: tuple[str, ...] = ()
     root = project_root.resolve()
     # Wave outputs are written verbatim. Verification strips whitespace from
@@ -1411,6 +1436,7 @@ def _generate_one_artifact(
         test_environment_guidance=environment_guidance,
         behavior_retry_feedback=reference_feedback,
         omit_verification_conditions=omit_verification_conditions,
+        include_dod_guidance=include_dod_guidance,
     )
     if drafts is not None:
         drafts[artifact.output] = render(body)
@@ -2577,6 +2603,7 @@ def _generate_document_body(
     test_environment_guidance: tuple[str, ...] = (),
     behavior_retry_feedback: Callable[[], str] | None = None,
     *, omit_verification_conditions: bool = False,
+    include_dod_guidance: bool = True,
 ) -> str:
     """Generate one document body with a bounded validation-feedback retry loop.
 
@@ -2603,6 +2630,7 @@ def _generate_document_body(
             strict_operation_flow=required_contract,
             test_environment_guidance=test_environment_guidance,
             omit_verification_conditions=omit_verification_conditions,
+            include_dod_guidance=include_dod_guidance,
         )
         prompt = _inject_project_context(prompt, project_root)
         try:
@@ -2691,6 +2719,7 @@ def _build_generation_prompt(
     strict_operation_flow: bool | None = None,
     test_environment_guidance: tuple[str, ...] = (),
     *, omit_verification_conditions: bool = False,
+    include_dod_guidance: bool = True,
 ) -> str:
     if capabilities is None:
         capabilities = WEB_FALLBACK_CAPABILITIES
@@ -2855,14 +2884,15 @@ def _build_generation_prompt(
         )
 
     if doc_type == "test":
-        lines.extend(
-            _build_test_doc_block(
-                capabilities,
-                node_id=artifact.node_id,
-                output_path=artifact.output,
-                project_language=project_language,
-            )
+        guidance = _build_test_doc_block(
+            capabilities,
+            node_id=artifact.node_id,
+            output_path=artifact.output,
+            project_language=project_language,
         )
+        if not include_dod_guidance:
+            guidance.remove(_DOD_SCENARIO_GUIDANCE)
+        lines.extend(guidance)
     lines.extend(test_environment_guidance)
 
     if doc_type == "operations":

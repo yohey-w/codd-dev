@@ -17,13 +17,14 @@ from __future__ import annotations
 
 import json
 import re
+import warnings
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Iterable, Iterator, Sequence
+from typing import Any, Callable, ClassVar, Iterable, Iterator, Sequence
 
 from codd.design_consistency import _operation_flow_owner_paths, is_behavior_owner_document
 from codd.e2e_extractor import _configured_doc_files
-from codd.frontmatter import codd_block, design_reader_text, frontmatter_or_yaml_payload, read_frontmatter
+from codd.frontmatter import codd_block, design_operation_flow, design_reader_text, parse_frontmatter, read_frontmatter
 from codd.operational_e2e_audit import (
     _BLOCKER_MARKER_RE,
     _COVER_MARKER_RE,
@@ -65,7 +66,25 @@ _VB_TOKEN_RE = re.compile(r"vb\s*=\s*(?P<vb>[A-Za-z0-9_.:-]+)", re.IGNORECASE)
 
 # Only a labeled reference in a scenario cell identifies a design obligation.
 # Scenario names, operation ids and prose in the description are independent.
-_DOD_REF_RE = re.compile(r"(?<![\w.-])obligation\s*=\s*`?([^\s`|,;<>、，；)）\]]+)", re.IGNORECASE)
+_DOD_REF_RE = re.compile(
+    r"""
+    \b[\w+.-]+://[^\s<>]+                 # Skip URLs, including query parameters.
+    | (?:^|[\s|,;、，；。(（\[>]) (?P<bold>__)? [`*]* obligation \s* = \s*
+      (?P<id>
+          "(?:\\.|[^"\\])+" | '(?:\\.|[^'\\])+' | `[^`]+`
+          | [^\s`"'|,;<>、，；。！？!?)）\]*\\]+?
+      )
+      (?(bold)__) (?=\.*(?:$|[\s`|,;<>、，；。！？!?)）\]*]))
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+# Consume whole outer fences (including longer fences around examples) before
+# looking for YAML declarations or scenario labels. Comments can span lines.
+_MARKDOWN_BLOCK_RE = re.compile(
+    r"<!--.*?(?:-->|\Z)|^[ \t]{0,3}(?P<fence>(?P<mark>[`~])(?P=mark){2,})(?P<info>[^\n]*)\n"
+    r".*?(?:^[ \t]{0,3}(?P=fence)(?P=mark)*[ \t]*$|\Z)",
+    re.MULTILINE | re.DOTALL,
+)
 
 # A ``VB-*`` token appearing anywhere in free text / a non-first table cell — a
 # REFERENCE to a canonical id, not a declaration. Anchored by id-boundary
@@ -257,6 +276,13 @@ class VBRegistryIssue:
     vb_id: str = ""
     source_doc: str = ""
     message: str = ""
+    obligation_id: ClassVar[str] = ""
+
+
+@dataclass(frozen=True)
+class _ObligationIssue(VBRegistryIssue):
+    """Only obligation errors carry this extra field in serialized reports."""
+
     obligation_id: str = ""
 
 
@@ -509,14 +535,8 @@ class VBAuditReport:
         return [row for row in self.rows if row.coverage_status == "uncovered"]
 
 
-def parse_vb_table(markdown_text: str, *, source_doc: str = "") -> list[VerifiableBehavior]:
-    """Extract VB rows from Markdown text, ignoring header wording entirely.
-
-    A row qualifies when its first cell (after stripping inline formatting) is
-    a ``VB-<id>``. Fenced code blocks are skipped so examples never count.
-    """
-
-    behaviors: list[VerifiableBehavior] = []
+def _vb_table_rows(markdown_text: str) -> Iterator[tuple[str, str]]:
+    """Yield first-column VB ids and their raw Markdown rows, excluding examples."""
     in_fence = False
     for line in design_reader_text(markdown_text).splitlines():
         if _FENCE_RE.match(line):
@@ -527,12 +547,18 @@ def parse_vb_table(markdown_text: str, *, source_doc: str = "") -> list[Verifiab
         match = _TABLE_ROW_RE.match(line)
         if not match:
             continue
-        cells = [cell.strip() for cell in match.group("cells").split("|")]
-        if not cells:
-            continue
-        first = _first_cell_id_candidate(cells[0])
-        if not _VB_ID_RE.match(first):
-            continue
+        raw = match.group("cells")
+        first = _first_cell_id_candidate(raw.partition("|")[0])
+        if _VB_ID_RE.match(first):
+            yield first, raw
+
+
+def parse_vb_table(markdown_text: str, *, source_doc: str = "") -> list[VerifiableBehavior]:
+    """Extract VB rows from Markdown text, ignoring header wording entirely."""
+
+    behaviors: list[VerifiableBehavior] = []
+    for first, raw in _vb_table_rows(markdown_text):
+        cells = [cell.strip() for cell in raw.split("|")]
         behaviors.append(
             VerifiableBehavior(
                 vb_id=first,
@@ -589,57 +615,96 @@ def parse_vb_references(markdown_text: str, *, source_doc: str = "") -> list[VBR
     return refs
 
 
-def _explicit_dod_ids(obligations: Any) -> Iterator[str]:
+def _explicit_dod_ids(obligations: Any) -> Iterator[tuple[str, Any]]:
     """Use only explicit ids, never slugs derived from free-form descriptions."""
-    raw_ids: Iterable[Any]
+    items: Iterable[tuple[Any, Any]]
     if isinstance(obligations, dict):
         # The keyed form maps each explicit id to its text.
-        raw_ids = obligations.keys()
+        items = obligations.items()
     elif isinstance(obligations, list):
-        raw_ids = (item.get("id") for item in obligations if isinstance(item, dict))
+        items = ((item.get("id"), item) for item in obligations if isinstance(item, dict))
     else:
         return
-    for raw_id in raw_ids:
+    for raw_id, definition in items:
         if isinstance(raw_id, str) and raw_id.strip():
-            yield raw_id.strip()
+            yield raw_id.strip(), definition
         elif type(raw_id) is int:
-            yield str(raw_id)
+            yield str(raw_id), definition
 
 
-def _design_dod_ids(project_root: Path, config: dict[str, Any]) -> dict[str, str]:
-    """Map explicit obligation ids to their owners, without deriving ids or E2E defaults."""
+def _design_dod_ids(project_root: Path, config: dict[str, Any]) -> dict[str, tuple[str, Any]]:
+    """Map explicit ids to owners and definitions, without deriving ids or E2E defaults."""
+    from codd.generator import _read_operation_flow_contract
+
     owners = _operation_flow_owner_paths(config)
+    planned = bool(owners)
     if not owners:
         # Older projects do not assign operation_flow ownership in the wave plan.
         owners = {
             doc for path in _configured_doc_files(project_root, config)
             if is_behavior_owner_document(doc := _rel_path(path, project_root))
         }
-    ids: dict[str, str] = {}
+    ids: dict[str, tuple[str, Any]] = {}
     for doc in sorted(owners):
         path = resolve_project_path(project_root, doc)
         if path is None:
             continue
         try:
-            payload = frontmatter_or_yaml_payload(path, design_flow=True) or {}
-        except ValueError:
-            # Invalid YAML scalars (e.g. impossible dates) can also raise
-            # ValueError. Treat them like other unreadable frontmatter.
+            parsed = parse_frontmatter(path.read_text(encoding="utf-8", errors="ignore"))
+            if parsed.error:
+                continue
+            flows = [mapping.get("operation_flow") for mapping in (parsed.mapping, codd_block(parsed.mapping) or {})]
+            # Only pass top-level YAML fences recognized by the design reader.
+            # Otherwise a nested example can shadow the real body declaration.
+            body = "\n".join(
+                block[0] for block in _MARKDOWN_BLOCK_RE.finditer(parsed.body)
+                if block["mark"] == "`" and block["info"].rstrip().lower() in {"yaml", "yml"}
+            )
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                declaration = design_operation_flow(replace(parsed, body=body))
+                if planned and declaration is None and not any(flows):
+                    # As in validate_document_role, a planned owner may lack
+                    # type metadata or have a null legacy mirror.
+                    declaration = _read_operation_flow_contract(body, tolerate_invalid_examples=True)
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+            # This optional projection must not add errors for unreadable YAML.
             continue
-        for mapping in (payload, codd_block(payload) or {}):
-            for operation in operation_flow_operations(mapping.get("operation_flow")):
-                for obligation_id in _explicit_dod_ids(operation.get("dod_obligations")):
-                    ids.setdefault(obligation_id, doc)
+        if declaration:
+            flows.append(declaration[0])
+        for flow in flows:
+            for operation in operation_flow_operations(flow):
+                for obligation_id, definition in _explicit_dod_ids(operation.get("dod_obligations")):
+                    ids.setdefault(obligation_id, (doc, definition))
     return ids
 
 
-def _canonical_vb_rows(
-    by_doc: dict[str, list[VerifiableBehavior]],
-) -> tuple[str | None, list[VerifiableBehavior]]:
-    return next(
-        ((doc, rows) for doc, rows in by_doc.items() if is_canonical_vb_doc(output_path=doc)),
-        (None, []),
-    )
+def _canonical_vb_text(doc_texts: Iterable[tuple[str, str]]) -> tuple[str | None, str]:
+    return next(((doc, text) for doc, text in doc_texts if is_canonical_vb_doc(output_path=doc)), (None, ""))
+
+
+def _scenario_dod_refs(text: str) -> Iterator[tuple[str, set[str]]]:
+    # Split unescaped pipes for links only. Legacy VB descriptions, scope
+    # matching and prompts keep their original bytes on projects without ids.
+    for vb_id, raw in _vb_table_rows(_MARKDOWN_BLOCK_RE.sub(" ", text)):
+        cells = re.findall(r"((?:\\.|[^\\|])*)\|", raw + "|")
+        refs = set()
+        for cell in cells[2:]:
+            for match in _DOD_REF_RE.finditer(cell.replace(r"\|", "|")):
+                value = match["id"]
+                if value is None:
+                    continue
+                if value[0] in "\"'`":
+                    value = re.sub(r"""\\([\\'"`])""", r"\1", value[1:-1])
+                refs.add(value)
+        if refs:
+            yield vb_id, refs
+
+
+def _dod_label(value: str) -> str:
+    if not re.fullmatch(r"[\w.:-]*[\w:-]", value):
+        value = json.dumps(value, ensure_ascii=False).replace("|", r"\|")
+    return f"obligation={value}"
 
 
 def _linked_dod_ids(project_root: Path, config: dict[str, Any]) -> dict[str, set[str]]:
@@ -650,11 +715,10 @@ def _linked_dod_ids(project_root: Path, config: dict[str, Any]) -> dict[str, set
     ]
     if not docs:
         return {}
-    _, rows = _canonical_vb_rows(parse_vb_tables_by_doc(project_root, docs=docs))
+    _, text = _canonical_vb_text(_iter_doc_texts(project_root, docs=docs))
     links: dict[str, set[str]] = {}
-    for row in rows:
-        if refs := _DOD_REF_RE.findall(row.declared_scenarios):
-            links.setdefault(_normalize_vb_id(row.vb_id), set()).update(refs)
+    for vb_id, refs in _scenario_dod_refs(text):
+        links.setdefault(_normalize_vb_id(vb_id), set()).update(refs)
     if not links:
         return {}
     ids = _design_dod_ids(project_root, config).keys()
@@ -683,7 +747,7 @@ def validate_vb_registry_completeness(
     * Explicit design obligation ids and the canonical VB scenario references
       must resolve in both directions.
 
-    Reuses :func:`parse_vb_tables_by_doc` (declarations per doc) and
+    Reuses :func:`parse_vb_table` (canonical declarations) and
     :func:`parse_vb_references` (references per doc), and the module's canonical-
     doc resolution (:func:`is_canonical_vb_doc`). Range/list shorthand, collisions
     and duplicate semantics remain the job of :func:`validate_vb_declarations` —
@@ -701,14 +765,12 @@ def validate_vb_registry_completeness(
     # reference is caught. So discover docs by the directory tree here, ignoring
     # the ``test_coverage.docs`` constraint.
     doc_texts = _iter_doc_texts(project_root, config=_config_without_doc_pin(config))
-    behaviors_by_doc = {
-        doc: parse_vb_table(text, source_doc=doc) for doc, text in doc_texts
-    }
 
     # Resolve the canonical doc among the discovered docs (path-based, since at
     # audit time only paths on disk are known). The declared-id universe is read
     # ONLY from that canonical doc — references never contribute declarations.
-    canonical_doc, canonical_rows = _canonical_vb_rows(behaviors_by_doc)
+    canonical_doc, canonical_text = _canonical_vb_text(doc_texts)
+    canonical_rows = parse_vb_table(canonical_text, source_doc=canonical_doc or "")
 
     issues: list[VBRegistryIssue] = []
 
@@ -747,30 +809,29 @@ def validate_vb_registry_completeness(
     obligations = _design_dod_ids(project_root, config)
     if obligations:
         referenced: set[str] = set()
-        for row in canonical_rows:
-            refs = set(_DOD_REF_RE.findall(row.declared_scenarios))
+        for vb_id, refs in _scenario_dod_refs(canonical_text):
             referenced.update(refs)
             for unknown in sorted(refs - obligations.keys()):
-                issues.append(VBRegistryIssue(
+                issues.append(_ObligationIssue(
                     kind="unknown_dod_reference",
                     severity="error" if strict else "warning",
                     obligation_id=unknown,
-                    vb_id=row.vb_id,
-                    source_doc=row.source_doc,
+                    vb_id=vb_id,
+                    source_doc=canonical_doc or _CANONICAL_VB_OUTPUT_PATH,
                     message=(
-                        f"Row `{row.vb_id}` in `{canonical_doc}` references unknown design obligation "
-                        f"`{unknown}`. Correct or remove `obligation={unknown}` in its scenario cell."
+                        f"Row `{vb_id}` in `{canonical_doc}` references unknown design obligation "
+                        f"`{unknown}`. Correct or remove `{_dod_label(unknown)}` in its scenario cell."
                     ),
                 ))
         for missing in sorted(obligations.keys() - referenced):
-            issues.append(VBRegistryIssue(
+            issues.append(_ObligationIssue(
                 kind="missing_dod_reference",
                 severity="error" if strict else "warning",
                 obligation_id=missing,
                 source_doc=canonical_doc or _CANONICAL_VB_OUTPUT_PATH,
                 message=(
-                    f"Design obligation `{missing}` in `{obligations[missing]}` has no VB row. "
-                    f"Include `obligation={missing}` in the scenario cell of each row that verifies it."
+                    f"Design obligation `{missing}` in `{obligations[missing][0]}` has no VB row. "
+                    f"Include `{_dod_label(missing)}` in the scenario cell of each row that verifies it."
                 ),
             ))
 
