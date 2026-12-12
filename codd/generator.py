@@ -410,7 +410,7 @@ _TEST_DOC_CANONICAL_VB_HEAD = [
     "- A VB id is IMMUTABLE once issued: never renumber, rename, or repurpose an existing id in a later revision. Downstream test markers (`codd: covers vb=<id>`) bind to the id, so changing it silently orphans every test that covered it. To retire a behavior, remove its row; to add one, mint a fresh id.",
     "- Express each VB row as an OBSERVABLE input→consequence at the system's PUBLIC surface: what a caller/user does (input, invocation, event) and the consequence they can observe (return value, raised error, emitted output, produced artifact, persisted-then-read-back state). A property that can only be checked by reaching into private/internal state with no public-surface consequence is NOT a verifiable behavior — do not give it a VB row; capture it in the design prose instead. This keeps every declared id provable by a test that runs the system and asserts on what it observes, never by an assertion disconnected from execution.",
     "- A design obligation whose outcome has no caller-facing surface (for example a record that is persisted and never shown to any actor) still gets its own VB rows: express each as the triggering public action and the persisted state read back through the verification means the design designates.",
-    "- Declare a VB for every outcome the project's tests can observe, even when they use an external system or run in a required environment. If the only evidence for a condition is a record produced outside the project's test run, keep that condition out of the VB table. State it in the prose as an acceptance or release criterion with the required record and explicit pass/fail criteria.",
+    "- Declare a VB for every outcome the project's tests can observe by running the system, even through an external system or in a required environment. Cover both obtaining and checking the result regardless of tool or measurement method. The sole exception is the part that requires an independent external record no project test can obtain by exercising the system. Keep that part out of the VB table and state it in prose as an acceptance or release criterion with the required record and explicit pass/fail criteria.",
     "- Treat design-time `operation_flow` records as the authoritative source for operational test obligations. Do not invent E2E-only behavior that is absent from requirements or design; instead flag missing design obligations.",
 ]
 
@@ -430,6 +430,14 @@ TEST_CERTIFICATE_RULE = (
     "MUST become valid well before it is issued (for example, a day earlier) and stay valid beyond the run, "
     "so a system clock adjusted during the run cannot make it not yet valid; "
     "certificates whose validity a test deliberately limits or breaks (invalid, expired, short-lived or rotated) are exempt."
+)
+
+
+REJECTED_INPUTS_RULE = (
+    "- For new rejection tests, you may loop over all inputs in one scenario only if you assert "
+    "rejection and unchanged state for each input. Run cases that change the clock last. "
+    "Keep every VB, input and boundary case, including during repairs. "
+    "Never merge existing tests or change their case IDs during repair."
 )
 
 
@@ -617,6 +625,7 @@ def _build_test_doc_block(
                 _E2E_COPY_COVERAGE,
                 "- E2E tests MUST be split into two distinct levels: API integration tests and browser tests. "
                 "Describe endpoint contracts and user interactions separately.",
+                REJECTED_INPUTS_RULE,
                 "- For web applications with authentication, include evidence for the login-redirect-render "
                 "flow from the login page and submission through the post-login URL and its visible content.",
                 "",
