@@ -3836,6 +3836,7 @@ def _test_writing_guidance(
             "content or data contract, including declared fields, types and values. "
             "For rendered responses, check the required content and "
             "the absence of forbidden content or links.\n"
+            f"{generator_module.REJECTED_INPUTS_RULE}\n"
             "- For end-to-end tests of declared routes, confirm that the actual application exposes "
             "the route. If a required endpoint is unimplemented, make the collected test fail visibly "
             "and identify the missing endpoint. Do not skip or omit that test.\n"
@@ -4147,6 +4148,8 @@ def _build_implementation_prompt(
                 f"- {VB_BLOCKER_SCOPE_GUIDANCE}",
                 "- A `codd: covers vb=<id>` marker is a CLAIM that the test proves that behavior. Only attach it to a test that (a) is actually executed — not `it.skip`/`test.todo`/`describe.skip`/`@pytest.mark.skip`/disabled — and (b) contains at least one assertion that would FAIL if the behavior were broken. A marker on an empty test, a skipped test, or a smoke test with no assertion is a false coverage claim and the authenticity gate will reject it. If no proving test exists, create or extend a real one FIRST, then mark it — do not add the marker to make the gate pass.",
                 "- One marker per behavior, placed inside the test file as a line comment in the TARGET LANGUAGE's own comment syntax, immediately above the proving test; the marker text after the comment prefix is identical across languages. Example (pytest): `# codd: covers vb=VB-07` directly above `def test_rejects_missing_id(): ...` whose body asserts the rejection. Example (vitest): `// codd: covers vb=VB-07` directly above `it('rejects missing id', () => { expect(...).toThrow(); })`. Example (Go): `// codd: covers vb=VB-07` directly above `func TestRejectsMissingID(t *testing.T) { ... }` whose body calls `t.Fatal`/`t.Error` (or a testify assertion) when the behavior is broken. For any other language, use that language's line-comment prefix (`#`, `//`, `--`, …) with the same `codd: covers vb=<id>` text.",
+                "- A new test may cover multiple VBs with the same setup, action and observation. "
+                "Keep all inputs and boundary cases. Give each VB its own direct assertion and marker.",
                 "",
                 "Scoped assertions (precision, not weakening):",
                 "- When a test asserts a CONTENT constraint over rendered or serialized output (e.g. \"displayed amounts contain no decimal point\", \"no personal data appears in the response\", \"every listed price shows a currency symbol\"), assert ONLY against the specific values or elements the constraint governs: parse and read the relevant nodes/fields under test (DOM elements, table cells, the parsed JSON values, the matched record), not the whole response body.",

@@ -489,10 +489,10 @@ def test_unmanaged_generation_prompts_match_legacy_bytes(tmp_path, mock_ai_cli):
         generate_wave(project, wave)
 
     prompts = [call["input"] for call in mock_ai_cli]
-    # The acceptance-criteria prompt retains its legacy bytes. The other three route
+    # Only the rejection guidance changed in the acceptance-criteria prompt. The other three route
     # verification conditions to the test strategy.
     assert [hashlib.sha256(prompt.encode("utf-8")).hexdigest() for prompt in prompts] == [
-        "e3d31e09da3aca3b83717c25fdc0e248ce344557c9a06b9cdf650eeec447d5a5",
+        "fda58178b0d59c4055b3620f7d83d84173e6d7397aa7ea33928ee628aa780bfb",
         "6a0fee70eb4c0805a2e4ceedeedc5c9ae6de13d8aae2d0a7c5bfa47d01ab6402",
         "cf0206fedf3df71768ab37e563913ad23c3a8b765330c025b3e10d6082286649",
         "6ed6b6f9cd34175e54314a02bdd8e7272275a2dc937f30ff33b724d23c3cbc1d",

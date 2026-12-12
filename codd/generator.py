@@ -433,6 +433,13 @@ TEST_CERTIFICATE_RULE = (
 )
 
 
+REJECTED_INPUTS_RULE = (
+    "- For new rejection tests, you may loop over all inputs in one scenario only if you assert "
+    "rejection and unchanged state for each input. Run cases that change the clock last. "
+    "Keep every VB, input and boundary case."
+)
+
+
 _E2E_EXECUTION_CONDITIONS = (
     "Under '## 2. Acceptance Criteria', state the applicable E2E execution conditions "
     "briefly as design facts."
@@ -609,6 +616,7 @@ def _build_test_doc_block(
                 _E2E_COPY_COVERAGE,
                 "- E2E tests MUST be split into two distinct levels: API integration tests and browser tests. "
                 "Describe endpoint contracts and user interactions separately.",
+                REJECTED_INPUTS_RULE,
                 "- For web applications with authentication, include evidence for the login-redirect-render "
                 "flow from the login page and submission through the post-login URL and its visible content.",
                 "",
