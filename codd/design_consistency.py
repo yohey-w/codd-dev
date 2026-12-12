@@ -866,6 +866,11 @@ def enforce_design_consistency(
     dependency_details: list[str] = []
     repair_feedback: dict[str, str] = {}
     if (complete or candidate_path) and not design_consistency_disabled(config):
+        # For a required check of staged drafts, an unassigned specification
+        # can still have a validated owner in the drafts themselves.
+        if required and drafts:
+            for spec, claims in owners.items():
+                planned_owners.setdefault(spec, set(claims))
         dependency_details, repair_feedback = _check_case_dependencies(
             wave_artifacts, owners, planned_owners,
             (case for case in chain(chain.from_iterable(cases.values()), pending_references)

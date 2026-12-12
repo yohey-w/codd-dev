@@ -932,6 +932,15 @@ def _number_reconciliation_lines(lines: list[str]) -> str:
     return "\n".join(f"{number}: {line}" for number, line in enumerate(lines, 1))
 
 
+def _reconciliation_body_lines(text: str) -> list[str]:
+    """Ignore anchors and declarations without shifting the approved line numbers."""
+    _, source, _, _ = _reconciliation_body(parse_frontmatter(strip_behavior_anchors(text)).body)
+    lines = source.splitlines(keepends=True)
+    for first, last in _contract_blocks(source):
+        lines[first:last + 1] = [""] * (last + 1 - first)
+    return lines
+
+
 def _parse_reconciliation_scope(data: Any, line_count: int) -> tuple[set[int], set[int]]:
     if not isinstance(data, dict) or data.keys() != {"replace_lines", "insert_after"}:
         raise ValueError("expected replace_lines and insert_after")
@@ -1002,7 +1011,7 @@ def _select_same_wave_scopes(
         raise ValueError(f"invalid reconciliation edit scope: {exc}") from exc
 
     guidance = (
-        f"{evidence}\n\nOnly the requirements and common upstream designs settle this reported disagreement. "
+        "Only the requirements and common upstream designs settle this reported disagreement. "
         "Keep decisions in their owning documents and refer to the owner's section in prose for decisions "
         "outside your responsibility. Use case_ref only for available owner cases reachable through the plan. "
         "Preserve unrelated decisions and declarations, and clear only reports you have resolved."
@@ -1033,19 +1042,25 @@ class _DesignRewrite:
     proposal: dict[str, Any] | None = None
     requirements: tuple[DependencyDocument, ...] = ()
     same_wave_context: str = ""
-    same_wave_scope: tuple[set[int], set[int]] | None = None
+    reports: tuple[tuple[DesignDisagreement, _DesignRewrite], ...] = ()
+    edits: list[tuple[int, int, int, int]] | None = None
 
-    def edit_scope(self) -> tuple[set[int], set[int]] | None:
-        if self.scope is None or self.same_wave_scope is None:
-            return self.scope or self.same_wave_scope
-        return self.scope[0] | self.same_wave_scope[0], self.scope[1] | self.same_wave_scope[1]
+    def audit_scope(self) -> dict[str, Any]:
+        scope = None
+        if self.scope is not None:
+            replace_lines, insert_after = self.scope
+            scope = {"replace_lines": sorted(replace_lines), "insert_after": sorted(insert_after)}
+        return {"scope": scope, "scope_response": self.scope_response}
+
+    def audit_reports(self) -> list[dict[str, Any]]:
+        return [asdict(issue) | selection.audit_scope() for issue, selection in self.reports]
 
     def audit_details(self) -> dict[str, Any]:
-        scope = None
-        if (edit_scope := self.edit_scope()) is not None:
-            replace_lines, insert_after = edit_scope
-            scope = {"replace_lines": sorted(replace_lines), "insert_after": sorted(insert_after)}
-        return {"scope": scope, "scope_response": self.scope_response, "proposal": self.proposal}
+        source = self.reports[0][1] if len(self.reports) == 1 else self
+        details = source.audit_scope() | {"proposal": self.proposal}
+        if len(self.reports) > 1:
+            details["reports"] = self.audit_reports()
+        return details
 
     def draft(
         self, artifact: WaveArtifact, dependencies: list[DependencyDocument],
@@ -1083,14 +1098,28 @@ class _DesignRewrite:
         if requirements:
             context += f"\n\nRequirement documents:\n{requirements}"
         context = with_requirement_appendix(context, project_root)
-        if self.scope is None:
-            self.selecting_scope = True
-            self.scope = self._select_scope(
-                artifact, lines, len(prefix.splitlines()), numbered, context, ai_command,
-                omit_verification_conditions=omit_verification_conditions,
-            )
-            self.selecting_scope = False
-        scope = self.edit_scope()
+        # Select each earlier-wave issue separately when it overlaps a pair.
+        # Only the request for the full proposal uses the union of the scopes.
+        selections = [selection for _, selection in self.reports] or [self]
+        for selection in selections:
+            if selection.scope is None:
+                self.selecting_scope = True
+                selection.scope_response = None
+                selection.scope = selection._select_scope(
+                    artifact, lines, len(prefix.splitlines()), numbered, context, ai_command,
+                    omit_verification_conditions=omit_verification_conditions,
+                )
+                self.selecting_scope = False
+        if len(selections) > 1:
+            self.scope = (set(), set())
+            for selection in selections:
+                assert selection.scope is not None
+                self.scope[0].update(selection.scope[0])
+                self.scope[1].update(selection.scope[1])
+            self.edits = []
+        else:
+            self.scope = selections[0].scope
+        scope = self.scope
         assert scope is not None
         replace_lines, insert_after = scope
         ownership_scope = "\n".join(_required_artifact_scope_guidance(artifact))
@@ -1133,7 +1162,9 @@ class _DesignRewrite:
 
         def apply() -> str:
             try:
-                updated = _apply_reconciliation_scope(artifact.output, source, proposal, scope, suffix=suffix)
+                updated = _apply_reconciliation_scope(
+                    artifact.output, source, proposal, scope, suffix=suffix, edits=self.edits,
+                )
             except _ReconciliationScopeError as exc:
                 if self.proposal["truncated"]:
                     self.proposal["violation"] = exc.audit_excerpt(lines, proposal)
@@ -1195,6 +1226,7 @@ class _DesignRewrite:
 
 def _apply_reconciliation_scope(
     output: str, source: str, new: list[str], scope: tuple[set[int], set[int]], *, suffix: str = "",
+    edits: list[tuple[int, int, int, int]] | None = None,
 ) -> str:
     """Apply the approved line edits to the snapshot, preserving untouched bytes."""
     replace_lines, insert_after = scope
@@ -1240,6 +1272,10 @@ def _apply_reconciliation_scope(
     while (previous := parents[current]) is not None:
         i, j = current
         original, proposed = previous
+        if edits is not None and (i == original or j == proposed or old[original] != new[proposed]):
+            # Keep the accepted slices in reverse order so each report's edits
+            # can be applied independently without renumbering subsequent lines.
+            edits.append((original, i, proposed, j))
         if j != proposed:
             original_indices.append(original if i != original else None)
         current = previous
@@ -1404,6 +1440,7 @@ def _generate_one_artifact(
     rewrite: _DesignRewrite | None = None,
     rejected: dict[str, str] | None = None,
     pending_rewrites: dict[str, _PendingRewrite] | None = None,
+    require_consistency: bool = False,
 ) -> GenerationResult:
     """Render ONE artifact's document and write it.
 
@@ -1483,7 +1520,9 @@ def _generate_one_artifact(
         )
 
         def check_rewrite(text: str, proposed: dict[str, str | None]) -> None:
-            enforce_design_consistency(project_root, config, candidate=(artifact.output, text), drafts=proposed)
+            enforce_design_consistency(
+                project_root, config, candidate=(artifact.output, text), drafts=proposed, required=require_consistency,
+            )
             try:
                 check_environment(text)
             except MissingTestEnvironment as exc:
@@ -1523,7 +1562,9 @@ def _generate_one_artifact(
         text = render(body)
         if validate_contract:
             try:
-                enforce_design_consistency(project_root, config, candidate=(artifact.output, text), drafts=drafts)
+                enforce_design_consistency(
+                    project_root, config, candidate=(artifact.output, text), drafts=drafts, required=require_consistency,
+                )
             except DesignConsistencyError as exc:
                 if rejected is not None and any(
                     artifact.output == issue.reporter or artifact.output in issue.documents for issue in exc.disagreements
@@ -1740,7 +1781,7 @@ def _reconcile_upstream_design(
 
     reporters = sorted({issue.reporter for issue in original.disagreements}, key=rank.__getitem__)
     rewrites: dict[str, list[DesignDisagreement]] = {}
-    same_wave_reports: dict[tuple[str, ...], list[DesignDisagreement]] = {}
+    same_wave_reports: dict[int, list[tuple[tuple[str, ...], DesignDisagreement]]] = {}
     reports_by_output: dict[str, list[DesignDisagreement]] = {reporter: [] for reporter in reporters}
     for issue in original.disagreements:
         peers = [path for path in issue.documents if path != issue.reporter]
@@ -1758,7 +1799,7 @@ def _reconcile_upstream_design(
                 pair = tuple(sorted(set(peers)))
                 if len(pair) != 2 or issue.reporter in issue.documents:
                     return skip(f"{target} and {path} are in the same wave.")
-                same_wave_reports.setdefault(pair, []).append(issue)
+                same_wave_reports.setdefault(by_output[target].wave, []).append((pair, issue))
                 break
         else:
             rewrites.setdefault(target, []).append(issue)
@@ -1819,18 +1860,26 @@ def _reconcile_upstream_design(
     def context(outputs: set[str]) -> tuple[WaveArtifact, ...]:
         return tuple(by_output[output] for output in sorted(outputs, key=rank.__getitem__))
 
-    def describe(issues: list[DesignDisagreement]) -> str:
-        return "\n".join(f"- {' and '.join(issue.documents)}: {issue.quote}" for issue in issues)
+    def describe(issues: list[DesignDisagreement], follow: list[str] | None = None) -> str:
+        description = "\n".join(f"- {' and '.join(issue.documents)}: {issue.quote}" for issue in issues)
+        if follow is not None:
+            description += f"\n\nEarlier design documents to follow: {', '.join(follow)}"
+        return description
 
-    pairs_by_wave: dict[int, list[tuple[str, ...]]] = {}
-    for pair in sorted(same_wave_reports):
-        pairs_by_wave.setdefault(by_output[pair[0]].wave, []).append(pair)
+    for reports in same_wave_reports.values():
+        reports.sort(key=lambda report: report[0])
     resolved_command = _resolve_ai_command(config, ai_command, command_name="generate") if same_wave_reports else ""
-    same_wave_selections: dict[tuple[str, ...], dict[str, _DesignRewrite]] = {}
-    reporter_evidence: dict[str, list[str]] = {}
-    waves = sorted(set(pairs_by_wave) | {by_output[output].wave for output in targets})
+    if same_wave_reports:
+        generate_artifact = partial(generate_artifact, require_consistency=True)
+    # The wave and report index distinguish even identical quotes on the same pair.
+    same_wave_selections: dict[tuple[int, int], dict[str, _DesignRewrite]] = {}
+    recheck = (
+        "The cited upstream documents have been rewritten. Check them again. "
+        "Report any remaining disagreements. Clear reports resolved by the provisional decisions."
+    )
+    waves = sorted(set(same_wave_reports) | {by_output[output].wave for output in targets})
 
-    def evidence_for(pair: tuple[str, ...], drafts: dict[str, str | None]) -> str:
+    def evidence_for(pair: tuple[str, ...], issue: DesignDisagreement, drafts: dict[str, str | None]) -> str:
         candidates = [by_output[path] for path in sorted(contents) if path not in pair]
         left, right = (by_output[path].node_id for path in pair)
         direct = set(dependencies[left]).intersection(dependencies[right])
@@ -1846,7 +1895,7 @@ def _reconcile_upstream_design(
             common.append(f"{upstream.output}:\n{design_reader_text(text, preserve_behavior_anchors=True)}")
         requirement_text = "\n\n".join(f"{doc.path}:\n{doc.content}" for doc in requirements)
         return (
-            f"Reported disagreements:\n{describe(same_wave_reports[pair])}\n\n"
+            f"Reported disagreements:\n{describe([issue])}\n\n"
             f"Requirement documents:\n{requirement_text}\n\n"
             "Common upstream designs:\n" + "\n\n".join(common)
         )
@@ -1857,6 +1906,7 @@ def _reconcile_upstream_design(
     last_error: OSError | ValueError = original
     for number in range(1, budget + 1):
         drafts = contents | dict.fromkeys(reporters)
+        reporter_evidence: dict[str, list[str]] = {}
         retry_feedback = "" if last_error is original else str(last_error)
         attempt_rewrites: dict[str, _DesignRewrite] = {}
         attempt_issues = {output: list(issues) for output, issues in rewrites.items()}
@@ -1878,17 +1928,25 @@ def _reconcile_upstream_design(
                     attempted_rewrites[output] = [peer.output for peer in context(follow)]
                     # A reporter being rewritten also needs to reassess its third-party reports.
                     issues = reports_by_output.get(output, original_issues)
-                    reasons = describe(issues)
-                    reasons += f"\n\nEarlier design documents to follow: {', '.join(attempted_rewrites[output])}"
+                    reasons = describe(issues, attempted_rewrites[output])
                     rewrite = scoped_rewrites.setdefault(
                         output, _DesignRewrite(before, reasons, requirements=requirements),
                     )
+                    if output in reporter_evidence:
+                        # This scoped rewrite is also the reporter's recheck. A subsequent
+                        # unrestricted regeneration could undo it or change protected lines.
+                        rewrite.reasons = "\n\n".join(filter(None, [
+                            reasons, feedback, *reporter_evidence[output], recheck,
+                        ]))
                     rewrite.scope_response = None
                     if selection is not None:
-                        # This target also has a separate, earlier-wave issue. Keep the
-                        # original peer out of that scope selection and add it only to
-                        # the rewrite, once both sets of approved edits are known.
-                        rewrite.same_wave_scope = selection.scope
+                        # Keep the pair out of each earlier-wave scope selection.
+                        # Reuse these selections across attempts, never the combined prompt.
+                        if not rewrite.reports:
+                            for issue in original_issues:
+                                peers = [path for path in attempted_rewrites[output] if path in issue.documents]
+                                rewrite.reports += ((issue, _DesignRewrite(before, describe([issue], peers))),)
+                        rewrite = replace(rewrite, reports=rewrite.reports + selection.reports)
                         rewrite.same_wave_context = (
                             f"{selection.same_wave_context}\nFor separate disagreements with earlier designs, "
                             "follow the earlier designs identified in the report above."
@@ -1899,7 +1957,7 @@ def _reconcile_upstream_design(
                 else:
                     assert selection is not None
                     issues = attempt_issues[output]
-                    rewrite = replace(selection)
+                    rewrite = selection
                 peers = context({path for issue in issues for path in issue.documents if path != output})
                 attempt_rewrites[output] = rewrite
                 rewrite.selecting_scope = False
@@ -1916,44 +1974,63 @@ def _reconcile_upstream_design(
             def check_changed(output: str) -> None:
                 before, after = contents[output], drafts[output]
                 assert before is not None
-                if after is None or body(before) == body(after):
+                original_body = body(before)
+                if after is None or original_body == body(after):
                     raise ValueError(f"{output}: reconciliation did not change the document body")
+                edits = attempt_rewrites[output].edits
+                if edits is None:
+                    return
+                old, new = _reconciliation_body_lines(before), _reconciliation_body_lines(after)
+                for issue, selection in attempt_rewrites[output].reports:
+                    assert selection.scope is not None
+                    replace_lines, insert_after = selection.scope
+                    changed = old.copy()
+                    for start, end, new_start, new_end in edits:
+                        allowed = start in insert_after if start == end else end in replace_lines
+                        if allowed:
+                            changed[start:end] = new[new_start:new_end]
+                    if "".join(changed).strip() == original_body:
+                        raise ValueError(
+                            f"{output}: reconciliation did not change the document body "
+                            f"for {issue.reporter}: {issue.quote}"
+                        )
 
             for wave in waves:
                 wave_targets = [output for output in targets if by_output[output].wave == wave]
                 selected: dict[str, _DesignRewrite] = {}
                 paired_originals: dict[str, str | None] = {}
-                for pair in pairs_by_wave.get(wave, ()):
+                for index, (pair, issue) in enumerate(same_wave_reports.get(wave, ())):
+                    key = wave, index
                     stage, document = "select edit scope", ", ".join(pair)
-                    if pair not in same_wave_selections:
-                        evidence = evidence_for(pair, drafts)
+                    evidence = evidence_for(pair, issue, drafts)
+                    if key not in same_wave_selections:
                         candidates = {}
                         for output in pair:
                             before = contents[output]
                             assert before is not None
                             candidates[output] = _DesignRewrite(before, "")
                         try:
-                            same_wave_selections[pair] = _select_same_wave_scopes(
+                            same_wave_selections[key] = _select_same_wave_scopes(
                                 tuple(by_output[output] for output in pair), candidates,
                                 evidence, resolved_command, retry_feedback, project_root,
                             )
                         except (OSError, ValueError):
-                            attempt_rewrites.update(candidates)
+                            for output, candidate in candidates.items():
+                                if output in selected:
+                                    selected[output].reports += ((issue, candidate),)
+                                else:
+                                    attempt_rewrites[output] = candidate
                             raise
-                        for reporter in {issue.reporter for issue in same_wave_reports[pair]}:
-                            reporter_evidence.setdefault(reporter, []).append(evidence)
+                    reporter_evidence.setdefault(issue.reporter, []).append(evidence)
                     paired_originals.update({output: contents[output] for output in pair})
-                    for output, selection in same_wave_selections[pair].items():
-                        attempt_issues.setdefault(output, []).extend(same_wave_reports[pair])
-                        if output in selected:
-                            previous = selected[output]
-                            assert previous.scope is not None and selection.scope is not None
-                            selection = replace(
-                                selection,
-                                scope=(previous.scope[0] | selection.scope[0], previous.scope[1] | selection.scope[1]),
-                                same_wave_context=f"{previous.same_wave_context}\n\n{selection.same_wave_context}",
-                            )
-                        selected[output] = selection
+                    for output, selection in same_wave_selections[key].items():
+                        attempt_issues.setdefault(output, []).append(issue)
+                        rewrite = selected.setdefault(output, _DesignRewrite(selection.before, ""))
+                        rewrite.reports += ((issue, selection),)
+                        rewrite.same_wave_context = "\n\n".join(filter(None, [
+                            rewrite.same_wave_context, evidence, selection.same_wave_context,
+                        ]))
+                        attempt_rewrites[output] = rewrite
 
                 pending: dict[str, _PendingRewrite] = {}
                 for output in sorted(set(wave_targets) | selected.keys(), key=rank.__getitem__):
@@ -1979,24 +2056,22 @@ def _reconcile_upstream_design(
             # Check rewritten documents first. Only third-party reporters still
             # need regeneration, with the same gate applied to every draft.
             stage, document = "check rewritten documents", None
-            enforce_design_consistency(project_root, config, complete=True, drafts=drafts, allow_missing=True)
+            enforce_design_consistency(
+                project_root, config, complete=True, drafts=drafts, allow_missing=True, required=bool(same_wave_reports),
+            )
             for reporter in reporters:
-                if reporter in rewrites and reporter not in reporter_evidence:
+                if reporter in rewrites:
                     continue
                 stage, document = "regenerate reporter", reporter
                 peers = {path for issue in reports_by_output[reporter] for path in issue.documents}
                 evidence = "\n\n".join(reporter_evidence.get(reporter, ()))
-                before = drafts[reporter] if reporter in rewrites else contents[reporter]
-                if reporter in rewrites:
-                    evidence += f"\n\nPreserve the reconciled decisions in this draft:\n{before}"
+                before = contents[reporter]
                 results[reporter] = generate_artifact(
                     artifact=by_output[reporter], drafts=drafts,
                     context=context(peers - {reporter}), body_max_retries=0,
                     feedback="\n\n".join(filter(None, [
                         feedback,
-                        "The cited upstream documents have been rewritten. Check them again. "
-                        "Report any remaining disagreements. Clear reports resolved by the provisional decisions.\n"
-                        + str(last_error),
+                        f"{recheck}\n{last_error}",
                         evidence,
                     ])),
                 )
@@ -2004,7 +2079,10 @@ def _reconcile_upstream_design(
                 assert rewritten is not None
                 validate_operation_flow_update(before or "", rewritten, reporter)
             stage, document = "check regenerated documents", None
-            enforce_design_consistency(project_root, config, complete=True, drafts=drafts, allow_missing=not complete)
+            enforce_design_consistency(
+                project_root, config, complete=True, drafts=drafts, allow_missing=not complete,
+                required=bool(same_wave_reports),
+            )
         except (OSError, ValueError) as exc:
             if stage == "rewrite" and document in attempt_rewrites and attempt_rewrites[document].selecting_scope:
                 stage = "select edit scope"
@@ -2044,11 +2122,15 @@ def _reconcile_upstream_design(
                     fromfile=f"{output} ({label})", tofile=f"{output} (provisional)", n=1, lineterm="",
                 ))
         change = "\n".join(diff)
-        entries = [
-            {"reporter": issue.reporter, "documents": issue.documents, "quote": issue.quote,
-             "rewritten": output, "change": change, "review_dependents": review}
-            for output in targets_written if output in updates for issue in attempt_issues[output]
-        ]
+        entries = []
+        for output in targets_written:
+            if output not in updates:
+                continue
+            rewrite = attempt_rewrites[output]
+            reports = (rewrite.audit_reports() if len(rewrite.reports) > 1
+                       else [asdict(issue) for issue in attempt_issues[output]])
+            for report in reports:
+                entries.append(report | {"rewritten": output, "change": change, "review_dependents": review})
         _publish_reconciled_design(project_root, paths, snapshots, updates, entries)
         return results[reporters[0]]
     _report_reconciliation_failure(
@@ -2091,13 +2173,22 @@ def _publish_reconciled_design(
         if (log.read_bytes() if log.is_file() else None) != previous_log:
             raise ValueError("Design reconciliation log changed during publication; retry generation")
         pending_log.replace(log)
-    except BaseException:
+    except BaseException as exc:
+        failures = []
         for output in reversed(written):
             previous = snapshots[output]
-            if previous is None:
-                paths[output].unlink(missing_ok=True)
-            else:
-                paths[output].write_bytes(previous)
+            path = paths[output]
+            try:
+                if (path.read_bytes() if path.is_file() else None) == previous:
+                    continue
+                if previous is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_bytes(previous)
+            except OSError as error:
+                failures.append(f"{output}: {error}")
+        if failures:
+            raise OSError(f"{exc}\nCould not restore: {', '.join(failures)}") from exc
         raise
     finally:
         if pending_log is not None:
