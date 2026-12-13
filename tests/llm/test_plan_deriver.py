@@ -686,6 +686,8 @@ def test_plan_derive_meta_declares_only_files_the_task_writes():
         "For records the project must produce, list the files containing the code that produces them. "
         "For each outcome the project's tests can observe, have the responsible test task run the system, "
         "obtain the result and check it regardless of tool or measurement method. "
+        "That task must prepare the prerequisites (using this run's declared resources where setup is flexible) "
+        "and fail the test if any required condition is unmet. "
         "Omit from test tasks only the part that requires an independent external record "
         "no project test can obtain by exercising the system."
     )
