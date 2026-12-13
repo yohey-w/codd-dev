@@ -509,7 +509,7 @@ def test_plan_init_preserves_explicitly_disabled_design_consistency(
     if explicit_false:
         # Captured from the 3.46.0 planner at d943740 with the same project.
         assert sha256(prompts[0].encode("utf-8")).hexdigest() == (
-            "a5dff1737622da4eeab20dfe05793d35a72738e625f09664ed319c05de8b3f64"
+            "40c1e0ed4562d2ad74e0ae74e27f62fb29697cd0e952faa113a0609619e1d409"
         )
     assert result.exit_code == 0, result.output
     written = yaml.safe_load(config_path.read_text(encoding="utf-8"))

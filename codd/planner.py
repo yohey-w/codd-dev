@@ -1479,7 +1479,7 @@ def _build_plan_init_prompt(
         "",
         "User instruction:",
         "以下の要件定義書を読み、このプロジェクトに必要な設計成果物・依存順序・artifactごとのconventionsを判断し、wave_config形式のYAMLを出力せよ。",
-        "要件に明示された範囲で『違反したらリリース不可の制約』をconventionsとして抽出し、該当する各artifactに必ず割り当てること。",
+        "要件の範囲を保ち、明示された制約と必然の制約を漏れなくconventions（『違反したらリリース不可の制約』）として抽出し、一つの出来事の別解釈を別々の義務にせず、該当する各artifactに必ず割り当てること。",
         "詳細設計waveが必要な場合は docs/detailed_design/ 配下に Mermaid 図を含む artifact を提案せよ。",
         "業務上のactor/action/state/outcomeがある場合は、実装前の設計artifactとしてOperational Behavior Modelを必ず担当させ、E2Eテスト側へ先送りしないこと。",
         *(

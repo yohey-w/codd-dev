@@ -154,7 +154,7 @@ def test_unselected_lineup_plan_and_generate_prompt_bytes(tmp_path, monkeypatch)
     assert "required_artifact_id" not in _entries(config_path)[0]
     generator.generate_wave(tmp_path, 1, ai_command="mock-ai")
     assert [sha256(prompt.encode()).hexdigest() for prompt in prompts] == [
-        "b7a2364ddaba07d060ff4c5a1c4c75e962635716fd3972aaad142881164226b3",
+        "c03b0ccb504e17c876ed6ab5f69338566c7c2aceb3ca39cc30c83d694cf44e71",
         "34ad4934de7287ebcd51cf1db6462b37a3334f2120fb5ef59fb806a5cad61516",
     ]
 
@@ -737,10 +737,10 @@ def _ordering_entry(artifact_id, *dependencies):
 
 
 @pytest.mark.parametrize(("case", "expected"), [
-    ("no_rule", "9beff23f367c785c6f4d36b2a8c17bcb59d26203675c8caa745cc4175834b0cc"),
-    ("api_only", "524271e8d383f2356eaf60f08179a5a1b0ef0da0ceb19efed4616d89a776cd24"),
-    ("flow_only", "89a41a39f9758c25462a266f9cd465c6eac0c6d17b25d923e4324aa937ccd487"),
-    ("plain_init", "1421ee756deae32410b4c8777978adb7b35744b1fc8d0e8dadf8a259063684ff"),
+    ("no_rule", "fc6bd5af6a3494c20ff7c37681f3f19b0fc9a42f82f03c65b0c9b1df868afe46"),
+    ("api_only", "0098eab7d953a34d21330857facbf876208d4688fe35e2b18794c9f2f39b37fa"),
+    ("flow_only", "0437fc263935762adb6a967feedc3319014fe1b34f9810ce04591fc1c1b38d20"),
+    ("plain_init", "02197a23166c00a4a2d227877161a2ce544b8b0a97d348e0cf020f2b7a0a41da"),
 ])
 def test_ordering_unaffected_plans_match_badf2db(tmp_path, monkeypatch, case, expected):
     config_path, catalog = _ordering_project(tmp_path, web=case != "no_rule")
