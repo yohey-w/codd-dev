@@ -29,6 +29,11 @@ NO_VERIFICATION_GUIDANCE = (
     "Do not write verification conditions or test viewpoints in this document because they belong "
     "in the test strategy's verifiable-behavior table."
 )
+RETAIN_DESIGN_GUIDANCE = (
+    "Apply all conventions and retain the design rules, boundaries, outcomes, completion conditions, "
+    "operational steps and release decisions owned here, including when to stop or recover, while referring "
+    "to the test strategy for test procedures and their pass criteria without repeating them or inventing IDs."
+)
 REQUIREMENTS_VB_GUIDANCE = (
     "Also enumerate verifiable behaviors directly from the requirements documents, including requirements "
     "that no dependency design document covers."
@@ -131,6 +136,7 @@ def test_design_reconciliation_prompt_traces_verification_conditions(tmp_path, m
     [
         ("docs/requirements/import.md", False), ("docs/requirements.md", False), ("REQUIREMENTS.md", False),
         ("docs/design/import.md", True), ("docs/detailed_design/import.md", True),
+        ("docs/infra/import.md", True),
         ("docs/plan/import.md", True), ("docs/governance/import.md", True), ("docs/operations/import.md", True),
         ("docs/other/import.md", False), (STRATEGY_OUTPUT, False), (REFERENCE_OUTPUT, False),
     ],
@@ -150,7 +156,10 @@ def test_generation_routes_verification_guidance_by_document_type(output, omit, 
     if omit:
         assert prompt.count(NO_VERIFICATION_GUIDANCE) == 1
         assert all(line not in prompt for line in VERIFICATION_GUIDANCE.splitlines())
-        assert prompt == baseline.replace(VERIFICATION_GUIDANCE, NO_VERIFICATION_GUIDANCE).replace(
+        expected = NO_VERIFICATION_GUIDANCE
+        if output in {"docs/infra/import.md", "docs/operations/import.md"}:
+            expected += "\n" + RETAIN_DESIGN_GUIDANCE
+        assert prompt == baseline.replace(VERIFICATION_GUIDANCE, expected).replace(
             " and verification measure", "",
         )
     else:
@@ -219,6 +228,27 @@ def test_test_document_reconciliation_keeps_verification_guidance(output, tmp_pa
         _assert_verification_guidance(prompt)
         assert NO_VERIFICATION_GUIDANCE not in prompt
         assert REQUIREMENTS_VB_GUIDANCE not in prompt
+
+
+@pytest.mark.parametrize("reader", ["requirement_reconciliation", "vb_references"])
+@pytest.mark.parametrize("on_disk", [False, True], ids=["pending", "existing"])
+def test_pinning_one_reader_keeps_verification_guidance_for_the_other(tmp_path, reader, on_disk):
+    output = "docs/infra/import.md"
+    target = tmp_path / output
+    target.parent.mkdir(parents=True)
+    if on_disk:
+        target.write_text("# Import\n", encoding="utf-8")
+    if reader == "requirement_reconciliation":
+        config = {
+            "acceptance_evidence": {"docs": ["docs/requirements.md"]},
+            "requirement_reconciliation": {"docs": [output]},
+        }
+    else:
+        config = {"test_coverage": {"docs": [STRATEGY_OUTPUT]}}
+        alias = tmp_path / REFERENCE_OUTPUT
+        alias.parent.mkdir()
+        alias.symlink_to(target)
+    assert not generator._omit_verification_conditions(tmp_path, config, output)
 
 
 def test_documents_the_readers_reach_keep_verification_guidance(tmp_path):

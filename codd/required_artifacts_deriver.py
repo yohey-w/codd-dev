@@ -533,6 +533,7 @@ Default candidate artifacts for this project type:
 Rules:
 - List each candidate ID exactly once, in required_artifacts or omitted_artifacts.
 - Select every always_required candidate. Use the candidate conditions for the other selections.
+- For each conditional candidate you select, explain its distinct responsibility based on the cited requirements and recorded decisions. Preserve all explicit and necessarily implied constraints without treating alternative readings of one event as separate obligations or inventing events to justify a separate document.
 - Add a new artifact ID only if the requirements need a separate artifact beyond the candidates.
 - Every selected artifact, including additions, needs a rationale and at least one requirement_ids reference to an actual R marker that supports it.
 - Every R marker must be referenced by at least one selected artifact or listed once in unassigned_requirements with a rationale. Use unassigned only where no design artifact is needed.
