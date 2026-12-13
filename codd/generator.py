@@ -82,6 +82,7 @@ from codd.test_environment import (
 from codd.verifiable_behavior_audit import (
     VB_BLOCKER_SCOPE_GUIDANCE,
     VB_TEST_EXECUTION_GUIDANCE,
+    _DEFAULT_VB_DOC_DIR,
     _design_dod_ids,
     discover_vb_documents,
     is_canonical_vb_doc,
@@ -425,6 +426,10 @@ _TEST_DOC_CANONICAL_VB_HEAD = [
     "- A design obligation whose outcome has no caller-facing surface (for example a record that is persisted and never shown to any actor) still gets its own VB rows: express each as the triggering public action and the persisted state read back through the verification means the design designates.",
     "- Declare a VB for every outcome the project's tests can observe by running the system, even through an external system or in a required environment. Where setup is flexible, choose a setup this run can provide using declared resources, preserving the event, conditions and measurements required by the requirements and owning design. Cover both obtaining and checking the result regardless of tool or measurement method. The sole exception is the part that requires an independent external record no project test can obtain by exercising the system. Keep that part out of the VB table and state it in prose as an acceptance or release criterion with the required record and explicit pass/fail criteria.",
     "- Treat design-time `operation_flow` records as the authoritative source for operational test obligations. Do not invent E2E-only behavior that is absent from requirements or design; instead flag missing design obligations.",
+    "- For expectations owned elsewhere, identify the relevant entry by citing the owning document and its section "
+    "or specification ID without reproducing the owner's statements or mapping table rows in any section. "
+    "Keep each VB's input, observable outcome and scenario, and follow the specified comparison rules, "
+    "matching fixed values exactly.",
 ]
 
 _TEST_DOC_REFERENCE_VB_HEAD = [
@@ -2922,7 +2927,10 @@ def _infer_doc_type(output_path: str) -> str:
 
 
 def _omit_verification_conditions(project_root: Path, config: dict[str, Any], output: str) -> bool:
-    if _infer_doc_type(output) not in {"design", "plan", "governance", "operations"}:
+    if (
+        _infer_doc_type(output) not in {"design", "plan", "governance", "operations"}
+        and not is_behavior_owner_document(output)
+    ):
         return False
 
     # Any doubt keeps the original guidance.
@@ -2947,11 +2955,15 @@ def _omit_verification_conditions(project_root: Path, config: dict[str, Any], ou
         if target.exists():
             return target.is_file() and not any(doc.exists() and target.samefile(doc) for doc in read_docs)
 
-        # The readers cannot discover a pending file. Keep the original
-        # guidance if it could become a configured file or be read under a pin.
+        # Readers cannot discover a pending file through a dangling link.
+        # Resolve each reader's configured paths or its default search locations.
+        acceptance_docs = acceptance_docs or (
+            "docs/requirements", "docs/requirements.md", "REQUIREMENTS.md", "requirements.md",
+        )
         coverage = config.get("test_coverage")
         coverage_docs = coverage.get("docs") if isinstance(coverage, dict) else None
-        coverage_docs = coverage_docs if isinstance(coverage_docs, list) else []
+        if not isinstance(coverage_docs, list) or not coverage_docs:
+            coverage_docs = [_DEFAULT_VB_DOC_DIR]
         return not any(
             target.is_relative_to(path)
             for entry in (*acceptance_docs, *coverage_docs)
@@ -3376,6 +3388,13 @@ def _build_generation_prompt(
 
     if artifact.required_artifact_scope:
         lines.extend(["", *_required_artifact_scope_guidance(artifact)])
+        # Infrastructure owners use the generic document template.
+        if omit_verification_conditions and doc_type in {"document", "operations"}:
+            lines.append(
+                "- Apply all conventions and preserve design rules, boundaries, outcomes, completion conditions, "
+                "operational steps and release criteria here, referring to the test strategy for test procedures "
+                "and pass criteria without restating them under any heading or inventing IDs."
+            )
 
     lines.extend(
         [

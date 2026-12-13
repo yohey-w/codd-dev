@@ -131,6 +131,7 @@ def test_design_reconciliation_prompt_traces_verification_conditions(tmp_path, m
     [
         ("docs/requirements/import.md", False), ("docs/requirements.md", False), ("REQUIREMENTS.md", False),
         ("docs/design/import.md", True), ("docs/detailed_design/import.md", True),
+        ("docs/infra/import.md", True),
         ("docs/plan/import.md", True), ("docs/governance/import.md", True), ("docs/operations/import.md", True),
         ("docs/other/import.md", False), (STRATEGY_OUTPUT, False), (REFERENCE_OUTPUT, False),
     ],

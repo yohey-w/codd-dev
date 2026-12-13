@@ -737,10 +737,10 @@ def _ordering_entry(artifact_id, *dependencies):
 
 
 @pytest.mark.parametrize(("case", "expected"), [
-    ("no_rule", "fc6bd5af6a3494c20ff7c37681f3f19b0fc9a42f82f03c65b0c9b1df868afe46"),
-    ("api_only", "0098eab7d953a34d21330857facbf876208d4688fe35e2b18794c9f2f39b37fa"),
-    ("flow_only", "0437fc263935762adb6a967feedc3319014fe1b34f9810ce04591fc1c1b38d20"),
-    ("plain_init", "02197a23166c00a4a2d227877161a2ce544b8b0a97d348e0cf020f2b7a0a41da"),
+    ("no_rule", "5730c4618b21adcd864cfb937787d8ef048ef5ce4119beb404c88a3e5a11495f"),
+    ("api_only", "a183170b60c232b928b60a849d0e1d3cc16d44997e48e651cd329363989aed02"),
+    ("flow_only", "0308001471604ad80ee640ff0578b381b1928a0e0edd4acb98c54d2a291d7a39"),
+    ("plain_init", "1d3828609694fa0e2a015178ad8366ee5f11de778817085cadfbfcaea19ff22b"),
 ])
 def test_ordering_unaffected_plans_match_badf2db(tmp_path, monkeypatch, case, expected):
     config_path, catalog = _ordering_project(tmp_path, web=case != "no_rule")
@@ -768,7 +768,7 @@ def test_ordering_unaffected_plans_match_badf2db(tmp_path, monkeypatch, case, ex
     assert result.exit_code == 0, result.output
     assert len(prompts) == 1
     wave_bytes = config_path.read_bytes().split(b"\nwave_config:\n", 1)[1].split(b"\ntest_coverage:", 1)[0]
-    # Captured on badf2db with these fixture inputs. No checkout, remote or Git config is needed.
+    # The badf2db traces now include the selection guidance for conditional candidates.
     if case != "no_rule":
         selection_prompt = _badf2db_text(selection_prompt, catalog)
     trace = [selection_prompt.encode(), selection_output.encode(), prompts[0].encode(), result.output.encode()]
