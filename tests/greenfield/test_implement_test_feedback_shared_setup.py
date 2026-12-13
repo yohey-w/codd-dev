@@ -207,6 +207,16 @@ def test_shared_setup_keeps_cases_outside_isolation_budget(tmp_path, monkeypatch
     assert not revised(fixture.root, HELPER) and not record["stop"]
 
 
+def test_shared_setup_accepts_a_test_that_was_already_skipped(tmp_path, monkeypatch):
+    original = {A: "failed", B: "failed", C: "skipped"}
+    fixed = {A: "passed", B: "passed", C: "skipped"}
+    fixture = shared_project(tmp_path, monkeypatch, lambda: fixed, baseline=original)
+    [record] = fixture.drive(1)["rounds"]
+    attempt = record["attempts"][-1]
+    assert attempt["owner"] == "helper" and attempt["decision"] == "accepted"
+    assert revised(fixture.root, HELPER)
+
+
 @pytest.mark.parametrize("replacement", [
     "assert active is not None", "if not active:\n    assert not active",
     "try:\n    assert not active\nexcept AssertionError:\n    pass", "lost-call",

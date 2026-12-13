@@ -1189,7 +1189,7 @@ class _Feedback:
             # A suite-only regression can pass every isolated run.
             for case, status in baseline.cases.items():
                 outcome = observed.cases.get(case)
-                if outcome not in ("passed", "failed"):
+                if outcome not in ("passed", "failed") and not (status == outcome == "skipped"):
                     return f"shared setup did not run a previously collected test: {case}"
                 if candidate is not None and status == "passed" and candidate[case] == outcome == "failed":
                     return f"previously passing test failed in both full suites: {case}"
