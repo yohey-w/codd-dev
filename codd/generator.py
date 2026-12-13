@@ -71,7 +71,7 @@ from codd.project_types import (
     validate_declared_test_environment,
 )
 from codd.requirement_appendix import protect_requirement_appendix, with_requirement_appendix
-from codd.requirement_reconciliation import discover_requirement_docs
+from codd.requirement_reconciliation import discover_requirement_docs, requirement_reconciliation_settings
 from codd.requirements_meta import normalize_operation_flow, ui_pattern_choices
 from codd.test_environment import (
     EnvironmentDocumentRole,
@@ -942,15 +942,18 @@ _RECONCILIATION_GUIDANCE = (
 )
 
 
-def _verification_guidance(omit_verification_conditions: bool) -> str:
-    return (
-        _NO_VERIFICATION_CONDITIONS_GUIDANCE if omit_verification_conditions
-        else _VERIFICATION_CONDITION_GUIDANCE
-    )
-
-
-def _reconciliation_guidance(omit_verification_conditions: bool) -> str:
-    return _RECONCILIATION_GUIDANCE + _verification_guidance(omit_verification_conditions)
+def _verification_guidance(omit_verification_conditions: bool, doc_type: str) -> str:
+    if not omit_verification_conditions:
+        return _VERIFICATION_CONDITION_GUIDANCE
+    guidance = _NO_VERIFICATION_CONDITIONS_GUIDANCE
+    # Infrastructure owners use the generic document template.
+    if doc_type in {"document", "operations"}:
+        guidance += (
+            "\nApply all conventions and retain the design rules, boundaries, outcomes, completion conditions, "
+            "operational steps and release decisions owned here, including when to stop or recover, while referring "
+            "to the test strategy for test procedures and their pass criteria without repeating them or inventing IDs."
+        )
+    return guidance
 
 
 def _reconciliation_body(body: str) -> tuple[str, str, str, list[str]]:
@@ -1136,6 +1139,8 @@ class _DesignRewrite:
         if requirements:
             context += f"\n\nRequirement documents:\n{requirements}"
         context = with_requirement_appendix(context, project_root)
+        verification = _verification_guidance(omit_verification_conditions, _infer_doc_type(artifact.output))
+        guidance = _RECONCILIATION_GUIDANCE + verification
         # Select each earlier-wave issue separately when it overlaps a pair.
         # Only the request for the full proposal uses the union of the scopes.
         selections = [selection for _, selection in self.reports] or [self]
@@ -1145,7 +1150,7 @@ class _DesignRewrite:
                 selection.scope_response = None
                 selection.scope = selection._select_scope(
                     artifact, lines, len(prefix.splitlines()), numbered, context, ai_command,
-                    omit_verification_conditions=omit_verification_conditions,
+                    guidance=guidance,
                 )
                 self.selecting_scope = False
         if len(selections) > 1:
@@ -1168,11 +1173,10 @@ class _DesignRewrite:
             environment_rules += "\n"
         report = f"Reported disagreements:\n{self.reasons}\n\n" if self.reasons else ""
         reference_heading = "Fixed dependency documents"
-        guidance = _reconciliation_guidance(omit_verification_conditions)
         frontmatter = ""
         if self.same_wave_context:
             reference_heading = "Reference documents"
-            guidance = f"{self.same_wave_context}\n\n{_verification_guidance(omit_verification_conditions)}"
+            guidance = f"{self.same_wave_context}\n\n{verification}"
             frontmatter = _reconciliation_frontmatter(self.before, original.body)
         prompt = _inject_lexicon(
             f"Reconcile the Markdown document at {artifact.output}.\nNode ID: {artifact.node_id}\n"
@@ -1225,7 +1229,7 @@ class _DesignRewrite:
 
     def _select_scope(
         self, artifact: WaveArtifact, lines: list[str], line_offset: int, numbered: str, context: str, ai_command: str,
-        *, omit_verification_conditions: bool = False,
+        *, guidance: str,
     ) -> tuple[set[int], set[int]]:
         # When the whole document makes just one declared claim in one prose
         # line, that line and its declaration already locate the only decision.
@@ -1244,7 +1248,7 @@ class _DesignRewrite:
         response = _invoke_ai_command(ai_command, (
             f"Select reconciliation edit locations in {artifact.output}.\n"
             f"Reported disagreements:\n{self.reasons}\n\nFixed dependency documents:\n{context}\n\n"
-            f"{_reconciliation_guidance(omit_verification_conditions)}\n\n"
+            f"{guidance}\n\n"
             "Select only the individual lines that must change or be removed to resolve these disagreements, "
             "including affected table rows, anchors and codd-behavior declarations. Also select positions for any "
             "necessary new lines, such as the provisional decision and boundary declarations. Preserve all "
@@ -2939,34 +2943,45 @@ def _omit_verification_conditions(project_root: Path, config: dict[str, Any], ou
         if target is None:
             return False
 
-        # Ask the readers the way the audits do, defaults included.
+        # Acceptance can override the requirement paths for its own reader only.
+        requirement_docs = requirement_reconciliation_settings(config).docs
         acceptance_docs = acceptance_settings(config).docs
-        discovery_config: dict[str, Any] = dict(config)
-        if acceptance_docs:
-            overlay = dict(discovery_config.get("requirement_reconciliation") or {})
+        read_docs = discover_requirement_docs(project_root, config)
+        if acceptance_docs != requirement_docs:
+            overlay = dict(config.get("requirement_reconciliation") or {})
             overlay["docs"] = list(acceptance_docs)
-            discovery_config["requirement_reconciliation"] = overlay
-        read_docs = (
-            *discover_requirement_docs(project_root, discovery_config),
-            *discover_vb_documents(project_root, config=config),
-        )
+            acceptance_config = {**config, "requirement_reconciliation": overlay}
+            read_docs.extend(discover_requirement_docs(project_root, acceptance_config))
+
+        # Pinning the VB registry does not restrict the reference audit.
+        coverage = config.get("test_coverage")
+        coverage_docs = coverage.get("docs") if isinstance(coverage, dict) else None
+        if not isinstance(coverage_docs, list):
+            coverage_docs = []
+        read_docs.extend(discover_vb_documents(project_root, config=config))
+        if coverage_docs:
+            read_docs.extend(discover_vb_documents(project_root))
+
         if target in read_docs:
             return False
         if target.exists():
             return target.is_file() and not any(doc.exists() and target.samefile(doc) for doc in read_docs)
 
-        # Readers cannot discover a pending file through a dangling link.
-        # Resolve each reader's configured paths or its default search locations.
-        acceptance_docs = acceptance_docs or (
-            "docs/requirements", "docs/requirements.md", "REQUIREMENTS.md", "requirements.md",
-        )
-        coverage = config.get("test_coverage")
-        coverage_docs = coverage.get("docs") if isinstance(coverage, dict) else None
-        if not isinstance(coverage_docs, list) or not coverage_docs:
-            coverage_docs = [_DEFAULT_VB_DOC_DIR]
+        # Readers can miss a pending file behind a dangling link. Default
+        # directories are searched for Markdown, default filenames are exact.
+        search_dirs = [_DEFAULT_VB_DOC_DIR]
+        if not requirement_docs:
+            search_dirs.append("docs/requirements")
+            for filename in ("docs/requirements.md", "REQUIREMENTS.md", "requirements.md"):
+                if target == resolve_project_path(project_root, filename):
+                    return False
+        if target.match("*.md") and any(
+            resolve_project_path(project_root, directory) in target.parents for directory in search_dirs
+        ):
+            return False
         return not any(
             target.is_relative_to(path)
-            for entry in (*acceptance_docs, *coverage_docs)
+            for entry in (*requirement_docs, *acceptance_docs, *coverage_docs)
             if (path := resolve_project_path(project_root, entry)) is not None
         )
     except Exception:
@@ -3271,7 +3286,7 @@ def _build_generation_prompt(
             "Before finalizing, self-check that every capability and constraint mentioned in the depends_on documents is represented in the document body.",
         ])
     lines.extend([
-        _verification_guidance(omit_verification_conditions),
+        _verification_guidance(omit_verification_conditions, doc_type),
         "Use concrete tool names, framework names, services, table names, endpoints, thresholds, counts, and timelines wherever applicable.",
         "Never use vague placeholders such as '推奨なし', '要検討', or 'TBD'.",
         f"Prefer a structure that covers: {preferred_sections}.",
@@ -3388,13 +3403,6 @@ def _build_generation_prompt(
 
     if artifact.required_artifact_scope:
         lines.extend(["", *_required_artifact_scope_guidance(artifact)])
-        # Infrastructure owners use the generic document template.
-        if omit_verification_conditions and doc_type in {"document", "operations"}:
-            lines.append(
-                "- Apply all conventions and preserve design rules, boundaries, outcomes, completion conditions, "
-                "operational steps and release criteria here, referring to the test strategy for test procedures "
-                "and pass criteria without restating them under any heading or inventing IDs."
-            )
 
     lines.extend(
         [
