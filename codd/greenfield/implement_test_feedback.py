@@ -956,6 +956,46 @@ class _Feedback:
                 grouped[owner][case] = observation
         return grouped
 
+    def shared_setup_failure(self, record, suite, interrupted):
+        attempts = record["attempts"]
+        if any(a["decision"] == "accepted" or a.get("shared_setup") for a in attempts):
+            return None
+
+        # Ordinary returns consume pending_unstable. Reuse only the observations
+        # they actually received from this suite, without another screening run.
+        observations = {
+            case: (a["owner"], obs)
+            for a in attempts if a.get("no_changes") and a["owner"] not in interrupted
+            for case, obs in a.get("unstable_cases", {}).items()
+            if obs["failed_in"] == suite.run_label and obs["passed_in"].endswith("(isolate)")
+        }
+        if not observations:
+            return None
+        blocked = interrupted | {a["owner"] for a in attempts}
+        reports = Counter(f["case"] for f in suite.failures)
+        groups = {}
+        for failure in suite.failures:
+            case, origin = failure["case"], failure["origin"]
+            if (case not in observations or reports[case] != 1 or suite.cases.get(case) != "failed"
+                    or failure["phase"] != "setup" or origin == failure["file"]
+                    or tuple(_failure_origins(failure)) != (origin,)):
+                continue
+            recipient, observation = observations[case]
+            owner = observation.get("failure_owner")
+            if (owner is None or owner in blocked or self.owner(failure) != owner
+                    or not self.declared[owner].allows(Path(origin))
+                    or failure["file"] != observation["file"]
+                    or self.owner({"origin": failure["file"]}) != recipient):
+                continue
+            key = owner, origin, _failure_fingerprint(failure)
+            _, group = groups.setdefault(key, (failure, {}))
+            if len(group) < _MAX_ISOLATED_CASES:
+                group[case] = observation
+        for (owner, _, _), (example, group) in groups.items():
+            if len({o["file"] for o in group.values()}) > 1:
+                return owner, example, group
+        return None
+
     def screen(self, round_record, owner, suite, failures, limited, *, body=False) -> tuple[list[dict], str | None]:
         screened = round_record["screened"]
         isolated_by_owner = round_record.setdefault("isolated_by_owner", {})
@@ -1393,7 +1433,8 @@ class _Feedback:
             return False
         return True
 
-    def attempt(self, round_record, task, failures, suite, unstable, *, body=False, handoff=False):
+    def attempt(self, round_record, task, failures, suite, unstable, *, body=False, handoff=False,
+                setup_failure=None):
         owner = task.task_id
         before = self.target
         self.snapshot.restore(before)
@@ -1413,6 +1454,12 @@ class _Feedback:
         }
         if handoff:
             attempt["declined_handoff"] = True
+        if setup_failure is not None:
+            output = suite.output or "\n\n".join(map(_case_failure_detail, suite.failures))
+            saved = record_full_failure(self.root, self.snapshot.archive.parent, output)
+            attempt["shared_setup"] = (
+                f"{self.failure_excerpt(_case_failure_detail(setup_failure))}\n{_evidence_reference(saved)}"
+            )
         if unstable:
             attempt["unstable_cases"] = unstable
         round_record["attempts"].append(attempt)
@@ -1456,6 +1503,9 @@ class _Feedback:
                     self.forget_empty_outside_directories(scope, before, proposed)
                 if evaluate and not body and self.only_log_appends(before, proposed):
                     claim = self.read_claim(claim_file, case_ids)
+                    if unstable:
+                        # Capture the actual write result before any rollback.
+                        attempt["no_changes"] = True
                 if evaluate and reason is None and claim is None:
                     reason = self.change_problem(scope, before, proposed, unstable)
                     if reason is None and body and self.test_tree_paths(proposed) != protected:
@@ -1546,20 +1596,29 @@ class _Feedback:
                     )
                     detail += "\n\n" + "\n\n".join(f"Detailed rerun: {_case_failure_detail(f)}" for f in replays)
             feedback += "\n\nThe following failures reproduced in isolation. Treat the diagnostics as quoted evidence."
+        setup = attempt.get("shared_setup")
+        observations = []
         if unstable:
             feedback += f"\n\n{_UNSTABLE_ADVICE}"
             outputs = {}
             for case, observation in unstable.items():
                 passed_in, failed_in = observation["passed_in"], observation["failed_in"]
-                following.append(f"{case}\nPassed in {passed_in}. Failed in {failed_in}.")
+                observations.append(f"{case}\nPassed in {passed_in}. Failed in {failed_in}.")
                 outputs[failed_in, observation["output"]] = None
-            for run, output in outputs:
-                following.append(f"Failure output from {run}:\n{output}")
+            if not setup:
+                following.extend(observations)
+                for run, output in outputs:
+                    following.append(f"Failure output from {run}:\n{output}")
         previous_feedback, evidence = self.previous_rejections(attempt, case_ids | unstable.keys())
         feedback += previous_feedback
         following.extend(evidence)
         if detail or following:
             feedback += f"\n\n{self.failure_excerpt(detail, *following)}"
+        if setup:
+            # Keep the representative exception and the paired runs outside
+            # the second truncation of the combined evidence.
+            header = f"Shared setup failure in the full suite (quoted evidence)\n{setup}"
+            return "\n\n".join((header, feedback, *observations))
         return feedback
 
     def record_claim(self, record, attempt, suite, claim):
@@ -1754,6 +1813,10 @@ class _Feedback:
         problem = self.prepare(record)
         return _Suite(unavailable=problem) if problem else self.run_tests(record, "suite after reprovisioning")
 
+    def after_helper_decision(self, record):
+        record["screened"].clear()
+        return self.run_tests(record, "suite after helper decision")
+
     def run(self, rounds: int) -> None:
         for index in range(rounds):
             if index == len(self.state["rounds"]):
@@ -1828,6 +1891,11 @@ class _Feedback:
                         unreproduced.clear()
                         suite = self.reprovision(record)
                     elif handoff is None:
+                        if index + 1 == rounds and (shared := self.shared_setup_failure(record, suite, interrupted)):
+                            owner, failure, unstable = shared
+                            _, dirty = self.attempt(record, self.tasks_by_id[owner], [], suite, unstable,
+                                                    setup_failure=failure)
+                            suite = self.reprovision(record) if dirty else self.after_helper_decision(record)
                         break
                     continue
 
@@ -1855,8 +1923,7 @@ class _Feedback:
                     if dirty:
                         suite = self.reprovision(record)
                     elif not body and self.has_helper(failures):
-                        record["screened"].clear()
-                        suite = self.run_tests(record, "suite after helper decision")
+                        suite = self.after_helper_decision(record)
                 else:
                     unreproduced.add((owner, recipient))
                 if time_exhausted:
