@@ -517,7 +517,14 @@ def check_test_import_coherence(
                 checked_imports += 1
                 if provided is _UNKNOWN:
                     continue  # undecidable target → conservatively do not flag
-                missing = [n for n in names if n not in provided]
+                # ``from pkg import mod`` also binds a SUBMODULE of ``pkg`` (the import
+                # system loads ``pkg/mod.py`` on demand), so an in-tree child module is
+                # a provided name even when ``pkg/__init__`` never mentions it.
+                missing = [
+                    n
+                    for n in names
+                    if n not in provided and not index.resolves(f"{target_key}.{n}")
+                ]
                 for symbol in missing:
                     findings.append(
                         TestImportCoherenceFinding(

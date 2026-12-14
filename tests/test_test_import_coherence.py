@@ -128,6 +128,38 @@ class TestCoherentPasses:
         result = _check(tmp_path)
         assert result.passed, result.summary()
 
+    def test_submodule_of_helper_package_is_importable_by_name(self, tmp_path):
+        root = _base(tmp_path)
+        helpers = root / "tests" / "e2e" / "helpers"
+        helpers.mkdir(parents=True)
+        (root / "tests" / "e2e" / "__init__.py").write_text("")
+        (helpers / "__init__.py").write_text('"""Shared helpers."""\n')
+        (helpers / "http_client.py").write_text("def request():\n    return 1\n")
+        (root / "tests" / "e2e" / "test_api.py").write_text(
+            "from tests.e2e.helpers import http_client\n\n\n"
+            "def test_a():\n    assert http_client.request() == 1\n"
+        )
+        (root / "tests" / "e2e" / "test_rel.py").write_text(
+            "from .helpers import http_client\n\n\n"
+            "def test_b():\n    assert http_client.request() == 1\n"
+        )
+        result = _check(root)
+        assert result.passed, result.findings
+
+    def test_missing_name_next_to_a_real_submodule_is_still_flagged(self, tmp_path):
+        root = _base(tmp_path)
+        helpers = root / "tests" / "helpers"
+        helpers.mkdir()
+        (helpers / "__init__.py").write_text("")
+        (helpers / "http_client.py").write_text("def request():\n    return 1\n")
+        (root / "tests" / "test_api.py").write_text(
+            "from tests.helpers import http_client, ghost\n\n\n"
+            "def test_a():\n    assert http_client.request() == 1\n"
+        )
+        result = _check(root)
+        assert not result.passed
+        assert _symbols(result) == ["ghost"]
+
     def test_no_profile_stack_is_passing_noop(self, tmp_path):
         result = check_test_import_coherence(tmp_path, language="rust", project_name="x")
         assert result.passed
