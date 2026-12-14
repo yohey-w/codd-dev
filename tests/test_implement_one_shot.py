@@ -855,7 +855,7 @@ def test_greenfield_uses_same_routing_for_generation_and_feedback(project):
     assert (project.root / OUTPUT).read_text().endswith(existing)
 
 
-def test_verify_rederivation_preserves_one_shot_joint_test_edits(project, monkeypatch):
+def test_verify_rederivation_runs_one_shot_and_keeps_only_the_rederived_test(project, monkeypatch):
     from codd import implement_oracle
     from codd.greenfield import pipeline
     from codd.repair import verify_runner
@@ -889,9 +889,123 @@ def test_verify_rederivation_preserves_one_shot_joint_test_edits(project, monkey
     assert "verification passed after impl-blind test re-derivation" in result
     assert [role for role, _ in project.calls] == ["derive", "one-shot"]
     assert old_helper.rstrip() not in project.calls[1][1]
-    assert project.routing == [("one_shot", "complete_context", False)]
+    assert project.routing == [("one_shot", "test_rederivation", False)]
     assert (project.root / target).read_text().endswith(test_body)
-    assert (project.root / helper).read_text().endswith(helper_body)
+    # The re-derivation may change only the test it re-derives; the helper edit is reverted.
+    assert (project.root / helper).read_text() == old_helper
+
+
+def test_verify_rederivation_without_one_shot_is_not_reported_impl_blind(project, monkeypatch):
+    from codd import implement_oracle
+    from codd.greenfield import pipeline
+    from codd.repair import verify_runner
+
+    target = "tests/test_measure.py"
+    project.put(target, "# @generated-by: codd implement\ndef test_measure():\n    assert 1 == 1\n")
+    task = ImplementTaskRef("measure", DESIGN, ("tests",), expected_outputs=(target,))
+    project.plan(("measure", DESIGN, [target], []))
+    response = f"=== FILE: {target} ===\ndef test_measure():\n    assert 2 + 2 == 4\n"
+    project.configure(one_shot=False, normal=[response])
+    monkeypatch.setattr(pipeline, "_default_task_lister", lambda root: [task])
+    monkeypatch.setattr(implement_oracle, "run_implement_oracle_gate", lambda *args, **kwargs: None)
+    monkeypatch.setattr(verify_runner, "run_standalone_verify", lambda root: SimpleNamespace(passed=True))
+
+    result = pipeline._drive_test_rederivation(
+        project.root, SimpleNamespace(blocked_test_paths=[target]), project.config, None,
+        lambda message: None, run_repair=lambda result: pytest.fail("Unexpected repair call"),
+    )
+
+    # The configured command still runs (nothing stops), but a command that can
+    # read the project is never reported as impl-blind.
+    assert [role for role, _ in project.calls][-1] == "normal"
+    assert result.startswith("verification passed after test re-derivation (tasks: measure)")
+    assert "impl-blind" not in result
+
+
+def test_verify_rederivation_success_names_the_repairs_implementation_patches(project, monkeypatch):
+    from codd import implement_oracle
+    from codd.greenfield import pipeline
+    from codd.repair import verify_runner
+
+    target = "tests/test_measure.py"
+    project.put(target, "# @generated-by: codd implement\ndef test_measure():\n    assert 1 == 1\n")
+    task = ImplementTaskRef("measure", DESIGN, ("tests",), expected_outputs=(target,))
+    project.plan(("measure", DESIGN, [target], []))
+    response = f"=== FILE: {target} ===\ndef test_measure():\n    assert 2 + 2 == 4\n"
+    project.configure(normal=[response], **{"one-shot": [response]})
+    monkeypatch.setattr(pipeline, "_default_task_lister", lambda root: [task])
+    monkeypatch.setattr(implement_oracle, "run_implement_oracle_gate", lambda *args, **kwargs: None)
+    monkeypatch.setattr(verify_runner, "run_standalone_verify", lambda root: SimpleNamespace(passed=True))
+    # The repair fixed the implementation, then claimed the test was defective.
+    outcome = SimpleNamespace(blocked_test_paths=[target], partial_success_patches=["src/server.py"])
+
+    result = pipeline._drive_test_rederivation(
+        project.root, outcome, project.config, None,
+        lambda message: None, run_repair=lambda result: pytest.fail("Unexpected repair call"),
+    )
+
+    assert result == (
+        "verification passed after impl-blind test re-derivation (tasks: measure); "
+        "implementation patch(es) applied by the same repair: src/server.py"
+    )
+
+
+@pytest.mark.parametrize("with_steps", [True, False])
+def test_verify_rederivation_prompt_withholds_the_implementation_under_test(project, monkeypatch, with_steps):
+    """The prompt the re-derivation actually sends names the implementation under
+    test by path only (its own src output, a dependency's src, and steps naming
+    them) and still shows the test tree's helpers. Without approved steps the
+    declared-output and dependency renderers are the only way in."""
+    from codd import implement_oracle
+    from codd.greenfield import pipeline
+    from codd.repair import verify_runner
+
+    target = "tests/test_measure.py"
+    helper = "tests/helper.py"
+    own_src = "src/measure.py"
+    dep_src = "src/unit.py"
+    project.put(target, "# @generated-by: codd implement\ndef test_measure():\n    assert CURRENT_TEST_BODY\n")
+    project.put(helper, "HELPER_BODY_SHOWN = 1\n")
+    project.put(own_src, "OWN_SRC_BODY_SECRET = 1\ndef own_signature_secret(a, b):\n    return a\n")
+    project.put(dep_src, "DEP_SRC_BODY_SECRET = 1\ndef dep_signature_secret(x):\n    return x\n")
+    task = ImplementTaskRef("measure", DESIGN, ("tests", "src"), expected_outputs=(target, own_src))
+    project.plan(
+        ("helpers", DESIGN, [helper], []),
+        ("unit", DESIGN, [dep_src], []),
+        ("measure", DESIGN, [target, own_src], ["helpers", "unit"]),
+    )
+    project.config["implement"]["existing_output_files_prompt_limit"] = 24000
+    responses = {}
+    if with_steps:
+        project.config["ai_commands"]["impl_step_derive"] = f"{project.command} derive"
+        responses["derive"] = [json.dumps({"steps": [{
+            "id": "test_measure", "kind": "implementation", "rationale": "Revise the test.",
+            "source_design_section": "Build the unit.", "expected_outputs": [target, own_src, dep_src],
+            "approved": True,
+        }]})]
+    response = f"=== FILE: {target} ===\ndef test_measure():\n    assert 2 + 2 == 4\n"
+    project.configure(normal=[response], **{"one-shot": [response]}, **responses)
+    monkeypatch.setattr(pipeline, "_default_task_lister", lambda root: [task])
+    monkeypatch.setattr(implement_oracle, "run_implement_oracle_gate", lambda *args, **kwargs: None)
+    monkeypatch.setattr(verify_runner, "run_standalone_verify", lambda root: SimpleNamespace(passed=True))
+
+    pipeline._drive_test_rederivation(
+        project.root, SimpleNamespace(blocked_test_paths=[target]), project.config, None,
+        lambda message: None, run_repair=lambda result: pytest.fail("Unexpected repair call"),
+    )
+
+    roles = [role for role, _ in project.calls]
+    assert roles[-1] == "one-shot"
+    prompt = project.calls[-1][1]
+    for secret in ("OWN_SRC_BODY_SECRET", "own_signature_secret", "DEP_SRC_BODY_SECRET", "dep_signature_secret"):
+        assert secret not in prompt
+    assert "HELPER_BODY_SHOWN" in prompt
+    assert "CURRENT_TEST_BODY" in prompt
+    assert own_src in prompt and dep_src in prompt
+    assert f"--- DEPENDENCY ARTIFACT {dep_src} (implementation under test" in prompt
+    assert "--- BEGIN DEPENDENCY ARTIFACT tests/helper.py ---" in prompt
+    assert "NOT part of this invocation" in prompt
+    assert (project.root / own_src).read_text().startswith("OWN_SRC_BODY_SECRET")
 
 
 def test_unreadable_existing_output_named_only_in_approved_steps_uses_standard(project):

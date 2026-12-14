@@ -109,7 +109,7 @@ def test_y14_chunk_resume_overwrite_falls_back_in_c_and_t2(project, monkeypatch)
     assert (attempt["owner"], attempt["decision"]) == ("b", "accepted")
 
 
-def test_y14_red_t2_overwrite_does_not_spend_the_old_writers_budget(tmp_path):
+def test_y14_red_t2_overwrite_of_another_test_is_reverted_and_keeps_its_writer(tmp_path):
     a, b = _task("a", A_TEST), _task("b", B_TEST, design=OTHER_DESIGN)
     extra = _write(tmp_path, EXTRA, _header(DESIGN) + TESTS)
     other = _write(tmp_path, B_TEST, _header(OTHER_DESIGN) + TESTS)
@@ -117,8 +117,10 @@ def test_y14_red_t2_overwrite_does_not_spend_the_old_writers_budget(tmp_path):
     budget = {}
 
     def redraw(task, _):
-        assert task.task_id == "b"
-        _write(tmp_path, EXTRA, _header(OTHER_DESIGN) + TESTS)
+        if task.task_id == "b":
+            # A re-derivation of B_TEST that also rewrites a's test: the fence
+            # keeps only B_TEST, so the overwrite is reverted.
+            _write(tmp_path, EXTRA, _header(OTHER_DESIGN) + TESTS)
 
     def run(path):
         return run_test_rederivation(
@@ -128,10 +130,10 @@ def test_y14_red_t2_overwrite_does_not_spend_the_old_writers_budget(tmp_path):
         )
 
     assert run(B_TEST).rederived_tasks == ["b"]
+    assert extra.read_text() == _header(DESIGN) + TESTS
     second = run(EXTRA)
-    assert second.rederived_tasks == []
-    assert "budget already spent" in second.reason
-    assert budget == {"b": 1}
+    assert second.rederived_tasks == ["a"]
+    assert budget == {"b": 1, "a": 1}
 
 
 @pytest.mark.parametrize("reuse", ["different-task", "gate"])
