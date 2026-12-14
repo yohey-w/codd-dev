@@ -5996,7 +5996,8 @@ def _drive_test_rederivation(
         # The implement WRITE-FENCE (:4682-4684 vicinity) KEEPS the path resolver —
         # that's correct HERE (where MAY this task write). Ownership no longer uses it.
         # ``_from_verification`` withholds the implementation under test from the
-        # prompt and runs the draw on the one-shot command when one is configured.
+        # prompt and runs the draw on the one-shot command when one is configured;
+        # the tests being re-derived are always shown, in full.
         output_paths = (
             list(task.output_paths) if task.output_paths else _output_paths_for_task(config, task)
         )
@@ -6011,6 +6012,7 @@ def _drive_test_rederivation(
             use_derived_steps=True,
             feedback=feedback,
             _from_verification=True,
+            _rederived_tests=tuple(blocked_test_paths(current)),
         )
 
     def _oracle_check() -> Any:
@@ -6076,9 +6078,10 @@ def _drive_test_rederivation(
         last_verify.update(result=result, unchanged=before is not None and after == before)
         return result
 
-    # The prompt always withholds the implementation under test; the draw is
-    # impl-blind only when it also runs on the one-shot command (prompt only).
-    # Otherwise a command that can read the project may read the implementation.
+    # The prompt always withholds the implementation under test. The draw is
+    # called impl-blind only when it runs on the one-shot command (configured by
+    # the user to take the prompt alone; CoDD does not check what it can read).
+    # Otherwise the implement command may read the implementation.
     from codd.implementer import _ai_command_from_config
 
     blind = bool((_ai_command_from_config(config, "implement_one_shot") or "").strip())

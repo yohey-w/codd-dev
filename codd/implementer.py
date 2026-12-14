@@ -884,8 +884,8 @@ _IMPLEMENT_ROUTE_REASONS = {
     "no_usable_output": "The command exhausted its retries without usable output.",
     "syntax_gate": "Syntax or confusable-character validation exhausted its retries.",
     "test_rederivation": (
-        "A test is re-derived from the design; the one-shot command receives only the prompt, "
-        "which withholds the implementation under test."
+        "A test is re-derived from the design on the one-shot command; the prompt withholds the "
+        "implementation under test."
     ),
 }
 
@@ -918,8 +918,10 @@ class Implementer:
         _from_verification: bool = False,
         _single_attempt: bool = False,
         _feedback_outputs: DeclaredOutputs | None = None,
+        _rederived_tests: Collection[str] = (),
     ) -> None:
         self.project_root = Path(project_root).resolve()
+        self._rederived_tests = tuple(_rederived_tests)
         self.config = config if config is not None else _load_project_config(self.project_root)
         self.ai_command = ai_command
         self.use_derived_steps = _use_derived_steps_enabled(self.config, use_derived_steps)
@@ -977,13 +979,14 @@ class Implementer:
             if screen_flow_content
             else []
         )
-        # A test re-derivation (``_from_verification``) sees the test tree only:
-        # files outside it are the implementation under test and are named by
-        # path, never shown (the same line as a test-unit repair).
-        withhold = (
-            (lambda path: withheld_from_test_rederivation(path, self.config))
+        # A test re-derivation (``_from_verification``) sees test files only:
+        # other files are the implementation under test and are named by path.
+        # The tests it re-derives are always shown, in full.
+        rederivation = (
+            _RederivationScope.build(self.project_root, self.config, self._rederived_tests)
             if self._from_verification else None
         )
+        withhold = rederivation.withholds if rederivation is not None else None
         impl_steps_context = (
             _implementation_steps_context(
                 config=self.config,
@@ -1092,7 +1095,7 @@ class Implementer:
                 existing_output_coverage=coverage,
                 select_command=select_command if one_shot_command else None,
                 disk_feedback=disk_feedback,
-                withhold=withhold,
+                rederivation=rederivation,
             )
 
         def run_attempts() -> tuple[list[Path], _ExistingOutputCoverage]:
@@ -1262,7 +1265,7 @@ class Implementer:
         existing_output_coverage: _ExistingOutputCoverage,
         select_command: Callable[[_ExistingOutputCoverage, _DependencyArtifactCoverage], tuple[str, bool]] | None = None,
         disk_feedback: str | None = None,
-        withhold: Callable[[str], bool] | None = None,
+        rederivation: _RederivationScope | None = None,
     ) -> list[Path]:
         """One prompt -> invoke -> write pass; the file-output contract boundary.
 
@@ -1307,7 +1310,7 @@ class Implementer:
             dependency_coverage=dependency_coverage,
             disk_edits=disk_edits,
             disk_feedback=disk_feedback,
-            **({"withhold": withhold} if withhold is not None else {}),
+            **({"rederivation": rederivation} if rederivation is not None else {}),
         )
         prompt = generator_module._inject_project_context(base_prompt, self.project_root)
         one_shot = False
@@ -1423,6 +1426,7 @@ def implement_tasks(
     _from_verification: bool = False,
     _single_attempt: bool = False,
     _feedback_outputs: DeclaredOutputs | None = None,
+    _rederived_tests: Collection[str] = (),
     **_ignored: Any,
 ) -> list[ImplementationResult]:
     project_root = Path(project_root).resolve()
@@ -1460,6 +1464,7 @@ def implement_tasks(
         use_derived_steps=use_derived_steps,
         _from_verification=_from_verification,
         **({"_single_attempt": True, "_feedback_outputs": _feedback_outputs} if _single_attempt else {}),
+        **({"_rederived_tests": tuple(_rederived_tests)} if _rederived_tests else {}),
     ).run_implement(spec, feedback=feedback)
     return [result]
 
@@ -2939,22 +2944,76 @@ _WITHHELD_FROM_REDERIVATION = "implementation under test — content withheld wh
 def withheld_from_test_rederivation(path: str, config: dict[str, Any]) -> bool:
     """Whether a test re-derivation must not see ``path``'s content.
 
-    Every file outside the test tree is the implementation under test. The test
-    tree is decided by the same classifier that keeps a test-unit repair from
-    seeing its SUT (``is_test_related_implement``), so both stop at one line:
-    the path is named, its content and signatures are not shown.
+    A file is shown when the existing classifiers call it a test file
+    (``_is_test_authoring_path``: the configured test dirs, test directory
+    names and the unambiguous test-file naming, so a test placed next to its
+    source is recognised) or a test-harness file (``_is_oracle_artifact``:
+    ``conftest.py``, test-runner configuration). Every other file is the
+    implementation under test: the prompt names its path and adds none of its
+    content or signatures.
     """
-    return not is_test_related_implement(config, design_node=None, output_paths=[str(path)])
+    from codd.repair.auto_scope_guard import _is_oracle_artifact
+
+    text = str(path)
+    return not (_is_test_authoring_path(text, config) or _is_oracle_artifact(text))
+
+
+def _normalized_project_path(text: Any) -> str:
+    value = str(text or "").strip().replace("\\", "/")
+    if value.startswith("./"):
+        value = value[2:]
+    return value.strip("/")
+
+
+def _project_relative(project_root: Path, text: str) -> str | None:
+    root = Path(project_root).resolve()
+    try:
+        return (root / text).resolve().relative_to(root).as_posix()
+    except (OSError, ValueError):
+        return None
+
+
+@dataclass(frozen=True)
+class _RederivationScope:
+    """What a test re-derivation's prompt shows.
+
+    The test files being re-derived (``targets``) are always shown, and shown in
+    full: the draw replaces them whole. Other files follow
+    :func:`withheld_from_test_rederivation`.
+    """
+
+    project_root: Path
+    config: dict[str, Any]
+    targets: frozenset[str]
+
+    @classmethod
+    def build(cls, project_root: Path, config: dict[str, Any], targets: Iterable[str]) -> "_RederivationScope":
+        names: set[str] = set()
+        for target in targets:
+            text = _normalized_project_path(target)
+            if text:
+                names.add(text)
+                resolved = _project_relative(project_root, text)
+                if resolved:
+                    names.add(resolved)
+        return cls(Path(project_root), config, frozenset(names))
+
+    def is_target(self, path: str) -> bool:
+        if _normalized_project_path(path) in self.targets:
+            return True
+        resolved = _project_relative(self.project_root, _normalized_project_path(path))
+        return resolved is not None and resolved in self.targets
+
+    def withholds(self, path: str) -> bool:
+        return not self.is_target(path) and withheld_from_test_rederivation(path, self.config)
 
 
 def _withheld_path(project_root: Path, text: str, withhold: Callable[[str], bool]) -> bool:
     """Apply ``withhold`` to a project path as written and as it resolves on disk."""
     if withhold(text):
         return True
-    root = Path(project_root).resolve()
-    try:
-        resolved = (root / text).resolve().relative_to(root).as_posix()
-    except (OSError, ValueError):
+    resolved = _project_relative(project_root, text)
+    if resolved is None:
         return True  # A path that cannot be placed in the project is not shown.
     return withhold(resolved)
 
@@ -2967,8 +3026,13 @@ def _existing_output_files_context(
     full_prompt_files: set[Path] | None = None,
     disk_edits: list[tuple[int, int, str]] | None = None,
     withhold: Callable[[str], bool] | None = None,
+    show_in_full: Callable[[str], bool] | None = None,
 ) -> str | None:
     """Current content of *expected_outputs* entries that already exist on disk.
+
+    A test re-derivation passes ``withhold`` (files named by nothing here) and
+    ``show_in_full`` (the tests it replaces whole: shown in full regardless of
+    ``limit`` and without spending it).
 
     Design docs, prior-task summaries, and conventions describe what code
     should look like or briefly name what a dependency exported. Approved
@@ -3019,20 +3083,22 @@ def _existing_output_files_context(
             snapshot = existing_step_files.find(candidate, step_destination, step_file_id)
         else:
             snapshot = None
+        whole = show_in_full is not None and show_in_full(text)
         if snapshot is not None:
             reference = f"- FULL: {text} (see {snapshot.relative_path} in Implementation steps above)"
             inventory.append(reference)
             step_references.append(reference)
             if coverage is not None:
                 coverage.total_characters += snapshot.characters
-                if snapshot.characters <= budget:
+                if whole or snapshot.characters <= budget:
                     full_paths.add(step_destination)
                     if step_file_id is not None:
                         full_file_ids.add(step_file_id)
                 else:
                     step_overflows.append((candidate, step_destination, step_file_id, snapshot))
             # Keep the same allowance for files that only appear in this section.
-            budget = max(0, budget - snapshot.characters)
+            if not whole:
+                budget = max(0, budget - snapshot.characters)
             continue
         if not candidate.is_file():
             continue
@@ -3045,7 +3111,7 @@ def _existing_output_files_context(
             status = "OMITTED"
             entry = f"{status}: {text} (unreadable)"
         else:
-            status = "FULL" if len(content) <= budget else ("PARTIAL" if budget else "OMITTED")
+            status = "FULL" if whole or len(content) <= budget else ("PARTIAL" if budget else "OMITTED")
             entry = f"{status}: {text}"
         inventory.append(f"- {entry}")
         has_incomplete_files |= status != "FULL"
@@ -3061,10 +3127,11 @@ def _existing_output_files_context(
                     full_file_ids.add(file_id)
             else:
                 coverage.incomplete_files[entry] = resolved, file_id
-        if content is None or budget <= 0:
+        if content is None or (budget <= 0 and not whole):
             continue
-        truncated = content[:budget]
-        budget -= len(truncated)
+        truncated = content if whole else content[:budget]
+        if not whole:
+            budget -= len(truncated)
         excerpt = truncated.rstrip()
         if status == "PARTIAL":
             excerpt += f"\n[PARTIAL EXISTING FILE: showing {len(excerpt)} of {len(content)} characters]"
@@ -3978,11 +4045,12 @@ def _build_implementation_prompt(
     dependency_coverage: _DependencyArtifactCoverage | None = None,
     disk_edits: list[tuple[int, int, str]] | None = None,
     disk_feedback: str | None = None,
-    withhold: Callable[[str], bool] | None = None,
+    rederivation: _RederivationScope | None = None,
 ) -> str:
-    # ``withhold`` is set for a test re-derivation: files it rejects (the
-    # implementation under test) are named by path, never shown. Unset, the
-    # prompt is unchanged.
+    # ``rederivation`` is set for a test re-derivation: the implementation under
+    # test is named by path, never shown, and the tests being re-derived are
+    # shown in full. Unset, the prompt is unchanged.
+    withhold = rederivation.withholds if rederivation is not None else None
     # Default to UI-capable so untyped/legacy (web-ish) projects keep emitting the
     # UI wrapper guidance exactly as before; only an explicit no-UI capability set
     # suppresses UI-specific wrapper vocabulary.
@@ -4398,7 +4466,10 @@ def _build_implementation_prompt(
             existing_step_files=impl_steps_context.existing_files if impl_steps_context else None,
             full_prompt_files=full_prompt_files,
             disk_edits=existing_context_edits,
-            **({"withhold": withhold} if withhold is not None else {}),
+            **(
+                {"withhold": withhold, "show_in_full": rederivation.is_target}
+                if rederivation is not None else {}
+            ),
         )
         if project_root is not None and declared_outputs
         else None

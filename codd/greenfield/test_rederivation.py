@@ -17,17 +17,19 @@ ANTI-FALSE-GREEN (the invariants this module must hold — see the Fable5 ruling
 ``dogfood/fable5_reply_2026-07-10_js-repair-direction.md`` §④):
 
 * The re-derivation draw is the ORIGINAL authoring distribution MINUS the SUT:
-  design closure + VB contract + the files of the test tree (the CURRENT test file,
-  its helpers) — NEVER verify observations. The implement call runs with
-  ``_from_verification``: every file outside the test tree (the owning task's src
-  and every dependency producer) is named by path only, with no content and no
-  signature — the same line a test-unit repair keeps. This module carries a FIXED
-  feedback string with NO verify output, NO expected/received values, NO
-  RCA/proposal text.
+  design closure + VB contract + the test files (the CURRENT test file, shown in
+  full, and its helpers) — NEVER verify observations. The implement call runs with
+  ``_from_verification``: the prompt builder names every other file (the owning
+  task's src, dependency producers) by path and adds none of its content or
+  signatures. This is not a proof that nothing about the implementation reaches
+  the draw: a native-oracle retry passes toolchain diagnostics on, and those can
+  quote types or signatures. This module carries a FIXED feedback string with NO
+  verify output, NO expected/received values, NO RCA/proposal text.
 * What the PROMPT withholds, an AI command that can read the project may still
   read. When ``ai_commands.implement_one_shot`` is configured the draw runs on it
-  (prompt only, no fallback); otherwise it runs on the configured implement
-  command, and CoDD cannot keep that command from reading the implementation or
+  with no fallback to the implement command; what that command can read is set by
+  the user's command line, and CoDD does not check it. Otherwise the draw runs on
+  the configured implement command, which may read the implementation or
   ``.codd/repair_history`` — the pipeline then does not report the draw as
   impl-blind.
 * A human-authored test WITHOUT the codd generation header is NEVER re-derived
@@ -74,7 +76,9 @@ REDERIVATION_FEEDBACK = (
     "a previous transcription of this design node's tests contained expectations "
     "not derivable from the design; re-derive EVERY expected value strictly from "
     "the design documents and the VB contract; do not carry over any expectation "
-    "without re-deriving it"
+    "without re-deriving it. Only the re-derived test file(s) are kept: helpers, "
+    "conftest files and other tests cannot be changed by this step (any change to "
+    "them is reverted), so use them as they are"
 )
 
 #: The provenance marker every codd-generated file carries (see

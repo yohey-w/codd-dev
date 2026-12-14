@@ -950,6 +950,69 @@ def test_verify_rederivation_success_names_the_repairs_implementation_patches(pr
     )
 
 
+def _rederive(project, monkeypatch, task, target):
+    from codd import implement_oracle
+    from codd.greenfield import pipeline
+    from codd.repair import verify_runner
+
+    monkeypatch.setattr(pipeline, "_default_task_lister", lambda root: [task])
+    monkeypatch.setattr(implement_oracle, "run_implement_oracle_gate", lambda *args, **kwargs: None)
+    monkeypatch.setattr(verify_runner, "run_standalone_verify", lambda root: SimpleNamespace(passed=True))
+    return pipeline._drive_test_rederivation(
+        project.root, SimpleNamespace(blocked_test_paths=[target]), project.config, None,
+        lambda message: None, run_repair=lambda result: pytest.fail("Unexpected repair call"),
+    )
+
+
+@pytest.mark.parametrize("target", [
+    "src/pkg/test_measure.py",  # a test placed next to its source, named as a test
+    "src/pkg/measure_checks.py",  # named like source: shown because it is the test re-derived
+])
+def test_verify_rederivation_shows_a_test_kept_next_to_its_source(project, monkeypatch, target):
+    sibling = "src/pkg/measure.py"
+    project.put(target, "# @generated-by: codd implement\ndef test_measure():\n    assert CURRENT_TEST_BODY\n")
+    project.put(sibling, "SIBLING_SRC_BODY_SECRET = 1\n")
+    project.put("conftest.py", "ROOT_CONFTEST_SHOWN = 1\n")
+    task = ImplementTaskRef("measure", DESIGN, ("src",), expected_outputs=(target, sibling, "conftest.py"))
+    project.plan(("measure", DESIGN, [target, sibling, "conftest.py"], []))
+    project.config["implement"]["existing_output_files_prompt_limit"] = 24000
+    response = f"=== FILE: {target} ===\ndef test_measure():\n    assert 2 + 2 == 4\n"
+    project.configure(normal=[response], **{"one-shot": [response]})
+
+    result = _rederive(project, monkeypatch, task, target)
+
+    prompt = project.calls[-1][1]
+    assert "CURRENT_TEST_BODY" in prompt
+    assert "ROOT_CONFTEST_SHOWN" in prompt
+    assert "SIBLING_SRC_BODY_SECRET" not in prompt
+    deliverables = prompt.split("DECLARED DELIVERABLES for this task — you MUST produce every one:\n", 1)[1]
+    assert deliverables.startswith(f"- {target}\n")
+    assert result.startswith("verification passed after impl-blind test re-derivation")
+    assert (project.root / target).read_text().endswith("assert 2 + 2 == 4\n")
+
+
+def test_verify_rederivation_shows_a_test_over_the_existing_output_limit_in_full(project, monkeypatch):
+    target = "tests/test_measure.py"
+    helper = "tests/helper.py"
+    body = "".join(f"def test_case_{index}():\n    assert {index} == {index}\n" for index in range(40))
+    project.put(target, "# @generated-by: codd implement\n" + body + "# LAST_LINE_OF_THE_TEST\n")
+    project.put(helper, "HELPER = 1\n")
+    task = ImplementTaskRef("measure", DESIGN, ("tests",), expected_outputs=(target, helper))
+    project.plan(("measure", DESIGN, [target, helper], []))
+    # The fixture's limit (32 characters) is far below the test file's size.
+    assert len((project.root / target).read_text()) > 10 * project.config["implement"]["existing_output_files_prompt_limit"]
+    response = f"=== FILE: {target} ===\n{body}"
+    project.configure(normal=[response], **{"one-shot": [response]})
+
+    result = _rederive(project, monkeypatch, task, target)
+
+    assert [role for role, _ in project.calls][-1] == "one-shot"
+    prompt = project.calls[-1][1]
+    assert "# LAST_LINE_OF_THE_TEST" in prompt
+    assert result.startswith("verification passed after impl-blind test re-derivation")
+    assert (project.root / target).read_text().endswith(body)
+
+
 @pytest.mark.parametrize("with_steps", [True, False])
 def test_verify_rederivation_prompt_withholds_the_implementation_under_test(project, monkeypatch, with_steps):
     """The prompt the re-derivation actually sends names the implementation under
