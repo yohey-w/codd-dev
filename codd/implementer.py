@@ -883,6 +883,10 @@ _IMPLEMENT_ROUTE_REASONS = {
     "unseen_existing_output": "The one-shot response would overwrite an existing file without its full current content in the prompt.",
     "no_usable_output": "The command exhausted its retries without usable output.",
     "syntax_gate": "Syntax or confusable-character validation exhausted its retries.",
+    "test_rederivation": (
+        "A test is re-derived from the design on the one-shot command; the prompt withholds the "
+        "implementation under test."
+    ),
 }
 
 
@@ -914,8 +918,10 @@ class Implementer:
         _from_verification: bool = False,
         _single_attempt: bool = False,
         _feedback_outputs: DeclaredOutputs | None = None,
+        _rederived_tests: Collection[str] = (),
     ) -> None:
         self.project_root = Path(project_root).resolve()
+        self._rederived_tests = tuple(_rederived_tests)
         self.config = config if config is not None else _load_project_config(self.project_root)
         self.ai_command = ai_command
         self.use_derived_steps = _use_derived_steps_enabled(self.config, use_derived_steps)
@@ -973,6 +979,14 @@ class Implementer:
             if screen_flow_content
             else []
         )
+        # A test re-derivation (``_from_verification``) sees test files only:
+        # other files are the implementation under test and are named by path.
+        # The tests it re-derives are always shown, in full.
+        rederivation = (
+            _RederivationScope.build(self.project_root, self.config, self._rederived_tests)
+            if self._from_verification else None
+        )
+        withhold = rederivation.withholds if rederivation is not None else None
         impl_steps_context = (
             _implementation_steps_context(
                 config=self.config,
@@ -981,6 +995,7 @@ class Implementer:
                 project_root=self.project_root,
                 known_design_paths=node_paths.values(),
                 **({"derive": False} if self._single_attempt else {}),
+                **({"withhold": withhold} if withhold is not None else {}),
             )
             if self.use_derived_steps
             else None
@@ -1013,11 +1028,19 @@ class Implementer:
         command = resolved_ai_command
         route: str | None = None
         incomplete_distant_artifacts = 0
+        # A test re-derivation runs on the one-shot command whenever one is
+        # configured, and never falls back to a command that can read the project.
+        rederive_one_shot = self._from_verification and bool(one_shot_command)
 
         def select_command(
             coverage: _ExistingOutputCoverage, dependency_coverage: _DependencyArtifactCoverage,
         ) -> tuple[str, bool]:
             nonlocal command, route, incomplete_distant_artifacts
+            if rederive_one_shot:
+                if route is None:
+                    route, command = "one_shot", one_shot_command
+                    _log_implement_route(spec, route, "test_rederivation", incomplete_distant_artifacts=0)
+                return command, True
             fallback = route == "one_shot" and dependency_coverage.incomplete_step_sources
             if route is None or fallback:
                 from codd.greenfield.pipeline import _declared_output_is_file_path
@@ -1072,6 +1095,7 @@ class Implementer:
                 existing_output_coverage=coverage,
                 select_command=select_command if one_shot_command else None,
                 disk_feedback=disk_feedback,
+                rederivation=rederivation,
             )
 
         def run_attempts() -> tuple[list[Path], _ExistingOutputCoverage]:
@@ -1096,7 +1120,10 @@ class Implementer:
                         NoUsableGeneratedFiles: "no_usable_output",
                         ImplementSyntaxGateError: "syntax_gate",
                     }.get(type(exc.__cause__))
-                    if self._single_attempt or route != "one_shot" or fallback_reason is None:
+                    if (
+                        self._single_attempt or rederive_one_shot
+                        or route != "one_shot" or fallback_reason is None
+                    ):
                         raise
                     route, command = "standard", resolved_ai_command
                     _log_implement_route(
@@ -1238,6 +1265,7 @@ class Implementer:
         existing_output_coverage: _ExistingOutputCoverage,
         select_command: Callable[[_ExistingOutputCoverage, _DependencyArtifactCoverage], tuple[str, bool]] | None = None,
         disk_feedback: str | None = None,
+        rederivation: _RederivationScope | None = None,
     ) -> list[Path]:
         """One prompt -> invoke -> write pass; the file-output contract boundary.
 
@@ -1282,6 +1310,7 @@ class Implementer:
             dependency_coverage=dependency_coverage,
             disk_edits=disk_edits,
             disk_feedback=disk_feedback,
+            **({"rederivation": rederivation} if rederivation is not None else {}),
         )
         prompt = generator_module._inject_project_context(base_prompt, self.project_root)
         one_shot = False
@@ -1397,6 +1426,7 @@ def implement_tasks(
     _from_verification: bool = False,
     _single_attempt: bool = False,
     _feedback_outputs: DeclaredOutputs | None = None,
+    _rederived_tests: Collection[str] = (),
     **_ignored: Any,
 ) -> list[ImplementationResult]:
     project_root = Path(project_root).resolve()
@@ -1434,6 +1464,7 @@ def implement_tasks(
         use_derived_steps=use_derived_steps,
         _from_verification=_from_verification,
         **({"_single_attempt": True, "_feedback_outputs": _feedback_outputs} if _single_attempt else {}),
+        **({"_rederived_tests": tuple(_rederived_tests)} if _rederived_tests else {}),
     ).run_implement(spec, feedback=feedback)
     return [result]
 
@@ -2102,6 +2133,7 @@ def _implementation_steps_context(
     project_root: Path,
     known_design_paths: Iterable[Path] = (),
     derive: bool = True,
+    withhold: Callable[[str], bool] | None = None,
 ) -> _ImplementationStepsContext | None:
     from codd.llm.impl_step_deriver import render_impl_steps_for_prompt
 
@@ -2140,7 +2172,7 @@ def _implementation_steps_context(
 
     existing_files = _ExistingStepFiles()
     existing_content_lines = _render_existing_expected_output_content(
-        explicit + implicit, project_root, existing_files, spec, config,
+        explicit + implicit, project_root, existing_files, spec, config, withhold=withhold,
     )
     if existing_content_lines:
         if lines:
@@ -2226,6 +2258,7 @@ def _step_output_owner_candidates(project_root: Path, spec: ImplementSpec) -> li
 def _render_existing_expected_output_content(
     steps: list[Any], project_root: Path, existing_files: _ExistingStepFiles,
     spec: ImplementSpec, config: dict[str, Any],
+    *, withhold: Callable[[str], bool] | None = None,
 ) -> list[str]:
     """Render existing step outputs unless the approved plan assigns them to another task.
 
@@ -2262,7 +2295,9 @@ def _render_existing_expected_output_content(
             resolved_name = candidate.relative_to(resolved_root).as_posix()
         except ValueError:
             continue
-        if not candidate.is_file():
+        if not candidate.is_file() or (
+            withhold is not None and _withheld_path(project_root, relative_path, withhold)
+        ):
             continue
         try:
             with candidate.open("rb") as source:
@@ -2902,6 +2937,87 @@ def _existing_output_file_id(path: Path) -> tuple[int, int] | None:
     return file_stat.st_dev, file_stat.st_ino
 
 
+#: How a test re-derivation's prompt names a file whose content it withholds.
+_WITHHELD_FROM_REDERIVATION = "implementation under test — content withheld while its test is re-derived"
+
+
+def withheld_from_test_rederivation(path: str, config: dict[str, Any]) -> bool:
+    """Whether a test re-derivation must not see ``path``'s content.
+
+    A file is shown when the existing classifiers call it a test file
+    (``_is_test_authoring_path``: the configured test dirs, test directory
+    names and the unambiguous test-file naming, so a test placed next to its
+    source is recognised) or a test-harness file (``_is_oracle_artifact``:
+    ``conftest.py``, test-runner configuration). Every other file is the
+    implementation under test: the prompt names its path and adds none of its
+    content or signatures.
+    """
+    from codd.repair.auto_scope_guard import _is_oracle_artifact
+
+    text = str(path)
+    return not (_is_test_authoring_path(text, config) or _is_oracle_artifact(text))
+
+
+def _normalized_project_path(text: Any) -> str:
+    value = str(text or "").strip().replace("\\", "/")
+    if value.startswith("./"):
+        value = value[2:]
+    return value.strip("/")
+
+
+def _project_relative(project_root: Path, text: str) -> str | None:
+    root = Path(project_root).resolve()
+    try:
+        return (root / text).resolve().relative_to(root).as_posix()
+    except (OSError, ValueError):
+        return None
+
+
+@dataclass(frozen=True)
+class _RederivationScope:
+    """What a test re-derivation's prompt shows.
+
+    The test files being re-derived (``targets``) are always shown, and shown in
+    full: the draw replaces them whole. Other files follow
+    :func:`withheld_from_test_rederivation`.
+    """
+
+    project_root: Path
+    config: dict[str, Any]
+    targets: frozenset[str]
+
+    @classmethod
+    def build(cls, project_root: Path, config: dict[str, Any], targets: Iterable[str]) -> "_RederivationScope":
+        names: set[str] = set()
+        for target in targets:
+            text = _normalized_project_path(target)
+            if text:
+                names.add(text)
+                resolved = _project_relative(project_root, text)
+                if resolved:
+                    names.add(resolved)
+        return cls(Path(project_root), config, frozenset(names))
+
+    def is_target(self, path: str) -> bool:
+        if _normalized_project_path(path) in self.targets:
+            return True
+        resolved = _project_relative(self.project_root, _normalized_project_path(path))
+        return resolved is not None and resolved in self.targets
+
+    def withholds(self, path: str) -> bool:
+        return not self.is_target(path) and withheld_from_test_rederivation(path, self.config)
+
+
+def _withheld_path(project_root: Path, text: str, withhold: Callable[[str], bool]) -> bool:
+    """Apply ``withhold`` to a project path as written and as it resolves on disk."""
+    if withhold(text):
+        return True
+    resolved = _project_relative(project_root, text)
+    if resolved is None:
+        return True  # A path that cannot be placed in the project is not shown.
+    return withhold(resolved)
+
+
 def _existing_output_files_context(
     project_root: Path, expected_outputs: list[str],
     *, limit: int = EXISTING_OUTPUT_FILES_PROMPT_LIMIT,
@@ -2909,8 +3025,14 @@ def _existing_output_files_context(
     existing_step_files: _ExistingStepFiles | None = None,
     full_prompt_files: set[Path] | None = None,
     disk_edits: list[tuple[int, int, str]] | None = None,
+    withhold: Callable[[str], bool] | None = None,
+    show_in_full: Callable[[str], bool] | None = None,
 ) -> str | None:
     """Current content of *expected_outputs* entries that already exist on disk.
+
+    A test re-derivation passes ``withhold`` (files named by nothing here) and
+    ``show_in_full`` (the tests it replaces whole: shown in full regardless of
+    ``limit`` and without spending it).
 
     Design docs, prior-task summaries, and conventions describe what code
     should look like or briefly name what a dependency exported. Approved
@@ -2953,26 +3075,30 @@ def _existing_output_files_context(
             _ensure_inside_project(project_root, candidate, "expected output")
         except ValueError:
             continue
+        if withhold is not None and _withheld_path(project_root, text, withhold):
+            continue
         if existing_step_files is not None and existing_step_files.by_path:
             step_destination = candidate.resolve()
             step_file_id = _existing_output_file_id(step_destination)
             snapshot = existing_step_files.find(candidate, step_destination, step_file_id)
         else:
             snapshot = None
+        whole = show_in_full is not None and show_in_full(text)
         if snapshot is not None:
             reference = f"- FULL: {text} (see {snapshot.relative_path} in Implementation steps above)"
             inventory.append(reference)
             step_references.append(reference)
             if coverage is not None:
                 coverage.total_characters += snapshot.characters
-                if snapshot.characters <= budget:
+                if whole or snapshot.characters <= budget:
                     full_paths.add(step_destination)
                     if step_file_id is not None:
                         full_file_ids.add(step_file_id)
                 else:
                     step_overflows.append((candidate, step_destination, step_file_id, snapshot))
             # Keep the same allowance for files that only appear in this section.
-            budget = max(0, budget - snapshot.characters)
+            if not whole:
+                budget = max(0, budget - snapshot.characters)
             continue
         if not candidate.is_file():
             continue
@@ -2985,7 +3111,7 @@ def _existing_output_files_context(
             status = "OMITTED"
             entry = f"{status}: {text} (unreadable)"
         else:
-            status = "FULL" if len(content) <= budget else ("PARTIAL" if budget else "OMITTED")
+            status = "FULL" if whole or len(content) <= budget else ("PARTIAL" if budget else "OMITTED")
             entry = f"{status}: {text}"
         inventory.append(f"- {entry}")
         has_incomplete_files |= status != "FULL"
@@ -3001,10 +3127,11 @@ def _existing_output_files_context(
                     full_file_ids.add(file_id)
             else:
                 coverage.incomplete_files[entry] = resolved, file_id
-        if content is None or budget <= 0:
+        if content is None or (budget <= 0 and not whole):
             continue
-        truncated = content[:budget]
-        budget -= len(truncated)
+        truncated = content if whole else content[:budget]
+        if not whole:
+            budget -= len(truncated)
         excerpt = truncated.rstrip()
         if status == "PARTIAL":
             excerpt += f"\n[PARTIAL EXISTING FILE: showing {len(excerpt)} of {len(content)} characters]"
@@ -3100,6 +3227,11 @@ def _dependency_artifact_degraded_entry(project_root: Path, path_text: str) -> s
             f"Exported symbols: {names}"
         )
     return f"--- DEPENDENCY ARTIFACT {path_text} (path only — content exceeded budget) ---"
+
+
+def _withheld_dependency_entry(path_text: str) -> str:
+    """A producer file a test re-derivation must not see: its path only."""
+    return f"--- DEPENDENCY ARTIFACT {path_text} ({_WITHHELD_FROM_REDERIVATION}) ---"
 
 
 def _tier1_signature_entry(project_root: Path, path_text: str) -> str:
@@ -3364,6 +3496,7 @@ def _render_dependency_artifact_files(
     output_paths: list[str],
     budget: int = DEPENDENCY_ARTIFACT_FILES_PROMPT_LIMIT,
     *, incomplete: set[str] | None = None,
+    withhold: Callable[[str], bool] | None = None,
 ) -> str | None:
     """Render producer files' on-disk content as budget-capped prompt blocks.
 
@@ -3378,6 +3511,11 @@ def _render_dependency_artifact_files(
     """
     sections: list[str] = []
     for text, content in _read_dependency_artifacts(project_root, output_paths, incomplete):
+        if withhold is not None and _withheld_path(project_root, text, withhold):
+            sections.append(_withheld_dependency_entry(text))
+            if incomplete is not None:
+                incomplete.add(text)
+            continue
         if budget <= 0 or len(content) > budget:
             # This file (and, once the budget is spent, every later file)
             # overflows the full-content budget: degrade rather than truncate a
@@ -3583,9 +3721,13 @@ def _dependency_artifact_files_context(
     spec: "ImplementSpec | None" = None,
     *, coverage: _DependencyArtifactCoverage | None = None,
     full_prompt_files: set[Path] | None = None,
+    withhold: Callable[[str], bool] | None = None,
 ) -> str | None:
     """On-disk content of the files this task's producers wrote — the binding
     import contract (PART 2).
+
+    ``withhold`` (a test re-derivation) names the producer files it selects by
+    path only — no content and no signature.
 
     THREE UNIONED producer sources, rendered under a TWO-TIER budget (Fable5 S3
     Root B ruling adds the observed-import source + the distance-1 signature floor
@@ -3637,13 +3779,24 @@ def _dependency_artifact_files_context(
         exclude_patterns=scan_exclude_patterns(config), expanded_paths=expanded_paths,
         incomplete_directories=incomplete_directories,
     ))
+    withheld_sections: list[str] = []
+    if withhold is not None:
+        withheld = [path for path, _ in tier1_files if _withheld_path(project_root, path, withhold)]
+        tier1_files = [item for item in tier1_files if item[0] not in withheld]
+        withheld_sections = [_withheld_dependency_entry(path) for path in withheld]
+        if incomplete_tier1 is not None:
+            incomplete_tier1.update(withheld)
     tier1_sections, tier1_used = _render_tier1_dependency_artifacts(
         project_root, tier1_files, limit, incomplete=incomplete_tier1,
     )
+    tier1_sections = [*withheld_sections, *tier1_sections]
     if expanded_paths:
         tier2 = [path for path in tier2 if project_root / path not in expanded_paths]
     remaining = max(0, limit - tier1_used)
-    tier2_block = _render_dependency_artifact_files(project_root, tier2, remaining, incomplete=incomplete_tier2)
+    tier2_block = _render_dependency_artifact_files(
+        project_root, tier2, remaining, incomplete=incomplete_tier2,
+        **({"withhold": withhold} if withhold is not None else {}),
+    )
 
     if full_prompt_files is not None:
         full_prompt_files.update(
@@ -3892,7 +4045,12 @@ def _build_implementation_prompt(
     dependency_coverage: _DependencyArtifactCoverage | None = None,
     disk_edits: list[tuple[int, int, str]] | None = None,
     disk_feedback: str | None = None,
+    rederivation: _RederivationScope | None = None,
 ) -> str:
+    # ``rederivation`` is set for a test re-derivation: the implementation under
+    # test is named by path, never shown, and the tests being re-derived are
+    # shown in full. Unset, the prompt is unchanged.
+    withhold = rederivation.withholds if rederivation is not None else None
     # Default to UI-capable so untyped/legacy (web-ish) projects keep emitting the
     # UI wrapper guidance exactly as before; only an explicit no-UI capability set
     # suppresses UI-specific wrapper vocabulary.
@@ -3981,6 +4139,20 @@ def _build_implementation_prompt(
             "sibling task's deliverable just because the document also mentions it."
         )
     declared_deliverables = [str(out).strip() for out in spec.expected_outputs if str(out).strip()]
+    withheld_deliverables: list[str] = []
+    if withhold is not None:
+        withheld_deliverables = [
+            out for out in declared_deliverables
+            if (_withheld_path(project_root, out, withhold) if project_root is not None else withhold(out))
+        ]
+        declared_deliverables = [out for out in declared_deliverables if out not in withheld_deliverables]
+    if withheld_deliverables:
+        lines.append("")
+        lines.append(
+            "Declared outputs of this task that are NOT part of this invocation "
+            f"({_WITHHELD_FROM_REDERIVATION}; do not emit them):"
+        )
+        lines.extend(f"- {out}" for out in withheld_deliverables)
     if declared_deliverables:
         # Declared-deliverable contract (v3.17.0): a task's expected outputs are
         # otherwise shown only as existing-file CONTEXT, never as the contract this
@@ -4294,6 +4466,10 @@ def _build_implementation_prompt(
             existing_step_files=impl_steps_context.existing_files if impl_steps_context else None,
             full_prompt_files=full_prompt_files,
             disk_edits=existing_context_edits,
+            **(
+                {"withhold": withhold, "show_in_full": rederivation.is_target}
+                if rederivation is not None else {}
+            ),
         )
         if project_root is not None and declared_outputs
         else None
@@ -4325,6 +4501,7 @@ def _build_implementation_prompt(
         _dependency_artifact_files_context(
             project_root, config, dependency_documents, spec, coverage=dependency_coverage,
             full_prompt_files=full_prompt_files,
+            **({"withhold": withhold} if withhold is not None else {}),
         )
         if project_root is not None
         else None

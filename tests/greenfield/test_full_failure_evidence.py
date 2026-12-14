@@ -22,7 +22,7 @@ from codd.greenfield.implement_test_feedback import (
     _UNSTABLE_ADVICE,
     _group_evidence_lines,
 )
-from codd.greenfield.test_rederivation import STATUS_GREEN, run_test_rederivation
+from codd.greenfield.test_rederivation import REDERIVATION_FEEDBACK, STATUS_GREEN, run_test_rederivation
 from codd.implementer import _existing_output_files_context
 from codd.languages.adapters.pytest_feedback import PytestFeedbackAdapter
 from codd.repair.verify_runner import VerifyRunner
@@ -282,12 +282,8 @@ def test_rederivation_uses_main_feedback_even_with_verify_evidence(tmp_path):
         verify=lambda: SimpleNamespace(passed=True),
     )
     assert result.status == STATUS_GREEN
-    assert calls == [
-        "a previous transcription of this design node's tests contained expectations "
-        "not derivable from the design; re-derive EVERY expected value strictly from "
-        "the design documents and the VB contract; do not carry over any expectation "
-        "without re-deriving it"
-    ]
+    assert calls == [REDERIVATION_FEEDBACK]
+    assert "verify-evidence-sentinel" not in REDERIVATION_FEEDBACK
 
 
 def _project_test(root, body):

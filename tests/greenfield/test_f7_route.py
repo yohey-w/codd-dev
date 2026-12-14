@@ -166,6 +166,41 @@ def test_route_write_fence_reverts_out_of_scope_write(tmp_path: Path):
     assert "toBe(2)" in (tmp_path / "tests" / "foo.test.js").read_text()
 
 
+def test_route_write_fence_reverts_other_files_in_the_test_tree(tmp_path: Path):
+    """The re-derivation may change only the test it re-derives: a conftest, a
+    helper or a sibling test shapes what that test observes, so edits to them are
+    reverted exactly like an edit to src."""
+    _write(tmp_path, "tests/foo.test.js", _HEADER + "expect(x).toBe(1)\n")
+    _write(tmp_path, "tests/conftest.py", "ORIGINAL_CONFTEST = 1\n")
+    _write(tmp_path, "tests/helpers/util.js", "export const original = 1;\n")
+    _write(tmp_path, "tests/bar.test.js", _HEADER + "expect(y).toBe(1)\n")
+    task = _Task("t_test", "test:foo", output_paths=("tests",))
+
+    def _runner(t, fb):
+        (tmp_path / "tests" / "conftest.py").write_text("TAMPERED = 1\n", encoding="utf-8")
+        (tmp_path / "tests" / "helpers" / "util.js").write_text("export const tampered = 1;\n", encoding="utf-8")
+        (tmp_path / "tests" / "helpers" / "new.js").write_text("export const created = 1;\n", encoding="utf-8")
+        (tmp_path / "tests" / "bar.test.js").write_text(_HEADER + "expect(y).toBe(y)\n", encoding="utf-8")
+        (tmp_path / "tests" / "foo.test.js").write_text(_HEADER + "expect(x).toBe(2)\n", encoding="utf-8")
+
+    result = run_test_rederivation(
+        tmp_path,
+        outcome=_Outcome(blocked_test_paths=["tests/foo.test.js"]),
+        config={"scan": {"test_dirs": ["tests/"]}},
+        tasks=[task],
+        implement_runner=_runner,
+        verify=lambda: _Verify(True),
+        implement_gate=lambda: None,
+    )
+
+    assert result.status == STATUS_GREEN
+    assert (tmp_path / "tests" / "conftest.py").read_text() == "ORIGINAL_CONFTEST = 1\n"
+    assert (tmp_path / "tests" / "helpers" / "util.js").read_text() == "export const original = 1;\n"
+    assert not (tmp_path / "tests" / "helpers" / "new.js").exists()
+    assert (tmp_path / "tests" / "bar.test.js").read_text() == _HEADER + "expect(y).toBe(1)\n"
+    assert "toBe(2)" in (tmp_path / "tests" / "foo.test.js").read_text()
+
+
 # ── DoD (6): regenerated test dropping a covers marker → implement gate red ──
 
 def test_route_implement_gate_reds_before_verify(tmp_path: Path):

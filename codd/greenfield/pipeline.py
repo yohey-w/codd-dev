@@ -5913,7 +5913,7 @@ def _default_verify_runner(
 
     outcome = verification.repair(result, _run_repair)
     if outcome.status != "REPAIR_SUCCESS":
-        # F7 — impl-blind test RE-DERIVATION intercept. When repair dead-ended on a
+        # F7 — test RE-DERIVATION intercept. When repair dead-ended on a
         # DEFECTIVE test transcription (a scope-guard block whose offenders were all
         # test files — T1 — or a legal ``test_defect_claim`` — T2), route the defect
         # to the phase that HAS test-write authority: re-derive the named test(s)
@@ -5964,7 +5964,9 @@ def _drive_test_rederivation(
     guard).
 
     Returns a success detail string when a fresh verify goes GREEN after
-    re-derivation (the caller returns it), or ``None`` when re-derivation never
+    re-derivation (the caller returns it; it says "impl-blind" only when the draw
+    ran on ``ai_commands.implement_one_shot``, and names the implementation patches
+    the same repair applied), or ``None`` when re-derivation never
     applied at all (the caller keeps the original honest terminal). Raises
     :class:`StageError` on an honest terminal that NAMES the re-derivation state — it
     NEVER surfaces a "produced 0 generated files" stage crash for a blocked-test
@@ -5993,6 +5995,9 @@ def _drive_test_rederivation(
     def _implement_runner(task: ImplementTaskRef, feedback: str) -> None:
         # The implement WRITE-FENCE (:4682-4684 vicinity) KEEPS the path resolver —
         # that's correct HERE (where MAY this task write). Ownership no longer uses it.
+        # ``_from_verification`` withholds the implementation under test from the
+        # prompt and runs the draw on the one-shot command when one is configured;
+        # the tests being re-derived are always shown, in full.
         output_paths = (
             list(task.output_paths) if task.output_paths else _output_paths_for_task(config, task)
         )
@@ -6007,6 +6012,7 @@ def _drive_test_rederivation(
             use_derived_steps=True,
             feedback=feedback,
             _from_verification=True,
+            _rederived_tests=tuple(blocked_test_paths(current)),
         )
 
     def _oracle_check() -> Any:
@@ -6072,6 +6078,29 @@ def _drive_test_rederivation(
         last_verify.update(result=result, unchanged=before is not None and after == before)
         return result
 
+    # The prompt always withholds the implementation under test. The draw is
+    # called impl-blind only when it runs on the one-shot command (configured by
+    # the user to take the prompt alone; CoDD does not check what it can read).
+    # Otherwise the implement command may read the implementation.
+    from codd.implementer import _ai_command_from_config
+
+    blind = bool((_ai_command_from_config(config, "implement_one_shot") or "").strip())
+    label = "impl-blind test re-derivation" if blind else "test re-derivation"
+    # Implementation patches the same repair applied before it claimed the test
+    # defect (and any follow-up repair's) are part of what the fresh verify saw.
+    patches: list[str] = []
+
+    def _note_patches(repair_outcome: Any) -> None:
+        for path in getattr(repair_outcome, "partial_success_patches", None) or ():
+            if str(path) not in patches:
+                patches.append(str(path))
+
+    def _passed(detail: str) -> str:
+        if patches:
+            detail += f"; implementation patch(es) applied by the same repair: {', '.join(patches)}"
+        return detail
+
+    _note_patches(outcome)
     budget_used: dict[str, int] = {}
     current = outcome
     any_ran = False
@@ -6102,8 +6131,8 @@ def _drive_test_rederivation(
                     f"({len(final.failures)} failure(s))"
                 )
             _certify_verify_executed(project_root, final)
-            return (
-                "verification passed after impl-blind test re-derivation "
+            return _passed(
+                f"verification passed after {label} "
                 f"(tasks: {', '.join(rederived.rederived_tasks) or 'n/a'})"
             )
 
@@ -6120,7 +6149,7 @@ def _drive_test_rederivation(
                 )
             if any_ran:
                 raise StageError(
-                    "verification failed; impl-blind test re-derivation occurred but "
+                    f"verification failed; {label} occurred but "
                     f"did not converge ({rederived.reason})."
                 )
             return None  # nothing ever re-derived → keep the original honest terminal
@@ -6152,10 +6181,14 @@ def _drive_test_rederivation(
         result2 = rederived.verify_result if reusable else verification.verify()
         if result2.passed:
             _certify_verify_executed(project_root, result2)
-            return "verification passed after impl-blind test re-derivation"
+            return _passed(
+                f"verification passed after {label} "
+                f"(tasks: {', '.join(rederived.rederived_tasks) or 'n/a'})"
+            )
         followup = verification.repair(result2, run_repair)
+        _note_patches(followup)
         if followup.status == "REPAIR_SUCCESS":
-            return "verification passed after test re-derivation + repair"
+            return _passed(f"verification passed after {label} + repair")
 
         # FIXPOINT: does the follow-up name FRESH blocked test(s)? If so, re-enter
         # with the SAME budget dict. A repeat claim on an already-spent task will hit
@@ -6168,7 +6201,7 @@ def _drive_test_rederivation(
 
         # No new blocked test path → honest terminal naming the re-derivation state.
         raise StageError(
-            "verification failed; impl-blind test re-derivation occurred "
+            f"verification failed; {label} occurred "
             f"(tasks: {', '.join(rederived.rederived_tasks) or 'n/a'}) and the re-derived "
             "test still fails a fresh verify (a genuine impl/design defect, or the "
             "transcription did not converge within the re-derivation budget)."

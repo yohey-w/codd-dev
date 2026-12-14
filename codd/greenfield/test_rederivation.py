@@ -1,4 +1,4 @@
-"""F7 — impl-blind test RE-DERIVATION route (arbitration without an arbiter).
+"""F7 — test RE-DERIVATION route (arbitration without an arbiter).
 
 The greenfield ② rate unblocker. A generated test is a *transcription* of the
 design, not an oracle; the design is the oracle. When repair blocks on a
@@ -17,19 +17,33 @@ ANTI-FALSE-GREEN (the invariants this module must hold — see the Fable5 ruling
 ``dogfood/fable5_reply_2026-07-10_js-repair-direction.md`` §④):
 
 * The re-derivation draw is the ORIGINAL authoring distribution MINUS the SUT:
-  design closure + VB contract + dependency-producer files + the CURRENT test file
-  — and NEVER the owning task's src bodies, NEVER verify observations. This module
-  carries a FIXED feedback string with NO verify output, NO expected/received
-  values, NO RCA/proposal text, so no information flows from a buggy impl into the
-  new test.
+  design closure + VB contract + the test files (the CURRENT test file, shown in
+  full, and its helpers) — NEVER verify observations. The implement call runs with
+  ``_from_verification``: the prompt builder names every other file (the owning
+  task's src, dependency producers) by path and adds none of its content or
+  signatures. This is not a proof that nothing about the implementation reaches
+  the draw: a native-oracle retry passes toolchain diagnostics on, and those can
+  quote types or signatures. This module carries a FIXED feedback string with NO
+  verify output, NO expected/received values, NO RCA/proposal text.
+* What the PROMPT withholds, an AI command that can read the project may still
+  read. When ``ai_commands.implement_one_shot`` is configured the draw runs on it
+  with no fallback to the implement command; what that command can read is set by
+  the user's command line, and CoDD does not check it. Otherwise the draw runs on
+  the configured implement command, which may read the implementation or
+  ``.codd/repair_history`` — the pipeline then does not report the draw as
+  impl-blind.
 * A human-authored test WITHOUT the codd generation header is NEVER re-derived
   (the brownfield safety line).
 * The regenerated file must pass the UNCHANGED implement-side gates (VB
   marker-authenticity + coverage reconciliation) BEFORE verify runs — dropping a
   disputed ``covers vb=`` marker fails the build, not the gate.
 * Repair still cannot edit tests; the scope guard is byte-unchanged. GREEN is
-  decided ONLY by a fresh verify. The rerun is WRITE-FENCED to the test paths (the
-  same ``_OracleWriteFence`` the VB gate uses) so even a model editing src is undone.
+  decided ONLY by a fresh verify. The rerun is WRITE-FENCED to the re-derived test
+  file(s) (the same ``_OracleWriteFence`` the VB gate uses), so a model editing src,
+  a helper, a conftest or another test is undone.
+* A fresh verify that goes green may also rest on implementation patches the SAME
+  repair applied before it claimed the test defect; the pipeline names them in its
+  success detail instead of crediting the re-derivation alone.
 * Bounded: ``repair.test_rederivation.max_per_task`` (default 1/run) — a second
   claim on the same task is budget-blocked, so there is no oscillation.
 
@@ -62,7 +76,9 @@ REDERIVATION_FEEDBACK = (
     "a previous transcription of this design node's tests contained expectations "
     "not derivable from the design; re-derive EVERY expected value strictly from "
     "the design documents and the VB contract; do not carry over any expectation "
-    "without re-deriving it"
+    "without re-deriving it. Only the re-derived test file(s) are kept: helpers, "
+    "conftest files and other tests cannot be changed by this step (any change to "
+    "them is reverted), so use them as they are"
 )
 
 #: The provenance marker every codd-generated file carries (see
@@ -413,8 +429,8 @@ def run_test_rederivation(
     gate are re-derived — the rest are recorded as skipped and the caller keeps the
     honest terminal for them.
 
-    Execution: build a WRITE-FENCE to the eligible test paths + the configured test
-    dirs, re-run each owning task under the design-only feedback INSIDE the fence
+    Execution: build a WRITE-FENCE to the eligible test files only, re-run each
+    owning task under the design-only feedback INSIDE the fence
     (any out-of-scope write is mechanically reverted), consume the budget, re-check
     the UNCHANGED implement-side gates, then run a FRESH verify. GREEN only via that
     fresh verify.
@@ -494,13 +510,13 @@ def run_test_rederivation(
 
     old_hashes = {p: _file_hash(project_root / p) for p in eligible_paths}
 
-    # WRITE-FENCE to the eligible test paths + the configured test dirs (the test
-    # surface only). Reuse the shipped ``_OracleWriteFence`` (the vb_rerun_scope
-    # fence): it mechanically reverts any out-of-scope write, so even a model that
-    # tries to edit src cannot. Lazy import to avoid a module-load cycle.
+    # WRITE-FENCE to the eligible test files only. Reuse the shipped
+    # ``_OracleWriteFence`` (the vb_rerun_scope fence): it mechanically reverts any
+    # out-of-scope write, so a model editing src, a helper or a conftest cannot keep
+    # the edit. Lazy import to avoid a module-load cycle.
     from codd.greenfield.pipeline import _OracleWriteFence
 
-    allowed = _fence_allowed_paths(eligible_paths, test_dirs, config)
+    allowed = _fence_allowed_paths(eligible_paths)
     echo(
         f"[greenfield] test re-derivation ({trigger or 'blocked-test'}): re-deriving "
         f"{len(eligible_paths)} test file(s) from the design across {len(eligible_tasks)} "
@@ -738,29 +754,13 @@ def _oracle_rejects_transcription(ora: Any) -> bool:
     return bool(_non_environment_findings(ora))
 
 
-def _fence_allowed_paths(
-    eligible_paths: list[str], test_dirs: list[str] | None, config: Mapping[str, Any] | None
-) -> tuple[str, ...]:
-    """Write-fence allow-set: the eligible test files UNION the configured test dirs.
+def _fence_allowed_paths(eligible_paths: list[str]) -> tuple[str, ...]:
+    """Write-fence allow-set: the re-derived test files and nothing else.
 
-    Test dirs are permitted so a re-derivation that legitimately touches a sibling
-    test helper under the same test tree is not reverted, while production source
-    stays out of scope (a test rewrite can never rewrite src)."""
-    allowed: list[str] = []
-    seen: set[str] = set()
-
-    def _add(raw: str) -> None:
-        norm = _norm(raw)
-        if norm and norm not in seen:
-            seen.add(norm)
-            allowed.append(norm)
-
-    for path in eligible_paths:
-        _add(path)
-    dirs = test_dirs if test_dirs is not None else _configured_test_dirs(config)
-    for prefix in dirs:
-        _add(prefix)
-    return tuple(allowed)
+    A sibling helper, a ``conftest`` or another test shapes what the re-derived
+    test observes, so a write to one is reverted like a write to src: the
+    re-derivation may change only the test it was asked to re-derive."""
+    return tuple(dict.fromkeys(norm for path in eligible_paths if (norm := _norm(path))))
 
 
 def _configured_test_dirs(config: Mapping[str, Any] | None) -> list[str]:

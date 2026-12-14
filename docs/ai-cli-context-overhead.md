@@ -74,6 +74,12 @@ closure and uses the budget left by Tier 1. Missing or abbreviated Tier 2
 artifacts are counted for logging and leave the task eligible. The task's own
 declared outputs are handled by the existing-output rules.
 
+A test re-derivation after a failed verification is different: when
+`implement_one_shot` is set it always uses that command, without the conditions
+above and without falling back to the ordinary command. Its prompt names files
+that are not tests by path only, and shows the tests being re-derived in full
+regardless of `implement.existing_output_files_prompt_limit`.
+
 This applies to task generation in `codd implement run` and greenfield,
 including regeneration with feedback. Step derivation and chunked execution
 use their existing commands.
