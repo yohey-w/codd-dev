@@ -413,7 +413,7 @@ _TEST_DOC_CANONICAL_VB_HEAD = [
     "",
     "Design-to-test traceability (CRITICAL — this is the CANONICAL verifiable-behavior registry):",
     "- This document is the single canonical owner of the verifiable-behavior (VB) id namespace for the project. Declare EVERY verifiable behavior here exactly once; no other test document may declare VB ids.",
-    "- Before defining test scenarios, enumerate ALL verifiable behaviors from the dependency design documents. A verifiable behavior is any system action, state transition, or output that the design specifies and that can be asserted in a test.",
+    "- Before defining test scenarios, enumerate ALL verifiable behaviors: every system action, state transition, or output that the requirements or recorded decisions state or necessarily imply and that can be asserted in a test. Use the dependency design documents for how each one is realized and observed. A detail that only a design document introduces, with no requirement or recorded decision behind it, gets no VB row unless the design declares it under `dod_obligations`.",
     "- Also enumerate verifiable behaviors directly from the requirements documents, including requirements that no dependency design document covers.",
     "- Every verifiable behavior must map to at least one test scenario — if a design document specifies a transition chain (e.g. action → intermediate state → final state), each link in the chain requires a separate assertion.",
     "- Include a traceability section that lists each verifiable behavior and its corresponding test scenario(s). Flag any behavior that lacks coverage.",
@@ -424,7 +424,7 @@ _TEST_DOC_CANONICAL_VB_HEAD = [
     "- A VB id is IMMUTABLE once issued: never renumber, rename, or repurpose an existing id in a later revision. Downstream test markers (`codd: covers vb=<id>`) bind to the id, so changing it silently orphans every test that covered it. To retire a behavior, remove its row; to add one, mint a fresh id.",
     "- Express each VB row as an OBSERVABLE input→consequence at the system's PUBLIC surface: what a caller/user does (input, invocation, event) and the consequence they can observe (return value, raised error, emitted output, produced artifact, persisted-then-read-back state). A property that can only be checked by reaching into private/internal state with no public-surface consequence is NOT a verifiable behavior — do not give it a VB row; capture it in the design prose instead. This keeps every declared id provable by a test that runs the system and asserts on what it observes, never by an assertion disconnected from execution.",
     "- A design obligation whose outcome has no caller-facing surface (for example a record that is persisted and never shown to any actor) still gets its own VB rows: express each as the triggering public action and the persisted state read back through the verification means the design designates.",
-    "- Declare a VB for every outcome the project's tests can observe by running the system, even through an external system or in a required environment. Where setup is flexible, choose a setup this run can provide using declared resources, preserving the event, conditions and measurements required by the requirements and owning design. Cover both obtaining and checking the result regardless of tool or measurement method. The sole exception is the part that requires an independent external record no project test can obtain by exercising the system. Keep that part out of the VB table and state it in prose as an acceptance or release criterion with the required record and explicit pass/fail criteria.",
+    "- Declare a VB for every required outcome the project's tests can observe by running the system, even through an external system or in a required environment. Where setup is flexible, choose a setup this run can provide using declared resources, preserving the event, conditions and measurements required by the requirements and owning design. Cover both obtaining and checking the result regardless of tool or measurement method. The sole exception is the part that requires an independent external record no project test can obtain by exercising the system. Keep that part out of the VB table and state it in prose as an acceptance or release criterion with the required record and explicit pass/fail criteria.",
     "- Treat design-time `operation_flow` records as the authoritative source for operational test obligations. Do not invent E2E-only behavior that is absent from requirements or design; instead flag missing design obligations.",
     "- For expectations owned elsewhere, identify the relevant entry by citing the owning document and its section "
     "or specification ID without reproducing the owner's statements or mapping table rows in any section. "
@@ -3165,6 +3165,14 @@ def _is_e2e_output(output_path: str) -> bool:
     return len(parts) >= 2 and parts[0] == "tests" and parts[1] == "e2e"
 
 
+_WITHIN_REQUIREMENTS_GUIDANCE = (
+    "Specify only what the requirements and recorded decisions state or necessarily imply. "
+    "Do not add features, user-facing states, quality attributes, thresholds, failure handling or "
+    "edge-case rules that they do not call for. Where realizing a requirement needs a choice they leave open, "
+    "make the simplest choice and state it once. Keep the document's length in proportion to the requirements it covers."
+)
+
+
 def _required_artifact_scope_guidance(artifact: WaveArtifact) -> list[str]:
     if not artifact.required_artifact_scope:
         return []
@@ -3285,6 +3293,8 @@ def _build_generation_prompt(
             "Treat requirement documents as the source of truth and reflect every feature, screen, workflow, API, integration, and operational rule they describe.",
             "Before finalizing, self-check that every capability and constraint mentioned in the depends_on documents is represented in the document body.",
         ])
+    if doc_type != "test" and (artifact.required_artifact_scope or behavior_contract):
+        lines.append(_WITHIN_REQUIREMENTS_GUIDANCE)
     lines.extend([
         _verification_guidance(omit_verification_conditions, doc_type),
         "Use concrete tool names, framework names, services, table names, endpoints, thresholds, counts, and timelines wherever applicable.",

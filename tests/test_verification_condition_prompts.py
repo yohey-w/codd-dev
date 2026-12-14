@@ -81,7 +81,7 @@ def test_design_generation_prompt_traces_verification_conditions():
 
     _assert_verification_guidance(prompt)
     assert boundary in prompt
-    assert "enumerate ALL verifiable behaviors from the dependency design documents" in prompt
+    assert "enumerate ALL verifiable behaviors: every system action, state transition, or output that the requirements or recorded decisions state or necessarily imply" in prompt
     assert "copy only the exact case_ref (owner's spec and case id joined with #) and state this document's own outcome" in prompt
 
 

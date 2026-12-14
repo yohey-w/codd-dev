@@ -327,7 +327,7 @@ def test_generator_vb_guidance_for_external_evidence(node_id, output, canonical)
 
     assert len(rules) == 1
     rule = rules[0]
-    assert rule.startswith("- Declare a VB for every outcome")
+    assert rule.startswith("- Declare a VB for every required outcome")
     for phrase in (
         "the project's tests can observe by running the system", "external system", "required environment",
         "Cover both obtaining and checking the result regardless of tool or measurement method.",

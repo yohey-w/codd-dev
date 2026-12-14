@@ -155,7 +155,7 @@ def test_unselected_lineup_plan_and_generate_prompt_bytes(tmp_path, monkeypatch)
     generator.generate_wave(tmp_path, 1, ai_command="mock-ai")
     assert [sha256(prompt.encode()).hexdigest() for prompt in prompts] == [
         "c03b0ccb504e17c876ed6ab5f69338566c7c2aceb3ca39cc30c83d694cf44e71",
-        "34ad4934de7287ebcd51cf1db6462b37a3334f2120fb5ef59fb806a5cad61516",
+        "a210946ae1795a3cd5b3d5e1c0fcbeb66d9fc931d30fb27e5e39a6062ebbfc77",
     ]
 
 
@@ -738,9 +738,9 @@ def _ordering_entry(artifact_id, *dependencies):
 
 @pytest.mark.parametrize(("case", "expected"), [
     ("no_rule", "5730c4618b21adcd864cfb937787d8ef048ef5ce4119beb404c88a3e5a11495f"),
-    ("api_only", "a183170b60c232b928b60a849d0e1d3cc16d44997e48e651cd329363989aed02"),
-    ("flow_only", "0308001471604ad80ee640ff0578b381b1928a0e0edd4acb98c54d2a291d7a39"),
-    ("plain_init", "1d3828609694fa0e2a015178ad8366ee5f11de778817085cadfbfcaea19ff22b"),
+    ("api_only", "1b09ddccf3e2b21914e1430e2130cad2fb28dd9ad4e8e3f6b3989c4b9654c3ae"),
+    ("flow_only", "7ba2f9bfb917ad97b3e746519ef137fbee25b4474162e95e8dd865f4ae2fa486"),
+    ("plain_init", "5c5d608943c26d6176458c3ec8451713181cb020090266055d98299e7e4155e2"),
 ])
 def test_ordering_unaffected_plans_match_badf2db(tmp_path, monkeypatch, case, expected):
     config_path, catalog = _ordering_project(tmp_path, web=case != "no_rule")
@@ -779,7 +779,7 @@ def test_ordering_unaffected_plans_match_badf2db(tmp_path, monkeypatch, case, ex
 def test_ordering_legacy_selection_prompt_matches_badf2db(tmp_path, monkeypatch):
     _, catalog = _ordering_project(tmp_path, web=True)
     _, _, prompt = _ordering_selection(tmp_path, monkeypatch, catalog, {API_ROW}, accounted=False)
-    assert sha256(_badf2db_text(prompt, catalog).encode()).hexdigest() == "1ed9c183ad500327769d72c7ef3be3f566718b801f32a76f2f536ce360d8f615"
+    assert sha256(_badf2db_text(prompt, catalog).encode()).hexdigest() == "a9ad648f68e72c86d972dee40bafff0537c8d4d002560777b379d6c974e1b64b"
 
 
 @pytest.mark.parametrize("dependency_already_planned", [False, True])
