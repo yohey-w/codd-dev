@@ -82,7 +82,28 @@ def test_design_generation_prompt_traces_verification_conditions():
     _assert_verification_guidance(prompt)
     assert boundary in prompt
     assert "enumerate ALL verifiable behaviors: every system action, state transition, or output that the requirements or recorded decisions state or necessarily imply" in prompt
+    assert "takes precedence over the general verification-condition guidance above" in prompt
+    assert "Declare a VB for every required outcome" in prompt
     assert "copy only the exact case_ref (owner's spec and case id joined with #) and state this document's own outcome" in prompt
+
+
+def test_within_requirements_guidance_reaches_managed_prompts_only():
+    from codd.generator import _WITHIN_REQUIREMENTS_GUIDANCE
+
+    strategy = WaveArtifact(2, "test:test-strategy", "docs/test/test_strategy.md", "Test strategy", [], [])
+    managed_design = _build_generation_prompt(DESIGN, [REQUIREMENTS], [], behavior_contract=True)
+    legacy_design = _build_generation_prompt(DESIGN, [REQUIREMENTS], [])
+    managed_strategy = _build_generation_prompt(strategy, [REQUIREMENTS], [], behavior_contract=True)
+    legacy_strategy = _build_generation_prompt(strategy, [REQUIREMENTS], [])
+
+    assert _WITHIN_REQUIREMENTS_GUIDANCE in managed_design
+    assert _WITHIN_REQUIREMENTS_GUIDANCE not in legacy_design
+    # The registry owner states its own counting rule instead of the design sentence.
+    assert _WITHIN_REQUIREMENTS_GUIDANCE not in managed_strategy
+    legacy_rule = "enumerate ALL verifiable behaviors from the dependency design documents."
+    assert legacy_rule in legacy_strategy and "Declare a VB for every outcome" in legacy_strategy
+    assert legacy_rule not in managed_strategy and "gets no VB row of its own" in managed_strategy
+    assert "gets no VB row of its own" not in legacy_strategy
 
 
 @pytest.mark.parametrize("opt_in", [{}, {"omit_verification_conditions": True}], ids=["default", "omit"])
