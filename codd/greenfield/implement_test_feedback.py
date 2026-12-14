@@ -685,19 +685,25 @@ class _Feedback:
         # a further launch within the same time budget, from the same artifacts.
         deadline = started + timeout
         result = _Suite()
+        shared_stop = None
         while True:
             if result.stopped and restore is not None:
                 restore()
             part, output_tail, stopped = self._launch_tests(case, timeout, deadline, set(result.cases), detailed)
-            if result.stopped and stopped and stopped["phase"] == "setup" and part.cases.keys() == {stopped["case"]}:
-                # The next launch stopped again before its first case got past
-                # setup: setup shared by the remaining cases does not finish.
+            if (shared_stop and stopped and stopped.get("shared_setup")
+                    and part.cases.keys() == {stopped["case"]}):
+                # The next launch stopped again in shared setup before its first
+                # case could start: that setup, not either case, does not finish.
+                result.cases.pop(shared_stop, None)
+                result.failures = [f for f in result.failures if f["case"] != shared_stop]
+                result.stopped.remove(shared_stop)
                 result.output = "\n".join(filter(None, (result.output, part.output)))
                 result.unavailable = (
                     f"shared test setup did not finish within the per-case limit of {self.case_timeout:g}s "
-                    f"(stopped during setup of {stopped['case']})"
+                    f"(stopped during setup of {shared_stop}, then of {stopped['case']})"
                 )
                 return result, output_tail
+            shared_stop = stopped["case"] if stopped and stopped.get("shared_setup") else None
             observed = part.cases.keys() - result.cases.keys()
             result.cases.update(part.cases)
             result.failures.extend(part.failures)

@@ -126,9 +126,12 @@ def test_next_launch_starts_from_the_run_artifacts(project):
 
 
 def test_slow_shared_setup_is_a_suite_problem(project):
+    # The test's own fixture requests the slow session fixture: the innermost
+    # fixture being built when the case is stopped is the shared one.
     (project / "tests" / "conftest.py").write_text(
         "import time\n\nimport pytest\n\n"
-        "@pytest.fixture(scope='session', autouse=True)\ndef slow():\n    time.sleep(5)\n",
+        "@pytest.fixture(scope='session')\ndef slow():\n    time.sleep(5)\n\n"
+        "@pytest.fixture(autouse=True)\ndef per_test(slow):\n    pass\n",
         encoding="utf-8",
     )
     (project / HUNG).write_text("def test_one():\n    pass\n\ndef test_two():\n    pass\n\n"
@@ -138,10 +141,36 @@ def test_slow_shared_setup_is_a_suite_problem(project):
     suite = runner.run_tests(record, "suite")
     assert time.monotonic() - started < 30
     assert suite.unavailable == (
-        f"shared test setup did not finish within the per-case limit of 2s (stopped during setup of {HUNG}::test_two)"
+        "shared test setup did not finish within the per-case limit of 2s "
+        f"(stopped during setup of {HUNG}::test_one, then of {HUNG}::test_two)"
     )
-    assert suite.stopped == [f"{HUNG}::test_one"]
-    assert f"{HUNG}::test_two" not in suite.cases
+    # Neither case hung on its own: none is reported, and none passed.
+    assert suite.cases == {} and suite.failures == [] and suite.stopped == []
+
+
+def test_hung_function_fixture_shared_by_cases_fails_each_case(project):
+    (project / "tests" / "conftest.py").write_text(
+        "import time\n\nimport pytest\n\n"
+        "@pytest.fixture(scope='session')\ndef base():\n    return 1\n\n"
+        "@pytest.fixture\ndef stuck(base):\n    time.sleep(10**6)\n",
+        encoding="utf-8",
+    )
+    (project / HUNG).write_text(
+        "def test_0():\n    pass\n\ndef test_a(stuck):\n    pass\n\ndef test_b(stuck):\n    pass\n\n"
+        "def test_c():\n    pass\n\ndef test_d():\n    assert 0\n",
+        encoding="utf-8",
+    )
+    runner, record, _ = _feedback_runner(project, _pytest_command(), HUNG, [], timeout=120)
+    suite = runner.run_tests(record, "suite")
+    assert suite.unavailable is None
+    assert suite.cases == {
+        f"{HUNG}::test_0": "passed", f"{HUNG}::test_a": "failed", f"{HUNG}::test_b": "failed",
+        f"{HUNG}::test_c": "passed", f"{HUNG}::test_d": "failed",
+    }
+    assert suite.stopped == [f"{HUNG}::test_a", f"{HUNG}::test_b"]
+    assert [(f["case"], f["phase"]) for f in suite.failures if "did not finish" in f["detail"]] == [
+        (f"{HUNG}::test_a", "setup"), (f"{HUNG}::test_b", "setup"),
+    ]
 
 
 def test_own_hung_fixture_on_the_first_case_still_returns_to_its_owner(project):

@@ -157,6 +157,8 @@ class _Probe:
         self.running = self.report_directory / f"running-{launch}.json"
         self.journaled = [0, 0, set()]
         self.current = None
+        self.phase = None
+        self.fixtures = []
 
     def select_case(self, config):
         filename, _, selection = self.selected.partition("::")
@@ -230,14 +232,35 @@ class _Probe:
         # Each phase has its own clock: a slow shared setup is not charged to
         # the call of the case that happens to run first.
         self.current, file = self._case(item)
+        self.phase = {"case": self.current, "file": file, "phase": phase, "since": time.monotonic()}
+        self._publish()
+
+    def _publish(self):
+        # The innermost fixture being built decides: one wider than the test
+        # is setup that the following cases share.
+        shared = self.phase["phase"] == "setup" and bool(self.fixtures) and self.fixtures[-1] != "function"
         try:
             with tempfile.NamedTemporaryFile(
                 mode="w", encoding="utf-8", dir=self.report_directory, prefix="phase-", delete=False,
             ) as stream:
-                json.dump({"case": self.current, "file": file, "phase": phase, "since": time.monotonic()}, stream)
+                json.dump({**self.phase, "shared_setup": shared}, stream)
             os.replace(stream.name, self.running)
         except OSError:
             pass
+
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_fixture_setup(self, fixturedef, request):
+        if self.current is None:
+            yield
+            return
+        self.fixtures.append(str(getattr(fixturedef, "scope", "function")))
+        self._publish()
+        try:
+            yield
+        finally:
+            self.fixtures.pop()
+            if self.current is not None:
+                self._publish()
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_runtest_setup(self, item):
