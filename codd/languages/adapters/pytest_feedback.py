@@ -56,9 +56,13 @@ class PytestFeedbackAdapter:
     def environment(
         self, env: dict[str, str], scratch: Path, project_root: Path,
         source_dirs: list[str], case: str | None, *, detailed: bool = False,
+        excluded: Collection[str] = (),
     ) -> dict[str, str]:
         # The project's provisioned interpreter need not have CoDD installed.
         shutil.copyfile(_PROBE, scratch / _PROBE.name)
+        if excluded:
+            # A file: the list can exceed the limit on one environment value.
+            (scratch / "excluded.json").write_text(json.dumps(sorted(excluded)), encoding="utf-8")
         return {
             **env,
             "PYTHONPATH": os.pathsep.join(filter(None, (str(scratch), env.get("PYTHONPATH")))),
@@ -72,6 +76,7 @@ class PytestFeedbackAdapter:
             "CODD_TEST_FEEDBACK_REPORT": str(scratch),
             "CODD_TEST_FEEDBACK_CASE": case or "",
             "CODD_TEST_FEEDBACK_DETAILED": "1" if detailed else "",
+            "CODD_TEST_FEEDBACK_EXCLUDED": str(scratch / "excluded.json") if excluded else "",
         }
 
     def needs_failure_replay(self, detail: str) -> bool:
@@ -91,15 +96,34 @@ class PytestFeedbackAdapter:
     def has_unreported_launch(self, scratch: Path) -> bool:
         return next(scratch.glob("unreported-*"), None) is not None
 
+    def running_case(self, scratch: Path) -> dict | None:
+        """The case a launch is running, with the monotonic time it started."""
+        for path in sorted(scratch.glob("running-*.json")):
+            try:
+                running = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if running["case"] not in _journal_report(path.with_name(
+                "journal-" + path.name.removeprefix("running-").removesuffix(".json") + ".jsonl",
+            ))["cases"]:
+                return running
+        return None
+
     def read(
-        self, scratch: Path, returncode: int, output: str,
+        self, scratch: Path, returncode: int, output: str, *,
+        stopped: dict | None = None, limit: float | None = None,
     ) -> tuple[dict[str, str], list[dict], str | None, dict[str, str]]:
+        """Read the launch's reports. ``stopped`` is the running case at which
+        the launch was stopped after ``limit`` seconds; it is reported failed."""
         try:
             reports = [
                 json.loads(path.read_text(encoding="utf-8"))
                 for path in sorted(scratch.glob("report-*.json"))
             ]
-            if not reports:
+            if stopped is not None:
+                # Only a stopped launch reports through its journal.
+                reports.extend(map(_journal_report, sorted(scratch.glob("journal-*.jsonl"))))
+            elif not reports:
                 raise ValueError("missing reports")
         except (OSError, ValueError):
             reason = {
@@ -122,14 +146,26 @@ class PytestFeedbackAdapter:
             collection_errors.update(report["collection_errors"])
             if report["environment"]:
                 unavailable = unavailable or report["environment"][0]
+            if report["exitstatus"] is None:
+                continue
             if report["exitstatus"] == 2 and report["collection_errors"] and not report["cases"]:
                 collection_interrupted = True
             elif report["exitstatus"] not in (0, 1, 5):
                 unavailable = unavailable or (
                     f"test command could not complete (exit {report['exitstatus']})\n{output}"
                 )
+        if stopped is not None and stopped["case"] not in cases:
+            # Never passed or skipped: the case was stopped while still running.
+            cases[stopped["case"]] = "failed"
+            failures.append({
+                "case": stopped["case"], "file": stopped["file"], "origin": stopped["file"],
+                "origins": [stopped["file"]], "paths": [stopped["file"]], "phase": stopped["phase"],
+                "location": None,
+                "detail": f"{stopped['case']} did not finish within {limit:g}s and was stopped "
+                          f"during its {stopped['phase']} phase. A wait in the test or its fixtures did not end.",
+            })
         failures = [failure for failure in failures if failure["file"] not in collection_errors]
-        completed = returncode in (0, 1, 5) or returncode == 2 and collection_interrupted
+        completed = stopped is not None or returncode in (0, 1, 5) or returncode == 2 and collection_interrupted
         if unavailable:
             return cases, failures, unavailable, collection_errors
         if f'Error importing plugin "{_PROBE.stem}"' in output:
@@ -221,6 +257,25 @@ class PytestFeedbackAdapter:
             )
         except RecursionError:
             return not (Counter(map(_written_form, old_assertions)) - Counter(map(_written_form, new_assertions)))
+
+
+def _journal_report(path: Path) -> dict:
+    """The cases a launch finished before it was stopped, as a report."""
+    report = {"cases": {}, "failures": [], "environment": [], "collection_errors": {}, "exitstatus": None}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue  # cut short by the stop
+        report["cases"][entry["case"]] = entry["status"]
+        report["failures"].extend(entry["failures"])
+        report["environment"].extend(entry["environment"])
+        report["collection_errors"].update(entry["collection_errors"])
+    return report
 
 
 def _test_body_nodes(body):
