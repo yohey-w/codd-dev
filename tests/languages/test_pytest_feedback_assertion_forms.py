@@ -243,3 +243,104 @@ def test_y12_reject_message_only_changes(before, after):
 
 def test_y12_reject_weakened_expression_with_unchanged_message():
     assert not preserves('assert ready(), "state"', 'assert ready() or pending(), "state"')
+
+
+def test_shared_setup_keeps_checks_when_only_the_resource_lifetime_changes():
+    before = b'''@pytest.fixture(scope="session")
+def resource():
+    with launch() as connection:
+        assert connection.ready()
+        yield connection
+        observer.assert_complete()
+'''
+    after = b'''@pytest.fixture(scope="module")
+def resource():
+    with borrow() as connection:
+        try:
+            assert connection.ready()
+            yield connection
+            observer.assert_complete()
+        finally:
+            release(connection)
+'''
+    assert ADAPTER.preserves_file_assertions(PATH, before, after, callable_assertions=(), shared_setup=True)
+    teardown = after.replace(b"            observer.assert_complete()\n        finally:",
+                             b"        finally:\n            observer.assert_complete()")
+    assert ADAPTER.preserves_file_assertions(PATH, before, teardown, callable_assertions=(), shared_setup=True)
+    reraise = after.replace(b"finally:\n            release(connection)",
+                            b"except Exception:\n            release(connection)\n            raise")
+    assert ADAPTER.preserves_file_assertions(PATH, before, reraise, callable_assertions=(), shared_setup=True)
+    before = (b"def ensure_started():\n    return launch()\n\n"
+              + source("ensure_started()\nconn = launch()\nif conn.active:\n    assert conn.ready()"))
+    after = before.replace(b"    ensure_started()\n", b"").replace(b"conn = launch()", b"conn = borrow()")
+    assert ADAPTER.preserves_file_assertions(PATH, before, after, callable_assertions=(), shared_setup=True)
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        ("assert ready()", "assert ready() is not None"),
+        ("observer.assert_complete()", "pass"),
+        ("audit()", "pass"),
+        ("assert ready()", "if ready():\n    assert ready()"),
+        ("if ready():\n    assert valid()", "if pending():\n    assert valid()"),
+        ("enabled = True\nif enabled:\n    assert ready()", "enabled = False\nif enabled:\n    assert ready()"),
+        ("enabled = True\nif not enabled: return\nassert ready()",
+         "enabled = False\nif not enabled: return\nassert ready()"),
+        ("enabled = True\nenabled and observer.assert_complete()",
+         "enabled = False\nenabled and observer.assert_complete()"),
+        ("ok = ready()\nassert ok", "ok = True\nassert ok"),
+        ("limit = 1\nassert size() <= limit", "limit = 10\nassert size() <= limit"),
+        ("assert ready()", "if pending():\n    return\nassert ready()"),
+        ("yield resource\nobserver.assert_complete()", "observer.assert_complete()\nyield resource"),
+        ("assert ready()", "try:\n    assert ready()\nexcept AssertionError:\n    pass"),
+        ("try:\n    assert ready()\nexcept AssertionError:\n    raise",
+         "try:\n    assert ready()\nexcept AssertionError:\n    pass"),
+        ("assert ready()", "try:\n    assert ready()\nexcept Exception:\n    if enabled: return\n    raise"),
+        ("assert ready()", "with ignore(AssertionError):\n    assert ready()"),
+        ("assert ready()", "ctx = ignore(AssertionError)\nwith ctx:\n    assert ready()"),
+        ("ctx = ignore(ValueError)\nwith ctx:\n    assert ready()",
+         "ctx = ignore(AssertionError)\nwith ctx:\n    assert ready()"),
+        ("assert ready()", "try:\n    assert ready()\nfinally:\n    return"),
+        ("with pytest.raises(ValueError):\n    run()", "with pytest.raises(ValueError):\n    raise ValueError()"),
+    ],
+)
+def test_shared_setup_rejects_changes_to_checks_and_their_execution(before, after):
+    imports = b"from contextlib import suppress as ignore\n"
+    assert not ADAPTER.preserves_file_assertions(
+        PATH, imports + source(before), imports + source(after), callable_assertions=("audit",), shared_setup=True,
+    )
+
+
+def test_shared_setup_preserves_calls_to_local_unnamed_checks():
+    helper = b"def validate():\n    assert ready()\n\n"
+    before, after = helper + source("validate()"), helper + source("pass")
+    assert ADAPTER.preserves_file_assertions(PATH, before, after, callable_assertions=())
+    assert not ADAPTER.preserves_file_assertions(PATH, before, after, callable_assertions=(), shared_setup=True)
+    wrapper = helper + b"def finish():\n    validate()\n\n"
+    assert not ADAPTER.preserves_file_assertions(
+        PATH, wrapper + source("finish()"), wrapper + source("pass"), callable_assertions=(), shared_setup=True,
+    )
+
+
+def test_shared_setup_rejects_wrapping_a_check_with_exception_suppression():
+    before = source("assert ready()")
+    after = b"from contextlib import suppress\n@suppress(AssertionError)\n" + before
+    assert not ADAPTER.preserves_file_assertions(PATH, before, after, callable_assertions=(), shared_setup=True)
+    context = b"from contextlib import suppress\nmanager = suppress(AssertionError)\n"
+    assert not ADAPTER.preserves_file_assertions(
+        PATH, context + before, context + source("with manager:\n    assert ready()"),
+        callable_assertions=(), shared_setup=True,
+    )
+
+
+def test_shared_setup_keeps_module_flags_unless_shadowed():
+    def preserved(args):
+        body = source("if enabled:\n    assert ready()", args)
+        return ADAPTER.preserves_file_assertions(
+            PATH, b"enabled: bool = True\n" + body, b"enabled: bool = False\n" + body,
+            callable_assertions=(), shared_setup=True,
+        )
+
+    assert not preserved("")
+    assert preserved("enabled")

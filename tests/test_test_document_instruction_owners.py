@@ -221,6 +221,9 @@ def test_e2e_strategy_and_authoring_prompts_have_distinct_guidance(mode, monkeyp
         "Run the whole selected suite, collect every failure, and only then start repair.",
         "Do not configure the run to stop at the first failure.",
         "in one dedicated location specified by the project",
+        "If a shared resource cannot be started again while running, have one helper manage startup "
+        "and shutdown across test files, isolate each test's state and release the resource even on failure.",
+        "Callers must borrow the running instance or wait for it to stop before requesting another.",
     ]
     web_only = [
         "Every test that makes an HTTP request MUST assert each response status is < 500",

@@ -31,6 +31,7 @@ _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _SCOPES = (*_FUNCTIONS, ast.ClassDef, ast.Lambda)
 _COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 _NAMED_BINDINGS = (*_FUNCTIONS, ast.ClassDef, ast.ExceptHandler, ast.MatchAs, ast.MatchStar)
+_TRY_NODES = (ast.Try, getattr(ast, "TryStar", ast.Try))
 
 
 @dataclass(frozen=True)
@@ -75,6 +76,17 @@ class PytestFeedbackAdapter:
 
     def needs_failure_replay(self, detail: str) -> bool:
         return any(_ASSERTION_OMISSION.fullmatch(line.strip()) for line in detail.splitlines())
+
+    @staticmethod
+    def exception_message(detail: str) -> str:
+        """Keep exception lines from both decorated and plain tracebacks."""
+        message = []
+        for line in detail.splitlines():
+            if re.match(r"^(?:E\s+)?(?:\w+\.)*[A-Z]\w*:\s", line.lstrip()):
+                message = [line]
+            elif line.startswith(("E ", "E\t")):
+                message.append(line)
+        return "\n".join(message)
 
     def has_unreported_launch(self, scratch: Path) -> bool:
         return next(scratch.glob("unreported-*"), None) is not None
@@ -148,6 +160,7 @@ class PytestFeedbackAdapter:
 
     def preserves_file_assertions(
         self, path: str, before: bytes, after: bytes, *, callable_assertions: Collection[str],
+        shared_setup: bool = False,
     ) -> bool:
         """Match each assertion in the original file to a distinct candidate assertion."""
         from codd.vb_marker_authenticity import PythonTestBlockProfile
@@ -158,11 +171,16 @@ class PytestFeedbackAdapter:
         def forms(content):
             tree = ast.parse(content, filename=path)
             nodes = list(ast.walk(tree))
-            assertions = _assertion_nodes(nodes, nodes, callable_assertions)
-            return _expanded_forms(assertions, nodes)
+            assertions = list(_assertion_nodes(nodes, nodes, callable_assertions))
+            expanded = _expanded_forms(assertions, nodes)
+            if not shared_setup:
+                return expanded, Counter()
+            return expanded, _shared_setup_forms(assertions, nodes, callable_assertions)
 
         try:
-            return _match_assertions(forms(before), forms(after))
+            old_forms, old_checks = forms(before)
+            new_forms, new_checks = forms(after)
+            return not (old_checks - new_checks) and _match_assertions(old_forms, new_forms)
         except (SyntaxError, ValueError, RecursionError):
             return False
 
@@ -552,17 +570,187 @@ def _match_assertions(before, after):
     return True
 
 
-def _assertion_nodes(nodes, alias_nodes, callable_assertions):
-    from codd.vb_marker_authenticity import (
-        _WITH_ASSERT_CONTEXT_CALLEES,
-        _is_py_primitive_assert_node,
-        _py_callee_name,
-    )
+def _setup_bindings(scope):
+    body = list(_test_body_nodes(scope.body))
+    counts = Counter(_bound_names(body))
+    if isinstance(scope, _FUNCTIONS):
+        counts.update(_bound_names(ast.iter_child_nodes(scope.args)))
+    values = {}
+    for node in body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            target = node.target
+        else:
+            continue
+        if isinstance(target, ast.Name) and counts[target.id] == 1:
+            values[target.id] = node.value
+    return counts, values
 
+
+def _shared_setup_forms(assertions, nodes, callable_assertions):
+    """Preserve the written check and the syntax that governs its execution."""
+    from codd.vb_marker_authenticity import _WITH_ASSERT_CONTEXT_CALLEES, _looks_like_assertion_helper
+
+    expansions = _AssertionExpansions(nodes)
+    _, globals_ = _setup_bindings(nodes[0])
+    bindings = {None: globals_}
+
+    def resolved(expr, *, manager=False):
+        # Follow single assignments to flags and exception contexts. A
+        # resource's factory may change without changing a check on it.
+        function, _ = expansions.location(expr)
+        if function not in bindings:
+            names, local = _setup_bindings(function)
+            bindings[function] = {k: v for k, v in globals_.items() if k not in names} | local
+        values = bindings[function]
+        if not manager:
+            values = {k: v for k, v in values.items() if isinstance(
+                v, (ast.Constant, ast.UnaryOp, ast.BoolOp, ast.Compare, ast.Tuple, ast.List)
+            )}
+        if values and expansions.can_substitute(expr):
+            return _SubstituteNames(values, {}, expansions).visit(expr)
+        return expr
+
+    parents = {}
+    for node in nodes:
+        for field, value in ast.iter_fields(node):
+            if isinstance(value, ast.AST):
+                parents[value] = node, field, ()
+            elif isinstance(value, list):
+                transfers = ()
+                for child in value:
+                    if isinstance(child, ast.AST):
+                        parents[child] = node, field, transfers
+                    if isinstance(child, ast.stmt):
+                        transfers += _suite_transfers((child,), resolved)
+
+    aliases = _assertion_import_aliases(nodes)
+    exception_contexts = _WITH_ASSERT_CONTEXT_CALLEES.union(callable_assertions)
+    defined = {node.name for node in nodes if isinstance(node, _FUNCTIONS)}
+    checks = set(assertions)
+    calls = defaultdict(set)
+    for node in nodes:
+        if not isinstance(node, ast.Call):
+            continue
+        callees = set(_assertion_callee_names(node.func, aliases))
+        names = {callee.rsplit(".", 1)[-1] for callee in callees}
+        for name in names & defined:
+            calls[name].add(node)
+        parent = parents[node][0]
+        if isinstance(parent, ast.Await):
+            parent = parents[parent][0]
+        if (
+            not callees.isdisjoint(callable_assertions)
+            or any(name.lstrip("_").startswith("assert") for name in names)
+            or (isinstance(parent, ast.Expr) and any(map(_looks_like_assertion_helper, names - defined)))
+        ):
+            checks.add(node)
+
+    # A local helper is a check when it contains one, even through another
+    # helper. A name alone need not turn a resource factory into a check.
+    pending = list(checks)
+    while pending:
+        child = pending.pop()
+        while child in parents:
+            parent, field, _ = parents[child]
+            if isinstance(parent, _FUNCTIONS) and field == "body":
+                callers = calls.pop(parent.name, set()) - checks
+                checks.update(callers)
+                pending.extend(callers)
+                break
+            child = parent
+
+    def exception_context(item):
+        expr = resolved(item.context_expr, manager=True)
+        if isinstance(expr, ast.Call) and any(
+            name in exception_contexts or name.rpartition(".")[-1] == "suppress"
+            for name in _assertion_callee_names(expr.func, aliases)
+        ):
+            return ast.dump(expr)
+        return None
+
+    def form(check):
+        context = []
+        child = check
+        while child in parents:
+            parent, field, transfers = parents[child]
+            if transfers:
+                context.append(transfers)
+            if isinstance(parent, (*_FUNCTIONS, ast.ClassDef)):
+                context.append((type(parent), field, parent.name, _setup_decorators(parent, aliases)))
+            elif isinstance(parent, (ast.If, ast.While)):
+                context.append((type(parent), field, ast.dump(resolved(parent.test))))
+            elif isinstance(parent, (ast.For, ast.AsyncFor)):
+                context.append((type(parent), field, ast.dump(parent.target), ast.dump(resolved(parent.iter))))
+            elif isinstance(parent, (ast.With, ast.AsyncWith)):
+                handlers = tuple(filter(None, map(exception_context, parent.items)))
+                if field == "body" and handlers:
+                    context.append((type(parent), handlers))
+                if field == "items" and exception_context(child):
+                    context.append((type(parent), field, tuple(map(ast.dump, parent.body))))
+            elif isinstance(parent, _TRY_NODES):
+                if field == "handlers":
+                    context.append((field, parent.handlers.index(child), ast.dump(child)))
+                exits = _suite_transfers(parent.finalbody, resolved)
+                # Releasing the resource and re-raising the original exception
+                # leaves failures visible. A conditional exit can hide them.
+                handlers = tuple(ast.dump(h) for h in parent.handlers if not (
+                    isinstance(h.body[-1], ast.Raise) and h.body[-1].exc is None
+                    and not _suite_transfers(h.body[:-1], resolved)
+                ))
+                if not handlers and not exits and field == "finalbody":
+                    # Moving a teardown check into a finally after the same
+                    # yield still performs the check when the resource closes.
+                    if transfers := _suite_transfers(parent.body, resolved):
+                        context.append(transfers)
+                elif handlers or exits or field != "body":
+                    context.append((type(parent), field, handlers, exits))
+            elif isinstance(parent, ast.Match):
+                cases = tuple((ast.dump(case.pattern), ast.dump(resolved(case.guard)) if case.guard else None)
+                              for case in parent.cases)
+                context.append((type(parent), ast.dump(resolved(parent.subject)), cases))
+            elif isinstance(parent, ast.match_case):
+                context.append((type(parent), parents[parent][0].cases.index(parent), field))
+            elif isinstance(parent, (ast.IfExp, ast.BoolOp, ast.Compare, ast.Lambda, ast.Await, *_COMPREHENSIONS)):
+                context.append((type(parent), field, ast.dump(resolved(parent))))
+            child = parent
+        return ast.dump(check), ast.dump(resolved(check)), tuple(context)
+
+    return Counter(map(form, checks))
+
+
+def _setup_decorators(scope, aliases):
+    forms = []
+    for decorator in scope.decorator_list:
+        callee = decorator.func if isinstance(decorator, ast.Call) else decorator
+        if any(name.rpartition(".")[-1] == "fixture" for name in _assertion_callee_names(callee, aliases)):
+            args = decorator.args if isinstance(decorator, ast.Call) else ()
+            keywords = decorator.keywords if isinstance(decorator, ast.Call) else ()
+            forms.append((ast.dump(callee), tuple(map(ast.dump, args)),
+                          tuple(ast.dump(keyword) for keyword in keywords if keyword.arg != "scope")))
+        else:
+            forms.append(ast.dump(decorator))
+    return tuple(forms)
+
+
+def _suite_transfers(statements, resolved):
+    """Capture exits that can bypass a check and yields that delimit its phase."""
+    forms = []
+    for statement in statements:
+        body = list(_test_body_nodes([statement]))
+        if any(isinstance(node, (ast.Return, ast.Break, ast.Continue)) for node in body):
+            forms.append(ast.dump(resolved(statement)))
+        else:
+            forms.extend(type(node) for node in body if isinstance(node, (ast.Yield, ast.YieldFrom)))
+    return tuple(forms)
+
+
+def _assertion_import_aliases(nodes):
     # Keep every meaning of an alias in this file. An unrelated import
     # in another scope must not hide a possible assertion.
     aliases = defaultdict(set)
-    for node in alias_nodes:
+    for node in nodes:
         if isinstance(node, ast.Import):
             for name in node.names:
                 if name.asname:
@@ -570,13 +758,25 @@ def _assertion_nodes(nodes, alias_nodes, callable_assertions):
         elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
             for name in node.names:
                 aliases[name.asname or name.name].add(f"{node.module}.{name.name}")
+    return aliases
+
+
+def _assertion_callee_names(node, aliases):
+    from codd.vb_marker_authenticity import _py_callee_name
+
+    callee = _py_callee_name(node)
+    name, dot, member = callee.partition(".")
+    yield callee
+    yield from (alias + dot + member for alias in aliases.get(name, ()))
+
+
+def _assertion_nodes(nodes, alias_nodes, callable_assertions):
+    from codd.vb_marker_authenticity import _WITH_ASSERT_CONTEXT_CALLEES, _is_py_primitive_assert_node
+
+    aliases = _assertion_import_aliases(alias_nodes)
 
     def matches(call, known_assertions):
-        callee = _py_callee_name(call.func)
-        name, dot, member = callee.partition(".")
-        return callee in known_assertions or any(
-            alias + dot + member in known_assertions for alias in aliases.get(name, ())
-        )
+        return any(name in known_assertions for name in _assertion_callee_names(call.func, aliases))
 
     context_calls = {
         item.context_expr
