@@ -128,17 +128,37 @@ def _shell_launch_problem(output):
     return None
 
 
+def _case_status(phases):
+    if "failed" in phases.values():
+        return "failed"
+    if all(phases.get(phase) == "passed" for phase in ("setup", "call", "teardown")):
+        return "passed"
+    return "skipped"
+
+
 class _Probe:
     def __init__(self):
         self.root = Path(os.environ["CODD_TEST_FEEDBACK_ROOT"])
         self.sources = [self.root / path for path in json.loads(os.environ["CODD_TEST_FEEDBACK_SOURCES"])]
         self.selected = os.environ["CODD_TEST_FEEDBACK_CASE"]
+        excluded = os.environ.get("CODD_TEST_FEEDBACK_EXCLUDED")
+        self.excluded = set(json.loads(Path(excluded).read_text(encoding="utf-8"))) if excluded else set()
         self.report_directory = Path(os.environ["CODD_TEST_FEEDBACK_REPORT"])
         self.bypassed = False
+        self.all_excluded = False
         self.phases = defaultdict(dict)
         self.failures = []
         self.environment = []
         self.collection_errors = {}
+        # Finished cases are journaled as they finish, and the running case is
+        # published, so a launch stopped mid-case still reports what it observed.
+        launch = f"{time.monotonic_ns():020d}-{os.getpid()}"
+        self.journal = self.report_directory / f"journal-{launch}.jsonl"
+        self.running = self.report_directory / f"running-{launch}.json"
+        self.journaled = [0, 0, set()]
+        self.current = None
+        self.phase = None
+        self.fixtures = []
 
     def select_case(self, config):
         filename, _, selection = self.selected.partition("::")
@@ -190,13 +210,91 @@ class _Probe:
         else:
             self.environment.append(detail)
 
+    @pytest.hookimpl(trylast=True)
+    def pytest_collection_modifyitems(self, session, config, items):
+        if not self.excluded:
+            return
+        # Cases already observed by an earlier launch of this run.
+        deselected = [item for item in items if self._case(item)[0] in self.excluded]
+        if deselected:
+            items[:] = [item for item in items if self._case(item)[0] not in self.excluded]
+            config.hook.pytest_deselected(items=deselected)
+            # Nothing left for this launch is not a failure of the command: a
+            # compound command must still reach its later launches.
+            self.all_excluded = not items
+
+    def _case(self, item):
+        file = self._project_path(item.path) or ""
+        _, delimiter, selection = item.nodeid.partition("::")
+        return (file + delimiter + selection if file else item.nodeid), file
+
+    def _publish_phase(self, item, phase):
+        # Each phase has its own clock: a slow shared setup is not charged to
+        # the call of the case that happens to run first.
+        self.current, file = self._case(item)
+        self.phase = {"case": self.current, "file": file, "phase": phase, "since": time.monotonic()}
+        self._publish()
+
+    def _publish(self):
+        # The innermost fixture being built decides: one wider than the test
+        # is setup that the following cases share.
+        shared = self.phase["phase"] == "setup" and bool(self.fixtures) and self.fixtures[-1] != "function"
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self.report_directory, prefix="phase-", delete=False,
+            ) as stream:
+                json.dump({**self.phase, "shared_setup": shared}, stream)
+            os.replace(stream.name, self.running)
+        except OSError:
+            pass
+
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_fixture_setup(self, fixturedef, request):
+        if self.current is None:
+            yield
+            return
+        self.fixtures.append(str(getattr(fixturedef, "scope", "function")))
+        self._publish()
+        try:
+            yield
+        finally:
+            self.fixtures.pop()
+            if self.current is not None:
+                self._publish()
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtest_setup(self, item):
+        self._publish_phase(item, "setup")
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtest_call(self, item):
+        self._publish_phase(item, "call")
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtest_teardown(self, item, nextitem):
+        self._publish_phase(item, "teardown")
+
+    def pytest_runtest_logfinish(self, nodeid, location):
+        if self.current is None:
+            return
+        case, self.current = self.current, None
+        failures, environment, collected = self.journaled
+        line = {
+            "case": case, "status": _case_status(self.phases.get(case, {})),
+            "failures": self.failures[failures:], "environment": self.environment[environment:],
+            "collection_errors": {k: v for k, v in self.collection_errors.items() if k not in collected},
+        }
+        self.journaled = [len(self.failures), len(self.environment), set(self.collection_errors)]
+        with suppress(OSError):
+            with self.journal.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(line) + "\n")
+            self.running.unlink(missing_ok=True)
+
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_makereport(self, item, call):
         result = yield
         report = result.get_result()
-        file = self._project_path(item.path) or ""
-        _, delimiter, selection = item.nodeid.partition("::")
-        case = file + delimiter + selection if file else item.nodeid
+        case, file = self._case(item)
         if report.failed:
             exc = call.excinfo.value if call.excinfo is not None else None
             chain = list(_exception_chain(exc, set()))
@@ -220,16 +318,9 @@ class _Probe:
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_sessionfinish(self, session, exitstatus):
-        if self.selected and exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED:
+        if (self.selected or self.all_excluded) and exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED:
             session.exitstatus = exitstatus = pytest.ExitCode.OK
-        cases = {}
-        for case, phases in self.phases.items():
-            if "failed" in phases.values():
-                cases[case] = "failed"
-            elif all(phases.get(phase) == "passed" for phase in ("setup", "call", "teardown")):
-                cases[case] = "passed"
-            else:
-                cases[case] = "skipped"
+        cases = {case: _case_status(phases) for case, phases in self.phases.items()}
         with tempfile.NamedTemporaryFile(
             mode="w", encoding="utf-8", dir=self.report_directory,
             prefix=f"report-{time.monotonic_ns():020d}-", suffix=".json", delete=False,
@@ -238,6 +329,9 @@ class _Probe:
                 "cases": cases, "failures": self.failures, "environment": self.environment,
                 "collection_errors": self.collection_errors, "exitstatus": exitstatus,
             }, stream)
+        with suppress(OSError):
+            self.journal.unlink(missing_ok=True)
+            self.running.unlink(missing_ok=True)
         if marker := session.config.stash.get(_UNREPORTED_LAUNCH, None):
             with suppress(OSError):
                 marker.unlink(missing_ok=True)

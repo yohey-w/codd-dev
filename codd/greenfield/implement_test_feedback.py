@@ -38,7 +38,7 @@ from codd.operational_e2e_audit import _COVER_MARKER_RE
 from codd.path_safety import iter_project_glob, project_relative_path
 from codd.reference_resolution import AUDIT_RELATIVE_PATH
 from codd.repair.history import record_full_failure
-from codd.repair.verify_runner import VerifyRunner, _command_output_tail
+from codd.repair.verify_runner import VerifyRunner, _command_output_tail, _verification_per_node_seconds
 from codd.scanner import build_document_reference_index
 from codd.verifiable_behavior_audit import coverage_gate_enabled
 from codd.vb_marker_authenticity import _scan_cover_markers_with_lines
@@ -445,6 +445,18 @@ class _Suite:
     run_label: str = ""
     unreported_launch: bool = False
     run_index: int = -1
+    stopped: list[str] = field(default_factory=list)
+
+
+def _stop_process_group(process) -> None:
+    if os.name == "posix":
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    else:
+        process.kill()
+    process.wait()
 
 
 def _writes(before, after):
@@ -524,6 +536,8 @@ def _captured_test_output(*streams: str | bytes | None) -> str:
 
 
 class _Feedback:
+    case_timeout: float | None = None
+
     def __init__(self, pipeline, root, tasks, state, options, config, adapter, test_roots, sources,
                  callable_assertions, *, source_extensions=(), layout_code_roots=(), implement_record=None):
         self.pipeline = pipeline
@@ -636,6 +650,7 @@ class _Feedback:
         try:
             self.pipeline._provision_env(self.root)
             invocation = VerifyRunner(self.root, self.config).feedback_test_command(self.config)
+            self.case_timeout = _verification_per_node_seconds(self.config)
         except (EnvironmentProvisionError, OSError, ValueError) as exc:
             return f"test environment unavailable: {exc}"
         if invocation is None:
@@ -664,14 +679,59 @@ class _Feedback:
         self.pipeline._checkpoint(self.root)
         return None
 
-    def _execute_tests(self, case, timeout, started, *, detailed=False) -> tuple[_Suite, str]:
+    def _execute_tests(self, case, timeout, started, *, detailed=False, restore=None) -> tuple[_Suite, str]:
+        # A case phase running past verify.verification_timeout.per_node_seconds
+        # is stopped and reported failed. The cases not yet observed then run in
+        # a further launch within the same time budget, from the same artifacts.
+        deadline = started + timeout
+        result = _Suite()
+        shared_stop = None
+        while True:
+            if result.stopped and restore is not None:
+                restore()
+            part, output_tail, stopped = self._launch_tests(case, timeout, deadline, set(result.cases), detailed)
+            if (shared_stop and stopped and stopped.get("shared_setup")
+                    and part.cases.keys() == {stopped["case"]}):
+                # The next launch stopped again in shared setup before its first
+                # case could start: that setup, not either case, does not finish.
+                result.cases.pop(shared_stop, None)
+                result.failures = [f for f in result.failures if f["case"] != shared_stop]
+                result.stopped.remove(shared_stop)
+                result.output = "\n".join(filter(None, (result.output, part.output)))
+                result.unavailable = (
+                    f"shared test setup did not finish within the per-case limit of {self.case_timeout:g}s "
+                    f"(stopped during setup of {shared_stop}, then of {stopped['case']})"
+                )
+                return result, output_tail
+            shared_stop = stopped["case"] if stopped and stopped.get("shared_setup") else None
+            observed = part.cases.keys() - result.cases.keys()
+            result.cases.update(part.cases)
+            result.failures.extend(part.failures)
+            result.collection_errors.update(part.collection_errors)
+            result.output = "\n".join(filter(None, (result.output, part.output)))
+            result.unavailable, result.timed_out = part.unavailable, part.timed_out
+            result.unreported_launch |= part.unreported_launch
+            result.stopped.extend(part.stopped)
+            if part.unavailable or not part.stopped or case is not None:
+                return result, output_tail
+            if not observed:
+                result.unavailable = "test command stopped without observing a new case"
+                return result, output_tail
+
+    def _launch_tests(self, case, timeout, deadline, excluded, detailed) -> tuple[_Suite, str, dict | None]:
         shell = isinstance(self.command, str)
         output_tail = ""
+        running_case = getattr(self.adapter, "running_case", None)
+        watch = running_case if self.case_timeout else None
+        running = stopped = None
         try:
             with tempfile.TemporaryDirectory(prefix="codd-test-feedback-") as directory:
                 scratch = Path(directory)
                 options = {"detailed": True} if detailed else {}
+                if excluded:
+                    options["excluded"] = excluded
                 env = self.adapter.environment(self.env, scratch, self.root, self.sources, case, **options)
+                stopped = out = err = None
                 with subprocess.Popen(
                     self.adapter.instrument_command(self.command, scratch),
                     cwd=self.cwd, env=env, shell=shell, text=True,
@@ -679,44 +739,69 @@ class _Feedback:
                     start_new_session=os.name == "posix",
                 ) as process:
                     try:
-                        remaining = max(0.0, started + timeout - time.monotonic())
-                        out, err = process.communicate(timeout=remaining)
-                    except (subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit):
-                        if os.name == "posix":
+                        while True:
+                            now = time.monotonic()
+                            running = watch(scratch) if watch else None
+                            if running and now - running["since"] >= self.case_timeout:
+                                stopped = running
+                                _stop_process_group(process)
+                                break
+                            # A case that starts later cannot run past its limit sooner.
+                            wait = deadline - now
+                            if watch:
+                                wait = min(wait, (running["since"] if running else now) + self.case_timeout - now)
                             try:
-                                os.killpg(process.pid, signal.SIGKILL)
-                            except ProcessLookupError:
-                                pass
-                        else:
-                            process.kill()
-                        process.wait()
+                                out, err = process.communicate(timeout=max(0.0, wait))
+                                break
+                            except subprocess.TimeoutExpired as exc:
+                                if time.monotonic() >= deadline:
+                                    raise
+                                # The output read so far, kept if the case is stopped.
+                                out, err = exc.stdout, exc.stderr
+                    except (subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit):
+                        running = running_case(scratch) if running_case else None
+                        _stop_process_group(process)
                         raise
                 output = _captured_test_output(out, err)
-                output_tail = _command_output_tail(strip_ansi(out), strip_ansi(err))
+                output_tail = _command_output_tail(*(
+                    strip_ansi(part.decode("utf-8", errors="replace") if isinstance(part, bytes) else part or "")
+                    for part in (out, err)
+                ))
+                options = {"stopped": stopped, "limit": self.case_timeout} if stopped else {}
                 cases, failures, unavailable, collection_errors = self.adapter.read(
-                    scratch, process.returncode, output_tail,
+                    scratch, process.returncode, output_tail, **options,
                 )
                 result = _Suite(cases, failures, unavailable, collection_errors=collection_errors, output=output)
-                if has_unreported_launch := getattr(self.adapter, "has_unreported_launch", None):
+                if stopped:
+                    result.stopped.append(stopped["case"])
+                elif has_unreported_launch := getattr(self.adapter, "has_unreported_launch", None):
                     result.unreported_launch = has_unreported_launch(scratch)
         except subprocess.TimeoutExpired as exc:
+            during = f" while running {running['case']}" if running else ""
             result = _Suite(
-                unavailable=f"test command exceeded {timeout:g}s", timed_out=True,
+                unavailable=f"test command exceeded {timeout:g}s{during}", timed_out=True,
                 output=_captured_test_output(exc.stdout, exc.stderr),
             )
         except (OSError, ValueError) as exc:
             result = _Suite(unavailable=f"test command unavailable: {exc}")
-        return result, output_tail
+        return result, output_tail, stopped
+
+    def _restore_run_start(self, target):
+        """Return the project to the artifacts a test command starts from."""
+        excluded_targets = set() if self.code_roots is not None else None
+        self.snapshot.restore(target, excluded_targets=excluded_targets)
+        return excluded_targets
 
     def run_tests(self, round_record, purpose, case=None, timeout=None, *, target=None) -> _Suite:
         # Each command starts with the round baseline and the selected outputs.
         target = self.target if target is None else target
-        excluded_targets = set() if self.code_roots is not None else None
-        self.snapshot.restore(target, excluded_targets=excluded_targets)
+        excluded_targets = self._restore_run_start(target)
         started = time.monotonic()
         self.pipeline.echo(f"[implement test feedback] {purpose}: {self.display}" + (f" [{case}]" if case else ""))
         timeout = self.timeout if timeout is None else timeout
-        result, output_tail = self._execute_tests(case, timeout, started)
+        result, output_tail = self._execute_tests(
+            case, timeout, started, restore=lambda: self._restore_run_start(target),
+        )
         if self.snapshot.environment_changed(round_record["environment_before"]):
             self.environment_dirty = True
             result.unavailable = "test environment changed during test execution"
@@ -760,6 +845,9 @@ class _Feedback:
         round_record["runs"].append(event)
         result.run_label = f"round {round_record['number']} run {len(round_record['runs'])} ({purpose})"
         summary = f"{purpose}: {len(result.failures)} failure(s)/error(s)"
+        if result.stopped:
+            event["stopped_cases"] = result.stopped
+            summary += f" · stopped after {self.case_timeout:g}s: {', '.join(result.stopped)}"
         if result.unavailable:
             summary += f" · {event['unavailable']}"
         if result.collection_errors:

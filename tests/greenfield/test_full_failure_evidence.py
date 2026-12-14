@@ -349,9 +349,9 @@ def test_e6_replays_only_omitted_diagnostic_and_only_once(tmp_path, measurements
     replays = []
     execute = runner._execute_tests
 
-    def track(case, timeout, started, *, detailed=False):
+    def track(case, timeout, started, *, detailed=False, **options):
         replays.append((case, timeout, detailed))
-        return execute(case, timeout, started, detailed=detailed)
+        return execute(case, timeout, started, detailed=detailed, **options)
 
     monkeypatch.setattr(runner, "_execute_tests", track)
     runner.attempt(record, task, failures, suite, {})
@@ -499,7 +499,7 @@ def test_e11_replays_only_after_the_rounds_judgment_isolates(tmp_path, monkeypat
     now = 0.0
     commands = []
 
-    def execute(case, budget, _started, *, detailed=False):
+    def execute(case, budget, _started, *, detailed=False, restore=None):
         nonlocal now
         commands.append((case, budget, detailed))
         duration = durations.get(case, 0)
