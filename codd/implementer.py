@@ -4595,6 +4595,24 @@ def _capture_reported_output_files(
     )
 
 
+def _split_feedback_claims(output: str) -> tuple[str, list[tuple[str, str]]]:
+    """Separate test feedback claim file blocks from the other output."""
+    from codd.greenfield.implement_test_feedback import CLAIM_DIRECTORY
+
+    text = output.strip()
+    matches = list(FILE_BLOCK_RE.finditer(text))
+    kept = [text[:matches[0].start()] if matches else text]
+    claims: list[tuple[str, str]] = []
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        path = PurePosixPath(match["path"].strip())
+        if path.parent == PurePosixPath(CLAIM_DIRECTORY):
+            claims.append((path.as_posix(), _strip_code_fence(text[match.end():end], destination=path.as_posix())))
+        else:
+            kept.append(text[match.start():end])
+    return "".join(kept), claims
+
+
 def _write_generated_files(
     *,
     project_root: Path,
@@ -4615,10 +4633,22 @@ def _write_generated_files(
     reported_payloads = captured.reported_payloads if captured is not None else ()
     headers = [Path(path) for path, _ in reported_payloads] if reported_payloads else file_block_paths(raw_output)
     if strict_outputs is not None:
+        claims: list[tuple[str, str]] = []
+        if not reported_payloads:
+            remaining, claims = _split_feedback_claims(raw_output)
+            if claims:
+                raw_output, headers = remaining, file_block_paths(remaining)
         changed = captured.changed_paths if captured is not None else ()
         for path in [*headers, *changed]:
             if not strict_outputs.allows(path):
                 raise ValueError(f"write outside declared outputs: {path}")
+        for relative_path, content in claims:
+            # A file-writing agent writes its claim straight to disk, outside
+            # the change capture. Give a returned claim the same place.
+            destination = project_root / relative_path
+            _ensure_inside_project(project_root, destination, "feedback claim")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text(content, encoding="utf-8")
         if not headers:
             from codd.repair.verify_runner import _command_output_tail
 
