@@ -79,9 +79,80 @@ def test_hung_case_reproduces_in_isolation_for_its_owner(project):
 
 def test_without_a_case_limit_the_timeout_names_the_running_case(project, monkeypatch):
     monkeypatch.delenv("CODD_VERIFICATION_TIMEOUT_PER_NODE_SECONDS")
-    runner, record, _ = _feedback_runner(project, _pytest_command(), HUNG, [], timeout=4)
+    (project / HUNG).write_text("import time\n\ndef test_hangs():\n    time.sleep(10**6)\n", encoding="utf-8")
+    runner, record, _ = _feedback_runner(project, _pytest_command(), HUNG, [], timeout=10)
     assert runner.case_timeout is None
     suite = runner.run_tests(record, "suite")
     assert suite.timed_out
-    assert suite.unavailable == f"test command exceeded 4s while running {HUNG}::test_stuck_setup"
-    assert not suite.cases.get(f"{HUNG}::test_stuck_setup")
+    assert suite.unavailable == f"test command exceeded 10s while running {HUNG}::test_hangs"
+    assert not suite.cases
+
+
+def test_compound_command_reaches_the_cases_after_a_hung_case(project):
+    later = "tests/test_later.py"
+    # The hung case is the last of the first launch, which then has nothing left to run.
+    (project / HUNG).write_text("import time\n\ndef test_before():\n    pass\n\n"
+                                "def test_hangs():\n    time.sleep(10**6)\n", encoding="utf-8")
+    (project / later).write_text("def test_later_passes():\n    pass\n\ndef test_later_fails():\n    assert 0\n",
+                                 encoding="utf-8")
+    command = f"{_pytest_command(HUNG)} && {_pytest_command(later)}"
+    runner, record, _ = _feedback_runner(project, command, HUNG, [], timeout=120)
+    suite = runner.run_tests(record, "suite")
+    assert suite.unavailable is None
+    assert suite.cases[f"{later}::test_later_passes"] == "passed"
+    assert suite.cases[f"{later}::test_later_fails"] == "failed"
+    assert suite.cases[f"{HUNG}::test_before"] == "passed"
+    assert suite.stopped == [f"{HUNG}::test_hangs"]
+    assert {f["case"] for f in suite.failures} == {f"{HUNG}::test_hangs", f"{later}::test_later_fails"}
+
+
+def test_next_launch_starts_from_the_run_artifacts(project):
+    # Teardown never runs for a stopped launch. Its leftovers must not fail the next one.
+    (project / "tests" / "conftest.py").write_text(
+        "import shutil\nfrom pathlib import Path\n\nimport pytest\n\n"
+        "@pytest.fixture(scope='session', autouse=True)\ndef work():\n"
+        "    path = Path(__file__).parent.parent / 'work'\n    path.mkdir()\n"
+        "    yield path\n    shutil.rmtree(path)\n",
+        encoding="utf-8",
+    )
+    runner, record, _ = _feedback_runner(project, _pytest_command(), HUNG, [], timeout=120)
+    suite = runner.run_tests(record, "suite")
+    assert suite.unavailable is None
+    assert suite.cases[f"{HUNG}::test_after"] == "passed"
+    assert {f["case"] for f in suite.failures} == {
+        f"{HUNG}::test_failing", f"{HUNG}::test_stuck_setup", f"{HUNG}::test_hangs",
+    }
+    assert not (project / "work").exists()
+
+
+def test_slow_shared_setup_is_a_suite_problem(project):
+    (project / "tests" / "conftest.py").write_text(
+        "import time\n\nimport pytest\n\n"
+        "@pytest.fixture(scope='session', autouse=True)\ndef slow():\n    time.sleep(5)\n",
+        encoding="utf-8",
+    )
+    (project / HUNG).write_text("def test_one():\n    pass\n\ndef test_two():\n    pass\n\n"
+                                "def test_three():\n    pass\n", encoding="utf-8")
+    runner, record, _ = _feedback_runner(project, _pytest_command(), HUNG, [], timeout=120)
+    started = time.monotonic()
+    suite = runner.run_tests(record, "suite")
+    assert time.monotonic() - started < 30
+    assert suite.unavailable == (
+        f"shared test setup did not finish within the per-case limit of 2s (stopped during setup of {HUNG}::test_two)"
+    )
+    assert suite.stopped == [f"{HUNG}::test_one"]
+    assert f"{HUNG}::test_two" not in suite.cases
+
+
+def test_own_hung_fixture_on_the_first_case_still_returns_to_its_owner(project):
+    (project / HUNG).write_text(
+        "import time\n\nimport pytest\n\n@pytest.fixture\ndef stuck():\n    time.sleep(10**6)\n\n"
+        "def test_stuck_setup(stuck):\n    pass\n\ndef test_after():\n    pass\n",
+        encoding="utf-8",
+    )
+    runner, record, task = _feedback_runner(project, _pytest_command(), HUNG, [], timeout=120)
+    suite = runner.run_tests(record, "suite")
+    assert suite.unavailable is None
+    assert suite.cases == {f"{HUNG}::test_stuck_setup": "failed", f"{HUNG}::test_after": "passed"}
+    [failure] = suite.failures
+    assert failure["phase"] == "setup" and runner.owner(failure) == task.task_id

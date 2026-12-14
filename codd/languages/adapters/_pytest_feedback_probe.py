@@ -145,6 +145,7 @@ class _Probe:
         self.excluded = set(json.loads(Path(excluded).read_text(encoding="utf-8"))) if excluded else set()
         self.report_directory = Path(os.environ["CODD_TEST_FEEDBACK_REPORT"])
         self.bypassed = False
+        self.all_excluded = False
         self.phases = defaultdict(dict)
         self.failures = []
         self.environment = []
@@ -216,6 +217,9 @@ class _Probe:
         if deselected:
             items[:] = [item for item in items if self._case(item)[0] not in self.excluded]
             config.hook.pytest_deselected(items=deselected)
+            # Nothing left for this launch is not a failure of the command: a
+            # compound command must still reach its later launches.
+            self.all_excluded = not items
 
     def _case(self, item):
         file = self._project_path(item.path) or ""
@@ -223,14 +227,14 @@ class _Probe:
         return (file + delimiter + selection if file else item.nodeid), file
 
     def _publish_phase(self, item, phase):
-        case, file = self._case(item)
-        if self.current is None or self.current[0] != case:
-            self.current = (case, time.monotonic())
+        # Each phase has its own clock: a slow shared setup is not charged to
+        # the call of the case that happens to run first.
+        self.current, file = self._case(item)
         try:
             with tempfile.NamedTemporaryFile(
                 mode="w", encoding="utf-8", dir=self.report_directory, prefix="phase-", delete=False,
             ) as stream:
-                json.dump({"case": case, "file": file, "phase": phase, "since": self.current[1]}, stream)
+                json.dump({"case": self.current, "file": file, "phase": phase, "since": time.monotonic()}, stream)
             os.replace(stream.name, self.running)
         except OSError:
             pass
@@ -250,8 +254,7 @@ class _Probe:
     def pytest_runtest_logfinish(self, nodeid, location):
         if self.current is None:
             return
-        case = self.current[0]
-        self.current = None
+        case, self.current = self.current, None
         failures, environment, collected = self.journaled
         line = {
             "case": case, "status": _case_status(self.phases.get(case, {})),
@@ -292,7 +295,7 @@ class _Probe:
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_sessionfinish(self, session, exitstatus):
-        if self.selected and exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED:
+        if (self.selected or self.all_excluded) and exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED:
             session.exitstatus = exitstatus = pytest.ExitCode.OK
         cases = {case: _case_status(phases) for case, phases in self.phases.items()}
         with tempfile.NamedTemporaryFile(
