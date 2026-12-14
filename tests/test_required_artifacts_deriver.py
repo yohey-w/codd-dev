@@ -416,9 +416,12 @@ def test_infra_trio_is_capability_conditioned_not_forced(project_type):
 
 
 @pytest.mark.parametrize("project_type", ["web", "mobile", "iot"])
-def test_nfr_always_required_for_service_project_types(project_type):
+def test_nfr_conditioned_on_stated_quality_targets_for_service_project_types(project_type):
+    """A service whose requirements state no quality target gets no NFR document."""
+
     entry = _profile_entries(project_type)["design:non_functional_requirements"]
-    assert entry.get("always_required") is True
+    assert not entry.get("always_required", False)
+    assert "requirements state quality targets or constraints" in entry["condition"]
 
 
 @pytest.mark.parametrize("project_type", ["cli", "generic"])

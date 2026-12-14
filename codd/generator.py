@@ -432,6 +432,33 @@ _TEST_DOC_CANONICAL_VB_HEAD = [
     "matching fixed values exactly.",
 ]
 
+# On managed projects the canonical registry counts what was asked for, not what a
+# design added on the way. Each entry replaces the legacy line with the same prefix.
+_TEST_DOC_WITHIN_REQUIREMENTS_VB_LINES = {
+    "- Before defining test scenarios, enumerate ALL verifiable behaviors from the dependency design documents.": (
+        "- Before defining test scenarios, enumerate ALL verifiable behaviors: every system action, state transition, "
+        "or output that the requirements or recorded decisions state or necessarily imply and that can be asserted in "
+        "a test. Use the dependency design documents for how each one is realized and observed. A detail that only a "
+        "design document introduces, with no requirement or recorded decision behind it, gets no VB row of its own "
+        "unless the design declares it under `dod_obligations`; assert it inside the VB of the requirement it "
+        "realizes. This rule decides which behaviors get a VB row and takes precedence over the general "
+        "verification-condition guidance above."
+    ),
+    "- Declare a VB for every outcome the project's tests can observe": None,
+}
+
+
+def _within_requirements_vb_head(head: list[str]) -> list[str]:
+    lines = []
+    for line in head:
+        for prefix, replacement in _TEST_DOC_WITHIN_REQUIREMENTS_VB_LINES.items():
+            if line.startswith(prefix):
+                line = replacement or line.replace("every outcome", "every required outcome", 1)
+                break
+        lines.append(line)
+    return lines
+
+
 _TEST_DOC_REFERENCE_VB_HEAD = [
     "",
     "Design-to-test traceability (CRITICAL — this document is REFERENCE-ONLY for verifiable behaviors):",
@@ -579,6 +606,7 @@ def _build_test_doc_block(
     node_id: str | None = None,
     output_path: str | None = None,
     project_language: str | None = None,
+    within_requirements: bool = False,
 ) -> list[str]:
     """Build test-document guidance, branched on e2e_modality.
 
@@ -611,7 +639,7 @@ def _build_test_doc_block(
     else:
         is_canonical = is_canonical_vb_doc(node_id=node_id, output_path=output_path)
     head = _TEST_DOC_CANONICAL_VB_HEAD if is_canonical else _TEST_DOC_REFERENCE_VB_HEAD
-    lines = list(head)
+    lines = _within_requirements_vb_head(head) if is_canonical and within_requirements else list(head)
 
     harness = resolve_e2e_harness(
         project_language=project_language, capabilities=capabilities
@@ -3165,6 +3193,14 @@ def _is_e2e_output(output_path: str) -> bool:
     return len(parts) >= 2 and parts[0] == "tests" and parts[1] == "e2e"
 
 
+_WITHIN_REQUIREMENTS_GUIDANCE = (
+    "Specify only what the requirements, recorded decisions and listed conventions state or necessarily imply. "
+    "Do not add features, user-facing states, quality attributes, thresholds, failure handling or "
+    "edge-case rules that they do not call for. Where realizing a requirement needs a choice they leave open, "
+    "make the simplest choice and state it once. Keep the document's length in proportion to the requirements it covers."
+)
+
+
 def _required_artifact_scope_guidance(artifact: WaveArtifact) -> list[str]:
     if not artifact.required_artifact_scope:
         return []
@@ -3285,6 +3321,9 @@ def _build_generation_prompt(
             "Treat requirement documents as the source of truth and reflect every feature, screen, workflow, API, integration, and operational rule they describe.",
             "Before finalizing, self-check that every capability and constraint mentioned in the depends_on documents is represented in the document body.",
         ])
+    within_requirements = bool(artifact.required_artifact_scope or behavior_contract)
+    if doc_type != "test" and within_requirements:
+        lines.append(_WITHIN_REQUIREMENTS_GUIDANCE)
     lines.extend([
         _verification_guidance(omit_verification_conditions, doc_type),
         "Use concrete tool names, framework names, services, table names, endpoints, thresholds, counts, and timelines wherever applicable.",
@@ -3366,6 +3405,7 @@ def _build_generation_prompt(
             node_id=artifact.node_id,
             output_path=artifact.output,
             project_language=project_language,
+            within_requirements=within_requirements,
         )
         if not include_dod_guidance:
             guidance.remove(_DOD_SCENARIO_GUIDANCE)
