@@ -52,7 +52,7 @@ default_artifacts:
     title: "Non-Functional Requirements"
     depends_on: ["design:requirements"]
     scope: "Availability, scalability, performance/capacity, reliability, security/isolation, durability/DR, and observability/SLO targets, with acceptance thresholds. Reconcile with NFRs recovered from Infrastructure-as-Code (replica counts, autoscaling, resource limits, health probes, backups, network policies)."
-    always_required: true
+    condition: "requirements state quality targets or constraints such as availability, performance, capacity, security, durability, or observability"
   - id: "design:infrastructure_design"
     title: "Infrastructure Design"
     depends_on: ["design:system_design"]

@@ -7,8 +7,10 @@ missing, ask a precise question or record the uncertainty as a finding.
 
 ## Mode selection
 
-- **No lexicon loaded** → "discover" mode: surface ~10 high-signal findings about
-  unclear, missing, or ambiguous specification items. Backwards compatible.
+- **No lexicon loaded** → "discover" mode: surface the high-signal findings about
+  unclear, missing, or ambiguous specification items that must be settled before
+  the stated requirements can be built and tested: at most ~10, and fewer when the
+  requirements are small. Do not raise topics the requirements do not touch.
 - **Lexicon loaded** → "coverage-check" mode: walk the lexicon's category list
   and emit findings ONLY for categories classified as `gap`. Do not invent
   findings outside the lexicon's scope. Items merely implied by the requirements

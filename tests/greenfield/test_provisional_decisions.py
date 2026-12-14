@@ -66,9 +66,9 @@ APPENDIX = (
 )
 
 BASELINE = {
-    "prompt:elicit": "01e238f4a4d36403d89a6d845de6de58462fff331bcc289abe4d94d89c5a70cf",
+    "prompt:elicit": "1d05fb5679ed1a45be9d3c5e0c6aac3f8d355c7b003614ca2ac0324f4dcb831c",
     "prompt:plan": "dc3d1742d16073a17c7c7b66d967354d7c0e500ce8b9d9f4dca26a4e480a4150",
-    "prompt:generate": "cce65543766210353ff7c3b5a2bd9596819bc01de52af32cf003a1f107518acf",
+    "prompt:generate": "4cc206ae463158d94d67a4502c3445a051c22b5dac04ad825e90e25fc59d3f6a",
     "codd/codd.yaml": "99e3da4b619e9935dfee0562ab50269b350f299d02c0d219a5ad04401efce8ae",
     "docs/design/reservations.md": "4a34d0c2f68f023ee5f2a4268f84091ee1c93236266de63b9c78951a47ed57c4",
     "docs/requirements/requirements.md": "b6284e2bf91f8758d9ae6ff08182872a9a2a6914e635806fae13d43b11382000",
@@ -122,7 +122,8 @@ def quiet_later_stages(monkeypatch):
 
 @pytest.mark.parametrize("entrypoint", ["individual", "greenfield"])
 def test_without_opt_in_keeps_baseline(tmp_path, monkeypatch, quiet_later_stages, entrypoint):
-    # Match main at 99a8785 with the W43 guidance in the generation prompt.
+    # Match main at 99a8785 with the W43 guidance in the generation prompt, plus the
+    # within-requirements guidance in the elicit and generation prompts.
     project = make_project(tmp_path / "reading-room")
     monkeypatch.setattr(apply, "_utc_timestamp", lambda: "2026-01-02T03:04:05Z")
     monkeypatch.setattr(pipeline, "_utc_now", lambda: "2026-01-02T03:04:05Z")
