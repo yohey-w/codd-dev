@@ -303,7 +303,7 @@ def test_j4_case_with_two_source_owners_is_not_handed_off(tmp_path, monkeypatch)
     assert record["attempts"] == [] and fixture.prompts == []
 
 
-def setup_claim_project(project_factory, *, write_test=False, stale_stdout=False):
+def setup_claim_project(project_factory, *, write_test=False, stale_stdout=False, returned=None):
     tests = """\
 from stub_app import subject
 
@@ -324,7 +324,8 @@ def test_subject():
         rounds=1 if write_test else 2,
         initial={"case": {TEST_FILE: tests}, "application": {APP: source}},
         owned={"case": (TEST_FILE,), "application": body_outputs},
-        fixes={"case": {"direct": {CLAIM: claim}}, "application": {"files": body_fix}},
+        fixes={"case": {"direct": {CLAIM: claim}} if returned is None else {"files": {CLAIM: claim, **returned}},
+               "application": {"files": body_fix}},
     )
     if stale_stdout:
         stale = json.dumps({"case": f"{TEST_FILE}::test_subject",
@@ -367,6 +368,28 @@ def test_y3_claim_returns_to_dependency_and_retains_progress(project_factory, mo
     assert "CODD_TEST_FEEDBACK_CLAIM" not in observed[0][1]
     assert "AssertionError: reached the comparison" in observed[-1][1]
     assert second["runs"][0]["purpose"] == "round 2 suite"
+
+
+def test_claim_returned_as_a_file_block_reaches_the_dependency(project_factory):
+    pipeline, root, _ = setup_claim_project(project_factory, returned={})
+    pipeline.run(root)
+    first, _ = feedback(root)["rounds"]
+    assert [(a["owner"], a["decision"]) for a in first["attempts"]] == [
+        ("case", "declined"), ("application", "accepted"),
+    ]
+    assert first["attempts"][0]["claim"]["path"] == APP
+    assert "return 8" in (root / APP).read_text()
+
+
+def test_returned_claim_does_not_admit_a_write_outside_the_outputs(project_factory):
+    pipeline, root, _ = setup_claim_project(project_factory, returned={APP: "def value():\n    return 7\n"})
+    pipeline.run(root)
+    first = feedback(root)["rounds"][0]
+    attempt = first["attempts"][0]
+    assert (attempt["owner"], attempt["decision"]) == ("case", "rejected")
+    assert f"write outside declared outputs: {APP}" in attempt["reason"]
+    assert "claim" not in attempt
+    assert "return None" in (root / APP).read_text()
 
 
 def test_y4_body_turn_rejects_writes_even_to_its_own_test(project_factory):
