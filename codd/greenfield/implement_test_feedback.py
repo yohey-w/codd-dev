@@ -56,6 +56,7 @@ _UNSTABLE_ASSERTIONS_REASON = "unstable test assertions changed"
 _STATE_ROOT = Path(".codd")
 STATE_DIRECTORY = f"{_STATE_ROOT}/implement-test-feedback"
 _ARCHIVE = f"{STATE_DIRECTORY}/rollback.zip"
+CLAIM_DIRECTORY = f"{STATE_DIRECTORY}/claims"
 _MAX_RUNTIME_EXCLUSION_PATHS = 200
 _MAX_RUNTIME_EXCLUSION_BYTES = 16 * 1024
 _ADVICE = (
@@ -1598,7 +1599,7 @@ class _Feedback:
         round_record["attempts"].append(attempt)
         index = len(round_record["attempts"])
         previous_target = _round_archive(self.snapshot, round_record, round_record.get("kept_attempt", 0))
-        claim_file = self.snapshot.archive.parent / "claims" / f"{round_record['number']}-{index}.json"
+        claim_file = self.root / CLAIM_DIRECTORY / f"{round_record['number']}-{index}.json"
         if not body:
             claim_file.parent.mkdir(parents=True, exist_ok=True)
             claim_file.unlink(missing_ok=True)
