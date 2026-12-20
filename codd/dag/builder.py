@@ -407,6 +407,19 @@ class ImportResidueReport:
     internal_import_count: int
 
 
+class _ImportPaths(dict[Path, str]):
+    """Path lookup and lazy indexes for one edge pass.
+
+    Each pass builds a fresh map and only reads it. Keep indexes on that map
+    so they expire with it.
+    """
+
+    def __init__(self, nodes: dict[str, Path]) -> None:
+        super().__init__((path, node_id) for node_id, path in nodes.items())
+        self.resolution_pairs: dict[str, list[tuple[Path, tuple[str, ...]]]] = {}
+        self.namespace_index: dict[str, list[str]] | None = None
+
+
 def _add_import_edges(
     dag: DAG,
     project_root: Path,
@@ -416,7 +429,7 @@ def _add_import_edges(
 ) -> None:
     aliases = _load_import_aliases(project_root, settings)
     source_nodes = {**impl_nodes, **test_nodes}
-    path_to_node = {path: node_id for node_id, path in source_nodes.items()}
+    path_to_node = _ImportPaths(source_nodes)
 
     residue: list[str] = []
     internal_import_count = 0
@@ -666,7 +679,7 @@ def _add_tested_by_edges(
     test_nodes: dict[str, Path],
     settings: dict[str, Any],
 ) -> None:
-    path_to_node = {path: node_id for node_id, path in impl_nodes.items()}
+    path_to_node = _ImportPaths(impl_nodes)
     aliases = _load_import_aliases(project_root, settings)
     existing_edges = {(edge.from_id, edge.to_id, edge.kind) for edge in dag.edges}
 
@@ -1418,31 +1431,20 @@ def _find_segment_chain(parts: tuple[str, ...], chain: tuple[str, ...]) -> int |
     return None
 
 
-#: Process-lifetime cache of the COMBINED Java ``(source_root, fqn_prefix)`` pairs,
-#: keyed by the IDENTITY + size of ``path_to_node`` (guarded by ``len`` against
-#: id-reuse after GC) + the project root. ``_add_import_edges`` /
-#: ``_add_tested_by_edges`` build a fresh ``path_to_node`` and reuse it across every
-#: import in their loop, so deriving the pairs ONCE per DAG-build phase — instead of
-#: re-reading every ``.java`` file's package for EVERY import — turns an
-#: O(files × imports) blow-up (which made Guava-scale builds crawl) back into O(files).
-_JAVA_RESOLUTION_PAIRS_CACHE: dict[
-    tuple[int, int, str], list[tuple[Path, tuple[str, ...]]]
-] = {}
-
-
 def _java_resolution_pairs(
     project_root: Path, path_to_node: dict[Path, str]
 ) -> list[tuple[Path, tuple[str, ...]]]:
-    """Combined, de-duplicated Java resolution pairs (built once per build, cached).
+    """Combined, de-duplicated Java resolution pairs.
 
     Prefix-bearing pairs (the scoped-inside fix) first, then the bare
     ``_java_source_roots`` (prefix == (), conventional layouts / default-package
-    files), de-duplicated. Cached so the per-file package scan is paid once.
+    files), de-duplicated. Scan packages once per edge pass and project root.
     """
-    key = (id(path_to_node), len(path_to_node), str(project_root))
-    cached = _JAVA_RESOLUTION_PAIRS_CACHE.get(key)
-    if cached is not None:
-        return cached
+    key = str(project_root)
+    if isinstance(path_to_node, _ImportPaths):
+        cached = path_to_node.resolution_pairs.get(key)
+        if cached is not None:
+            return cached
 
     root_prefixes = _java_root_prefix_pairs(project_root, path_to_node)
     bare_roots = [(root, ()) for root in _java_source_roots(project_root, path_to_node)]
@@ -1455,7 +1457,8 @@ def _java_resolution_pairs(
         seen_pairs.add(pair_key)
         pairs.append((root, prefix))
 
-    _JAVA_RESOLUTION_PAIRS_CACHE[key] = pairs
+    if isinstance(path_to_node, _ImportPaths):
+        path_to_node.resolution_pairs[key] = pairs
     return pairs
 
 
@@ -1699,16 +1702,9 @@ _CSHARP_NAMESPACE_DECL_RE = _SHARED_CSHARP_NAMESPACE_RE
 #: namespace across ~dozens of files) is preserved.
 _CSHARP_NAMESPACE_FANOUT_CAP = 64
 
-#: Process-lifetime cache of the namespace reverse-index, keyed by the IDENTITY +
-#: size of the ``path_to_node`` map. ``_add_import_edges`` / ``_add_tested_by_edges``
-#: each build a fresh ``path_to_node`` and reuse it across every import in their
-#: loop, so caching by ``id()`` (guarded by ``len()`` against id-reuse after GC)
-#: builds the index ONCE per DAG-build phase instead of per-using.
-_CSHARP_NS_INDEX_CACHE: dict[tuple[int, int], dict[str, list[str]]] = {}
-
 
 def _csharp_namespace_index(path_to_node: dict[Path, str]) -> dict[str, list[str]]:
-    """Return the namespace→declaring-node-ids reverse-index (built once, cached).
+    """Return the namespace→declaring-node-ids reverse-index for this edge pass.
 
     First pass over the .cs file-set: every ``namespace X.Y`` declared in a file
     (file-scoped OR block form) maps that namespace to the file's node id. A file
@@ -1716,10 +1712,8 @@ def _csharp_namespace_index(path_to_node: dict[Path, str]) -> dict[str, list[str
     (the whole point — namespaces are not directory-tied). Node-id lists are kept
     sorted for deterministic edge output.
     """
-    key = (id(path_to_node), len(path_to_node))
-    cached = _CSHARP_NS_INDEX_CACHE.get(key)
-    if cached is not None:
-        return cached
+    if isinstance(path_to_node, _ImportPaths) and path_to_node.namespace_index is not None:
+        return path_to_node.namespace_index
 
     index: dict[str, set[str]] = {}
     for file_path, node_id in path_to_node.items():
@@ -1733,7 +1727,8 @@ def _csharp_namespace_index(path_to_node: dict[Path, str]) -> dict[str, list[str
             index.setdefault(namespace, set()).add(node_id)
 
     materialized = {ns: sorted(ids) for ns, ids in index.items()}
-    _CSHARP_NS_INDEX_CACHE[key] = materialized
+    if isinstance(path_to_node, _ImportPaths):
+        path_to_node.namespace_index = materialized
     return materialized
 
 
@@ -1795,6 +1790,12 @@ def _infer_test_targets(
     path_to_node: dict[Path, str],
     aliases: dict[str, list[str]],
 ) -> set[str]:
+    if not isinstance(path_to_node, _ImportPaths):
+        # Share indexes for this call only, preserving paths that share a node ID.
+        local_paths = _ImportPaths({})
+        local_paths.update(path_to_node)
+        path_to_node = local_paths
+
     targets: set[str] = set()
 
     for import_ref in _extract_test_imports(test_path):
