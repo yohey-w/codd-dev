@@ -405,9 +405,11 @@ _DOD_SCENARIO_GUIDANCE = (
     "write a standalone `obligation=<id>` in the scenario cell (third column or later) of each VB row that "
     "verifies it. Use plain text or backticks, outside URLs, link destinations, HTML tags and comments. "
     "Use exact, case-sensitive ids. Double-quote ids with spaces or special characters (e.g. `obligation=\"two words\"`) "
-    "and escape table pipes as `\\|`. Separate labels with whitespace, <br>, commas (including 、), colons "
-    "or parentheses. A comma list like `obligation=a, b` references both ids. Each id must appear at least once and "
-    "multiple VB rows may reference the same id. Do not copy the obligation text."
+    "and escape table pipes as `\\|`. Separate obligation labels with whitespace, <br>, commas (including 、 and ，), "
+    "colons or parentheses. After an id and a comma, the next word counts as an id even without `obligation=`. "
+    "For multiple scenarios in one cell, keep all scenarios and ids. Use whitespace or <br> between the last id "
+    "and the next scenario name, never a comma (e.g. Pack `obligation=a, b` <br> Ship `obligation=c`). "
+    "Each id must appear at least once and multiple VB rows may reference the same id. Do not copy the obligation text."
 )
 _TEST_DOC_CANONICAL_VB_HEAD = [
     "",
