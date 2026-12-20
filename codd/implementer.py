@@ -4097,7 +4097,7 @@ def _build_implementation_prompt(
     output_text = ", ".join(spec.output_paths)
     example_output = spec.output_paths[0]
     # Use the same file/directory rule as output creation and completeness.
-    from codd.greenfield.pipeline import _declared_output_is_file_path
+    from codd.greenfield.pipeline import _KIND_SOURCE, _KIND_TEST, _declared_output_is_file_path
 
     if not _declared_output_is_file_path(example_output):
         example_output = f"{example_output.rstrip('/')}/<filename>{default_extension}"
@@ -4162,6 +4162,7 @@ def _build_implementation_prompt(
         lines.extend(f"- {out}" for out in withheld_deliverables)
     test_feedback = feedback_outputs is not None
     assigned = rederivation is None and bool(declared_deliverables) and (has_task or test_feedback)
+    assigned_kinds = _assigned_output_kinds(declared_deliverables, config, feedback_outputs) if assigned else set()
     # Node IDs alone do not specify files. The output path can be the only
     # place to implement the declared symbol.
     assigned_paths = assigned and not test_feedback and any(":" not in out for out in declared_deliverables)
@@ -4232,8 +4233,17 @@ def _build_implementation_prompt(
             "- Preserve trigger fidelity: automatic triggers, thresholds, timers, callbacks, stream events, retries, and cross-actor reflections must be implemented at the actor-facing/public boundary described by the design. A manual shortcut or direct lower-layer call is not equivalent unless the design explicitly declares that lower layer as the public surface.",
             "- For percentages, counts, durations, scores, thresholds, and latest/last values, implement the measurement source, durable persistence or derivation rule, readback path, consumer usage, and boundary behavior.",
             "- For UI files or user-facing strings, write production user copy only; never surface design rationale, test/demo/sample labels, implementation assumptions, TODOs, internal process, or environment notes as visible text.",
-            "- The tool will prepend traceability comments to each generated file; do not emit separate metadata files.",
         ]
+    )
+    if _KIND_SOURCE in assigned_kinds and e2e_modality == "browser":
+        lines.append(
+            "- When a browser client handles a finite, non-streaming response itself, read any body to completion "
+            "exactly once before leaving any branch, even on errors or when discarding it. Respect empty and "
+            "absent bodies, intentional cancellation and handoff to callers. Preserve specified values, timing, "
+            "visible errors and state without test-only behavior."
+        )
+    lines.append(
+        "- The tool will prepend traceability comments to each generated file; do not emit separate metadata files."
     )
     add_output_instruction(
         "- Do not emit prose, explanations, Markdown headings, YAML, TODOs, placeholders, or file descriptions outside the required FILE blocks.",
@@ -4437,17 +4447,33 @@ def _build_implementation_prompt(
         # Preserve the existing test-design guidance for an explicitly source-only task.
         lines.extend(_test_writing_guidance(None).splitlines())
 
-    if assigned and _include_observation_guidance(declared_deliverables, config, feedback_outputs):
-        lines.extend([
+    if _KIND_TEST in assigned_kinds:
+        lines.append(
             "- Set up observation before triggering measured work, including in new execution contexts as they "
             "start. Verify readiness before waiting for the same operation's actual completion. "
             "Fail if observation cannot start or is lost. "
             "On failure report observer readiness, target identity and events actually seen. Keep required "
-            "waits, timeouts and failures for late or missing completion.",
+            "waits, timeouts and failures for late or missing completion."
+        )
+        if e2e_modality == "browser":
+            lines.append(
+                "- In browser tests and helpers, apply this rule only when observing a browser response. "
+                "If a non-streaming response should deliver a complete body, "
+                "read the same operation's finite response body in full. "
+                "Enforce the original deadline through that read, even after headers arrive, and fail with "
+                "the cause if the read is incomplete. Verify bodyless responses, streams, intentional "
+                "cancellation and handoff as designed, without failing on an expected interruption. "
+                "Keep status and body assertions and the specified measurement boundaries without substituting "
+                "another request or reading on the application's behalf."
+            )
+        lines.extend([
             "- You may reuse only invariant parts of expensive setup when the design permits and cases stay isolated. "
             "Start each case in a clean state, alone and in the full suite. Always clean up, even on failure. Exercise "
             "every case and condition through the real entry point, observe it afresh and never reuse mutable "
             "state, actions under test or their results.",
+            "- A test runner may register the same setup separately for each importing file. For a shared "
+            "resource that permits only one live instance, register and start it once for all callers or "
+            "complete teardown before restarting, even after failure.",
             "",
         ])
 
@@ -4720,25 +4746,29 @@ def _outputs_may_include_tests(
     )
 
 
-def _include_observation_guidance(
+def _assigned_output_kinds(
     outputs: list[str], config: dict[str, Any], feedback_outputs: DeclaredOutputs | None,
-) -> bool:
-    """Prefer the dispatched recipient to filenames, which can also describe application code."""
+) -> set[str]:
+    """A draft may own both kinds. A dispatched repair has an explicit recipient."""
+    from codd.greenfield.pipeline import _KIND_SOURCE, _KIND_TEST, _classify_declared_output, _is_bare_directory_decl
+
     if feedback_outputs is not None and feedback_outputs.recipient is not None:
-        return feedback_outputs.recipient == "test"
+        return {"body": {_KIND_SOURCE}, "test": {_KIND_TEST}}.get(feedback_outputs.recipient, set())
 
-    from codd.greenfield.pipeline import _KIND_TEST, _classify_declared_output, _is_bare_directory_decl
-
-    # Normalize './' in configured roots without turning scaffold directories
-    # into test assignments.
+    # Normalize './' in configured roots without treating scaffold directories as authored files.
     test_roots, source_roots = _configured_scan_roots(config)
-    return any(
-        _classify_declared_output(path, config) == _KIND_TEST
-        or _path_under_any_root(path, test_roots)
-        or (not test_roots and not _path_under_any_root(path, source_roots) and _is_test_authoring_path(path, config))
-        for path in map(_norm_scan_path, outputs)
-        if not path.lower().endswith(".md") and not _is_bare_directory_decl(path)
-    )
+    kinds = set()
+    for path in map(_norm_scan_path, outputs):
+        if path.lower().endswith(".md") or _is_bare_directory_decl(path):
+            continue
+        kind = _classify_declared_output(path, config)
+        if kind == _KIND_TEST or _path_under_any_root(path, test_roots):
+            kinds.add(_KIND_TEST)
+        elif kind == _KIND_SOURCE or _path_under_any_root(path, source_roots):
+            kinds.add(_KIND_SOURCE)
+        elif not test_roots and _is_test_authoring_path(path, config):
+            kinds.add(_KIND_TEST)
+    return kinds
 
 
 def _is_test_authoring_path(path: str, config: dict[str, Any]) -> bool:
