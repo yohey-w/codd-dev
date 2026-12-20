@@ -3351,6 +3351,13 @@ def _build_generation_prompt(
             lines.append("Emit owns: {}. This document applies or tests upstream specifications. VB ids are separate.")
         elif artifact.behavior_owners is not None:
             lines.append(f"Specification ids owned here (exact list): {list(artifact.behavior_owners)}")
+            if artifact.behavior_owners:
+                lines.append(
+                    "- When the literal form of a runtime-generated value is incidental, name the step that produces "
+                    "it and reuse its actual result in the prose and your own case `input` and `conditions` without "
+                    "inventing a fixed input. Choose formats and examples compatible with upstream specifications "
+                    "and valid examples. Keep specified values, formats, boundary cases and deliberately invalid inputs concrete."
+                )
     reference_operation_flow = (
         behavior_contract and artifact.owns_operation_flow is False and operation_flow_owner_elsewhere
     )
