@@ -88,6 +88,7 @@ class DeclaredOutputs:
         self.explicit_files: set[Path] = set()
         self.excluded: dict[Path, bool] = {}
         self.test_runtime_paths: tuple[str, ...] = ()
+        self.recipient: str | None = None  # Prompt context for a dispatched repair only.
         for raw in outputs:
             name = raw.strip().replace("\\", "/")
             path = Path(name)
@@ -1610,6 +1611,7 @@ class _Feedback:
             self.emit(f"{returning} to {owner}")
             feedback = self.attempt_feedback(round_record, attempt, failures, unstable, claim_file)
             scope = self.scope(owner, protected, shared_setup=setup_failure is not None)
+            scope.recipient = attempt["recipient"]
         except (KeyboardInterrupt, SystemExit):
             # Only a dispatch that actually reached the helper consumes the
             # one return. Once the call starts, normal recovery forbids retry.
