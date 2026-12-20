@@ -23,8 +23,13 @@ Return JSON only:
 Rules:
 
 - Read the declared verbs, constraints, and outcomes in the task and documents.
-- Expand each declared outcome into every concrete step needed for a working
-  deliverable in the project described by the documents.
+- Derive all concrete steps needed for a working deliverable. When TASK names a
+  `design_node`, cover all outcomes owned by that design. These steps may serve
+  several tasks, so do not limit them to one task's output paths. Use other
+  documents for constraints, required connections and verification. Do not
+  expand their independent work.
+- List each distinct step once, preserving every required behavior and check
+  even when they share an output path.
 - Preserve behavioral wiring: when the design says one artifact produces,
   stores, emits, returns, restores, consumes, reflects, or derives a value or
   state, split that contract into producer, durable state/event, consumer, and

@@ -1304,6 +1304,7 @@ class Implementer:
             impl_steps_context=impl_steps_context,
             full_document_paths=full_document_paths,
             feedback=current_feedback,
+            feedback_outputs=self._feedback_outputs,
             capabilities=capabilities,
             project_root=self.project_root,
             existing_output_coverage=existing_output_coverage,
@@ -1339,7 +1340,13 @@ class Implementer:
             write_options["strict_outputs"] = scope
 
         capture_reported_files = None
-        if select_command is not None and not one_shot:
+        # The incomplete-file safety rule also requests paths for direct
+        # repairs when no command selector is configured.
+        incomplete_repair = (
+            self._single_attempt and self._feedback_outputs is not None
+            and rederivation is None and bool(existing_output_coverage.incomplete_paths)
+        )
+        if not one_shot and (select_command is not None or incomplete_repair):
             def capture_reported_files(output: str) -> _CapturedFileOutput | None:
                 return _capture_reported_output_files(
                     self.project_root, spec.output_paths, output, write_options.get("strict_outputs"),
@@ -2089,6 +2096,7 @@ class _ImplementationStepsContext:
     text: str
     existing_files: _ExistingStepFiles
     cited_design_paths: list[str]
+    existing_blocks: list[str] = field(default_factory=list)
 
 
 _STEP_DESIGN_FILES_PROMPT_LIMIT_CHARS = 128 * 1024
@@ -2171,18 +2179,14 @@ def _implementation_steps_context(
         )
 
     existing_files = _ExistingStepFiles()
-    existing_content_lines = _render_existing_expected_output_content(
+    existing_blocks = _render_existing_expected_output_content(
         explicit + implicit, project_root, existing_files, spec, config, withhold=withhold,
     )
-    if existing_content_lines:
-        if lines:
-            lines.append("")
-        lines.extend(existing_content_lines)
 
     cited_design_paths = _find_step_design_citations(
         (step.source_design_section for step in explicit + implicit), known_design_paths, project_root,
     )
-    return _ImplementationStepsContext("\n".join(lines), existing_files, cited_design_paths)
+    return _ImplementationStepsContext("\n".join(lines), existing_files, cited_design_paths, existing_blocks)
 
 
 def _cited_step_design_context(
@@ -2321,18 +2325,7 @@ def _render_existing_expected_output_content(
         )
         existing_files.add(path, candidate, file_id, snapshot)
 
-    if not blocks:
-        return []
-
-    return [
-        "Existing file content (release-blocking — these expected-output paths already exist on "
-        "disk; the file you generate for each one REPLACES it completely, so it must include every "
-        "existing member, method, export, or behavior that should still be present, in addition to "
-        "whatever the steps above ask you to add or change. Never regenerate a shared file down to "
-        "only the newly-requested pieces and silently drop what was already there):",
-        "",
-        *blocks,
-    ]
+    return blocks
 
 
 class _ImplementationStepsNeedPreparation(RuntimeError):
@@ -3018,6 +3011,11 @@ def _withheld_path(project_root: Path, text: str, withhold: Callable[[str], bool
     return withhold(resolved)
 
 
+_DISK_PATHS_ONLY = (
+    "list only the paths of the files you wrote in your final answer, one per line, without repeating their contents."
+)
+
+
 def _existing_output_files_context(
     project_root: Path, expected_outputs: list[str],
     *, limit: int = EXISTING_OUTPUT_FILES_PROMPT_LIMIT,
@@ -3025,6 +3023,7 @@ def _existing_output_files_context(
     existing_step_files: _ExistingStepFiles | None = None,
     full_prompt_files: set[Path] | None = None,
     disk_edits: list[tuple[int, int, str]] | None = None,
+    test_feedback: bool = False,
     withhold: Callable[[str], bool] | None = None,
     show_in_full: Callable[[str], bool] | None = None,
 ) -> str | None:
@@ -3170,12 +3169,18 @@ def _existing_output_files_context(
                 start, start + len(safety_intro),
                 "Safety rule for PARTIAL/OMITTED files without a FULL copy under another listed path. ",
             ))
+        other_files = "every other changed file" if test_feedback else "every other file of this task"
+        full_files = "changed FULL files and required new files" if test_feedback else "FULL files and new files"
+        # Without a command selector the normal contract only describes FILE blocks.
+        disk_reply = f"After editing on disk, {_DISK_PATHS_ONLY} " if test_feedback and disk_edits is None else ""
         sections.append(
             coverage_intro + safety_intro +
+            ("Only edit files needed for the repair. " if test_feedback else "") +
             "If you can read and edit files on disk, read the full file before editing it, preserve all unrelated content, and write the complete updated file directly to disk. "
-            "Deliver every other file of this task the same way — written to disk, not as text blocks — because text blocks are ignored once files have been changed on disk. "
+            f"Deliver {other_files} the same way — written to disk, not as text blocks — because text blocks are ignored once files have been changed on disk. "
+            f"{disk_reply}"
             "If you cannot read and edit files on disk, omit those files from your response. Leave out any prose about the omission. "
-            "In that case FULL files and new files still use the normal complete-file contract. "
+            f"In that case {full_files} still use the normal complete-file contract. "
             "A FULL copy of the same file under another listed path also supplies complete context."
         )
     else:
@@ -4039,6 +4044,7 @@ def _build_implementation_prompt(
     impl_steps_context: _ImplementationStepsContext | None = None,
     full_document_paths: set[Path] | None = None,
     feedback: str | None = None,
+    feedback_outputs: DeclaredOutputs | None = None,
     capabilities: ProjectCapabilities | None = None,
     project_root: Path | None = None,
     existing_output_coverage: _ExistingOutputCoverage | None = None,
@@ -4112,7 +4118,8 @@ def _build_implementation_prompt(
             disk_edits.append((start, start + len(text) + 1, disk_text + "\n" if disk_text else ""))
         lines.append(text)
 
-    if spec.task_title or spec.task_description:
+    has_task = bool(spec.task_title or spec.task_description)
+    if has_task:
         # A design document commonly backs SEVERAL separate derived tasks (its
         # "Requested design" above is the shared DOCUMENT, not this task) — so
         # without this block the model has no way to tell which slice of that
@@ -4153,7 +4160,44 @@ def _build_implementation_prompt(
             f"({_WITHHELD_FROM_REDERIVATION}; do not emit them):"
         )
         lines.extend(f"- {out}" for out in withheld_deliverables)
-    if declared_deliverables:
+    test_feedback = feedback_outputs is not None
+    assigned = rederivation is None and bool(declared_deliverables) and (has_task or test_feedback)
+    # Node IDs alone do not specify files. The output path can be the only
+    # place to implement the declared symbol.
+    assigned_paths = assigned and not test_feedback and any(":" not in out for out in declared_deliverables)
+    extra_output_files = assigned_paths and any(
+        path not in declared_deliverables and _declared_output_is_file_path(path) for path in spec.output_paths
+    )
+    if feedback_outputs is not None:
+        # The feedback round supplies the owner's full write scope, even for a
+        # single example. Keep it intact for coordinated repairs and routing.
+        lines.extend(["", "DECLARED OUTPUTS — permitted repair scope:"])
+        lines.extend(f"- {out}" for out in declared_deliverables)
+        # Show only the first excluded path below a writable directory. Other
+        # owners' unrelated claims and descendants of excluded trees stay out.
+        exclusions = sorted(
+            path.as_posix() + ("/" if directory else "")
+            for path, directory in feedback_outputs.excluded.items()
+            if ".." not in path.parts and not feedback_outputs.excludes(path.parent)
+            and any(feedback_outputs.paths.get(parent) for parent in path.parents)
+        )
+        if exclusions:
+            lines.append("Excluded from repair — do not edit or submit these paths, even if listed in approved steps:")
+            lines.extend(f"- {path}" for path in exclusions)
+        lines.extend([
+            "- Make the smallest necessary repair to the root cause. Reported cases may be a subset. Fix variants with the same "
+            "cause and make necessary coordinated changes within this scope. Leave unrelated passing files and "
+            "code untouched and do not resubmit unchanged files.",
+            "- Keep the original task, all approved steps, design and verification requirements as constraints. "
+            "Keep tests executable with genuine assertions. For a cause outside this scope, leave outputs "
+            "unchanged and follow the feedback's reporting instructions instead of the delivery rules below.",
+        ])
+        if feedback_outputs.recipient == "test":
+            lines.append(
+                "- If you cannot write the report to disk, return only one FILE block with the specified report path "
+                "in its header and the JSON object as its body."
+            )
+    elif declared_deliverables:
         # Declared-deliverable contract (v3.17.0): a task's expected outputs are
         # otherwise shown only as existing-file CONTEXT, never as the contract this
         # invocation must fulfil. A task declaring both a source and a test file was
@@ -4170,6 +4214,13 @@ def _build_implementation_prompt(
             "NOT author an empty, skipped, or assertion-free test to satisfy this — write the "
             "source and a genuine test; a coverage/authenticity gate rejects hollow tests."
         )
+        if assigned_paths:
+            lines.append(
+                "- Broader output paths and approved steps do not expand these declarations. Use other tasks' "
+                "steps for integration only. Do not produce their deliverables. Share the designated helpers "
+                "and add no undeclared files. "
+                "Honor declarations of files, directories and patterns as given."
+            )
     lines.extend(
         [
             "",
@@ -4386,19 +4437,43 @@ def _build_implementation_prompt(
         # Preserve the existing test-design guidance for an explicitly source-only task.
         lines.extend(_test_writing_guidance(None).splitlines())
 
+    if assigned and _include_observation_guidance(declared_deliverables, config, feedback_outputs):
+        lines.extend([
+            "- Set up observation before triggering measured work, including in new execution contexts as they "
+            "start. Verify readiness before waiting for the same operation's actual completion. "
+            "Fail if observation cannot start or is lost. "
+            "On failure report observer readiness, target identity and events actually seen. Keep required "
+            "waits, timeouts and failures for late or missing completion.",
+            "- You may reuse only invariant parts of expensive setup when the design permits and cases stay isolated. "
+            "Start each case in a clean state, alone and in the full suite. Always clean up, even on failure. Exercise "
+            "every case and condition through the real entry point, observe it afresh and never reuse mutable "
+            "state, actions under test or their results.",
+            "",
+        ])
+
+    if extra_output_files:
+        # A direct output path can name a read-only file, even in first position.
+        example_output = next(
+            (out for out in declared_deliverables if _declared_output_is_file_path(out)),
+            "<relative path matching a declared deliverable>",
+        )
     file_block_example = "\n".join([
         f"=== FILE: {example_output} ===",
         f"```{code_fence_language}",
         "# code" if default_extension in {".py", ".rb"} else "// code",
         "```",
     ])
+    if test_feedback:
+        lines.append(
+            "Only changed files are output files. Each FILE block must contain the complete updated file, never a diff."
+        )
+    output_item = "changed file" if test_feedback else "file"
     add_output_instruction(
-        "Required output format (repeat this block for each file and output nothing else):\n"
+        f"Required output format (repeat this block for each {output_item} and output nothing else):\n"
         + file_block_example,
-        "Write the output files to disk. If you can write to disk, list only the paths "
-        "of the files you wrote in your final answer, one per line, without repeating their contents. "
+        f"Write the output files to disk. If you can write to disk, {_DISK_PATHS_ONLY} "
         "Only if you cannot write to disk, return each complete file in the FILE block format below, "
-        "one block per file and nothing else.\n" + file_block_example,
+        f"one block per {output_item} and nothing else.\n" + file_block_example,
     )
     lines.extend([
         "",
@@ -4420,6 +4495,22 @@ def _build_implementation_prompt(
                 impl_steps_context.text.rstrip(),
             ]
         )
+        if impl_steps_context.existing_blocks:
+            # Shared steps supply context without assigning every file they mention.
+            if assigned:
+                intro = (
+                    "Existing file content (release-blocking — submitting a file replaces it completely. "
+                    "Preserve all existing members, methods, exports and behavior outside the required changes):"
+                )
+            else:
+                intro = (
+                    "Existing file content (release-blocking — these expected-output paths already exist on "
+                    "disk; the file you generate for each one REPLACES it completely, so it must include every "
+                    "existing member, method, export, or behavior that should still be present, in addition to "
+                    "whatever the steps above ask you to add or change. Never regenerate a shared file down to "
+                    "only the newly-requested pieces and silently drop what was already there):"
+                )
+            lines.extend(["", intro, "", *impl_steps_context.existing_blocks])
 
     if coding_principles:
         lines.extend(
@@ -4454,8 +4545,8 @@ def _build_implementation_prompt(
             *(full_document_paths or ()),
         }
 
-    # Direct --output declarations are just as authoritative as task-derived
-    # expected_outputs. The existing reader skips directories without scanning.
+    # Show both declared deliverables and direct output files. The reader skips
+    # directories without scanning.
     declared_outputs = list(dict.fromkeys([*spec.expected_outputs, *spec.output_paths]))
     existing_context_edits = [] if disk_edits is not None else None
     existing_files_context = (
@@ -4466,6 +4557,7 @@ def _build_implementation_prompt(
             existing_step_files=impl_steps_context.existing_files if impl_steps_context else None,
             full_prompt_files=full_prompt_files,
             disk_edits=existing_context_edits,
+            test_feedback=test_feedback,
             **(
                 {"withhold": withhold, "show_in_full": rederivation.is_target}
                 if rederivation is not None else {}
@@ -4475,19 +4567,32 @@ def _build_implementation_prompt(
         else None
     )
     if existing_files_context:
-        lines.extend(
-            [
-                "",
-                "Existing content of this task's declared output files:",
-                "- The files below already exist on disk (created by an earlier task, or by a previous attempt at this same task) and this task's job is to EDIT them, not recreate them from scratch.",
-            ]
+        heading = (
+            "Existing files in the output paths:" if extra_output_files
+            else "Existing content of this task's declared output files:"
         )
-        add_output_instruction(
-            "- Your response for each path shown below MUST still be the COMPLETE, updated file (this harness's file blocks are whole-file, never a diff): keep every existing line that this task does not change, and add only what this task requires.\n"
-            "- Do not leave a file below out of your response just because your only change to it is small (e.g. one docstring/comment addition) — a small in-place edit still requires the full file content in your response.",
-            "- When you can write to disk, edit each file below in place, even for small changes. "
-            "Keep every existing line that this task does not change, and add only what this task requires.",
-        )
+        lines.extend(["", heading])
+        if extra_output_files:
+            lines.append(
+                "- Apply the editing and delivery rules only to declared deliverables. Preserve unrelated content. "
+                "Other files are read-only context. Do not edit or submit them."
+            )
+            add_output_instruction(
+                "- Return every declared file in full, even for small changes.",
+                "- When you can write to disk, edit every existing declared deliverable in place, even for small changes.",
+            )
+        elif test_feedback:
+            lines.append("- Preserve every existing line outside the repair, including in files you change.")
+        else:
+            lines.append(
+                "- The files below already exist on disk (created by an earlier task, or by a previous attempt at this same task) and this task's job is to EDIT them, not recreate them from scratch."
+            )
+            add_output_instruction(
+                "- Your response for each path shown below MUST still be the COMPLETE, updated file (this harness's file blocks are whole-file, never a diff): keep every existing line that this task does not change, and add only what this task requires.\n"
+                "- Do not leave a file below out of your response just because your only change to it is small (e.g. one docstring/comment addition) — a small in-place edit still requires the full file content in your response.",
+                "- When you can write to disk, edit each file below in place, even for small changes. "
+                "Keep every existing line that this task does not change, and add only what this task requires.",
+            )
         lines.append("")
         if disk_edits is not None and existing_context_edits:
             context_start = sum(len(line) + 1 for line in lines)
@@ -4612,6 +4717,27 @@ def _outputs_may_include_tests(
         or not _declared_output_is_file_path(path)
         or (project_root is not None and (project_root / path).is_dir())
         for path in paths
+    )
+
+
+def _include_observation_guidance(
+    outputs: list[str], config: dict[str, Any], feedback_outputs: DeclaredOutputs | None,
+) -> bool:
+    """Prefer the dispatched recipient to filenames, which can also describe application code."""
+    if feedback_outputs is not None and feedback_outputs.recipient is not None:
+        return feedback_outputs.recipient == "test"
+
+    from codd.greenfield.pipeline import _KIND_TEST, _classify_declared_output, _is_bare_directory_decl
+
+    # Normalize './' in configured roots without turning scaffold directories
+    # into test assignments.
+    test_roots, source_roots = _configured_scan_roots(config)
+    return any(
+        _classify_declared_output(path, config) == _KIND_TEST
+        or _path_under_any_root(path, test_roots)
+        or (not test_roots and not _path_under_any_root(path, source_roots) and _is_test_authoring_path(path, config))
+        for path in map(_norm_scan_path, outputs)
+        if not path.lower().endswith(".md") and not _is_bare_directory_decl(path)
     )
 
 
