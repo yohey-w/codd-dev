@@ -51,6 +51,7 @@ _VERSION_CONTROL_METADATA = frozenset({".git", ".hg", ".svn", ".bzr", "_darcs"})
 _MISSING_SELECTED_CASE = "the runner did not observe the selected case"
 _REGRESSION_REASON = "previously passing test now fails in isolation"
 _COUNT_REASON = "owner's failures and errors did not decrease"
+_ISOLATION_TIMEOUT = "candidate isolation exceeded the test time budget"
 _UNSTABLE_REASON = "unstable test still fails"
 _UNSTABLE_ASSERTIONS_REASON = "unstable test assertions changed"
 _STATE_ROOT = Path(".codd")
@@ -416,7 +417,10 @@ def recover_interrupted_feedback(root, record, echo, checkpoint) -> None:
         environment_changed = had_baseline and snapshot.environment_changed(round_record.get("environment_before"))
         if environment_changed:
             _discard_feedback_environment(snapshot, state)
-        round_record["screened"].clear()
+        # At the deadline we can still account for completed diagnoses on
+        # the unchanged tree. Never reuse them to decide a new return.
+        if environment_changed or not round_record.get("isolation_time_exhausted"):
+            round_record["screened"].clear()
         for attempt in round_record["attempts"]:
             if attempt["decision"] != "started":
                 continue
@@ -448,6 +452,12 @@ class _Suite:
     unreported_launch: bool = False
     run_index: int = -1
     stopped: list[str] = field(default_factory=list)
+    # A split isolation window belongs to this suite, never to a later run.
+    grouped_setup: dict[str, tuple[str, str, str]] = field(default_factory=dict)
+    setup_order: list[str] = field(default_factory=list)
+    refresh_setup: set[str] = field(default_factory=set)
+    deferred: dict[tuple[str, str], list[dict]] = field(default_factory=dict)
+    deferred_reproductions: list[dict] = field(default_factory=list)
 
 
 def _stop_process_group(process) -> None:
@@ -483,6 +493,16 @@ def _failure_fingerprint(failure):
 
 def _failure_key(failure):
     return failure["case"], failure["origin"], failure["phase"]
+
+
+def _observed_setup(observation):
+    return observation.get("failure_owner"), observation.get("setup_origin"), observation.get("fingerprint")
+
+
+def _unstable_checks(attempt):
+    # The prompt records only observations available at dispatch. A shared
+    # helper recheck also needs the later cases, including after a restart.
+    return attempt.get("unstable_checks", attempt.get("unstable_cases", ()))
 
 
 def _test_claim_key(failure):
@@ -665,6 +685,8 @@ class _Feedback:
             self.declared = {task.task_id: DeclaredOutputs(self.root, task.expected_outputs) for task in self.tasks}
             self.outputs = self.round_outputs()
             environment = self.snapshot.environment_fingerprint()
+            if "environment_before" in round_record and environment != round_record["environment_before"]:
+                round_record["screened"].clear()
             if self.pending_unstable:
                 previous_environment = next(
                     (record["environment_before"] for record in reversed(self.state["rounds"])
@@ -970,6 +992,13 @@ class _Feedback:
                 owners.add(matches[0])
         return owners
 
+    def has_body_dependency(self, owner):
+        return any(
+            not self.in_test_tree(path)
+            for dependency in getattr(self.tasks_by_id[owner], "dependencies", ()) if dependency in self.declared
+            for path in self.declared[dependency].names
+        )
+
     def test_claim_owner(self, failure, path):
         file = failure["file"]
         if not self.in_test_tree(file):
@@ -1045,7 +1074,24 @@ class _Feedback:
         if (len(failure_owners) == 1 and None not in failure_owners
                 and self.owner({"origin": observation["file"]}) is not None):
             observation["failure_owner"] = next(iter(failure_owners))
-            self.pending_unstable.setdefault(case, observation)
+            already_returned = False
+            if case in failed.grouped_setup:
+                observation["setup_origin"] = failures[0]["origin"]
+                observation["fingerprint"] = _failure_fingerprint(failures[0])
+                # Later passes still verify an edit to this setup. Once its
+                # test owner has made a decision, they do not start another
+                # return. Keep interrupted and undelivered cases pending.
+                already_returned = any(
+                    sent["failed_in"] == failed.run_label and sent["file"] == observation["file"]
+                    and _observed_setup(sent) == failed.grouped_setup[case]
+                    for attempt in round_record["attempts"]
+                    if attempt["decision"] != "started" and not attempt.get("interrupted")
+                    for sent in attempt.get("unstable_cases", {}).values()
+                )
+            if not already_returned and (
+                case not in self.pending_unstable or "setup_origin" in self.pending_unstable[case]
+            ):
+                self.pending_unstable[case] = observation
         self.pipeline._checkpoint(self.root)
 
     def unstable_groups(self) -> dict[str, dict[str, dict]]:
@@ -1055,6 +1101,69 @@ class _Feedback:
             if owner is not None:
                 grouped[owner][case] = observation
         return grouped
+
+    def shared_setup_key(self, suite, failure, reports):
+        case, origin = failure["case"], failure["origin"]
+        if (reports[case] != 1 or suite.cases.get(case) != "failed"
+                or failure["phase"] != "setup" or origin == failure["file"]
+                or tuple(_failure_origins(failure)) != (origin,)):
+            return None
+        owner = self.owner(failure)
+        if owner is None or not self.declared[owner].allows(Path(origin)):
+            return None
+        return owner, origin, _failure_fingerprint(failure)
+
+    def shared_setup_repeats(self, suite, failures, window) -> set[str]:
+        """Identify repeats only within the owner's original isolation budget."""
+        if not any(f["phase"] == "setup" for f in failures):
+            return set()
+        reports = Counter(f["case"] for f in suite.failures)
+        groups = defaultdict(dict)
+        for failure in failures:
+            if failure["case"] not in window:
+                continue
+            key = self.shared_setup_key(suite, failure, reports)
+            if key and self.owner({"origin": failure["file"]}) is not None:
+                groups[key].setdefault(failure["file"], []).append(failure["case"])
+        repeats = set()
+        for key, files in groups.items():
+            if len(files) > 1 and any(len(group) > 1 for group in files.values()):
+                for group in files.values():
+                    suite.grouped_setup.update(dict.fromkeys(group, key))
+                    repeats.update(group[1:])
+        return repeats
+
+    def forget_setup_passes(self, suite=None, previous=None):
+        pending = {case: obs for case, obs in self.pending_unstable.items() if "setup_origin" in obs}
+        if suite is None:
+            for case in pending:
+                del self.pending_unstable[case]
+            return
+        # After a rejection or restart, previous passes can be absent from
+        # the queue. They affect scheduling only, never today's evidence.
+        prior = {obs["case"]: obs for obs in (previous or {}).get("unstable_observations", ())
+                 if "setup_origin" in obs}
+        if not pending and not prior:
+            return
+        reports = Counter(f["case"] for f in suite.failures)
+        current = {f["case"]: (f["file"], self.shared_setup_key(suite, f, reports))
+                   for f in suite.failures if f["case"] in pending or f["case"] in prior}
+        for case, obs in prior.items():
+            if current.get(case) == (obs["file"], _observed_setup(obs)):
+                suite.refresh_setup.add(case)
+
+        for case, obs in pending.items():
+            if suite.cases.get(case) != "passed" and current.get(case) != (obs["file"], _observed_setup(obs)):
+                del self.pending_unstable[case]
+
+    @staticmethod
+    def declined_observations(record, interrupted):
+        for attempt in record["attempts"]:
+            if not attempt.get("no_changes") or attempt["owner"] in interrupted:
+                continue
+            for case, obs in attempt.get("unstable_cases", {}).items():
+                if obs["case"] == case and obs["passed_in"].endswith("(isolate)"):
+                    yield attempt["owner"], case, obs
 
     def shared_setup_failure(self, record, suite, interrupted, *, resumed=False):
         attempts = record["attempts"]
@@ -1071,36 +1180,35 @@ class _Feedback:
             if obs["failed_in"] == suite.run_label and obs["passed_in"].endswith("(isolate)")
         } if resumed else {}
         observations = {}
-        for attempt in attempts:
-            if not attempt.get("no_changes") or attempt["owner"] in interrupted:
-                continue
-            for case, obs in attempt.get("unstable_cases", {}).items():
-                if obs["case"] != case or not obs["passed_in"].endswith("(isolate)"):
-                    continue
-                if obs["failed_in"] != suite.run_label:
-                    obs = fresh.get((case, obs["file"], obs.get("failure_owner")))
-                if obs is not None:
-                    observations[case] = attempt["owner"], obs
+        for recipient, case, obs in self.declined_observations(record, interrupted):
+            current = obs if obs["failed_in"] == suite.run_label else fresh.get(
+                (case, obs["file"], obs.get("failure_owner"))
+            )
+            if current is not None:
+                observations[case] = recipient, obs, current
         if not observations:
             return None
         blocked = interrupted | {a["owner"] for a in attempts}
         reports = Counter(f["case"] for f in suite.failures)
         groups = {}
         for failure in suite.failures:
-            case, origin = failure["case"], failure["origin"]
-            if (case not in observations or reports[case] != 1 or suite.cases.get(case) != "failed"
-                    or failure["phase"] != "setup" or origin == failure["file"]
-                    or tuple(_failure_origins(failure)) != (origin,)):
+            case = failure["case"]
+            if case not in observations or not (key := self.shared_setup_key(suite, failure, reports)):
                 continue
-            recipient, observation = observations[case]
-            owner = observation.get("failure_owner")
-            if (owner is None or owner in blocked or self.owner(failure) != owner
-                    or not self.declared[owner].allows(Path(origin))
+            recipient, sent, observation = observations[case]
+            owner = key[0]
+            if "setup_origin" in sent and key != _observed_setup(sent):
+                continue
+            if (owner in blocked or observation.get("failure_owner") != owner
                     or failure["file"] != observation["file"]
                     or self.owner({"origin": failure["file"]}) != recipient):
                 continue
-            key = owner, origin, _failure_fingerprint(failure)
             _, group = groups.setdefault(key, (failure, {}))
+            # Keep the return representative per file when a split window
+            # had to refresh several old passes before the owner's turn.
+            # All of them still take part in verifying a proposed change.
+            if case in suite.refresh_setup and any(o["file"] == observation["file"] for o in group.values()):
+                continue
             if len(group) < _MAX_ISOLATED_CASES:
                 group[case] = observation
         for (owner, _, _), (example, group) in groups.items():
@@ -1108,19 +1216,42 @@ class _Feedback:
                 return owner, example, group
         return None
 
-    def screen(self, round_record, owner, suite, failures, limited, *, body=False) -> tuple[list[dict], str | None]:
+    def screen(
+        self, round_record, owner, suite, failures, limited, *, body=False, defer=False, sole=False,
+    ) -> tuple[list[dict], str | None]:
         screened = round_record["screened"]
         isolated_by_owner = round_record.setdefault("isolated_by_owner", {})
         by_case = defaultdict(set)
         for failure in failures:
             by_case[failure["case"]].add((failure["origin"], failure["phase"]))
+        # Select the original window before changing the order.
+        cases = list(by_case)
+        limited.update(cases[_MAX_ISOLATED_CASES:])
+        window = cases[:_MAX_ISOLATED_CASES]
+        repeats = self.shared_setup_repeats(suite, failures, set(window)) if defer else set()
+        if repeats:
+            suite.setup_order = list(dict.fromkeys([*self.pending_unstable, *window]))
+            # A helper that also owns tests has just one turn. With no
+            # distinct failure, other work or claim to advance, keep the
+            # original order. Completed passes still reach all test owners.
+            if (sole and not self.has_body_dependency(owner)
+                    and len({suite.grouped_setup.get(case) for case in window}) == 1
+                    and any(self.owner({"origin": f["file"]}) == owner for f in failures
+                            if f["case"] in suite.grouped_setup)):
+                repeats.clear()
+            window.sort(key=lambda case: case in repeats)
         reproduced_for_owner = []
-        # Cap each pass over an owner's failures and keep cumulative round counts.
-        for index, (case, signature) in enumerate(by_case.items()):
+        for case in window:
+            # Keep a reproduced failure and the rest of its owner's work in
+            # one turn, including when the helper also owns a test file.
+            if case in repeats and not reproduced_for_owner:
+                suite.deferred[owner, "test"] = [f for f in failures if f["case"] in repeats]
+                break
             remaining = self.timeout - round_record["isolated_seconds"]
-            if index >= _MAX_ISOLATED_CASES or remaining <= 0:
+            if remaining <= 0:
                 limited.add(case)
                 continue
+            signature = by_case[case]
             isolated_by_owner[owner] = isolated_by_owner.get(owner, 0) + 1
             round_record["isolated"] += 1
             isolated = self.run_tests(round_record, "isolate", case, remaining)
@@ -1144,6 +1275,8 @@ class _Feedback:
                     reproduced_for_owner.extend(isolated.failures)
             elif not body:
                 reproduced_for_owner.extend(item for item in reproduced if self.owner(item) == owner)
+            if reproduced and "setup_origin" in self.pending_unstable.get(case, {}):
+                del self.pending_unstable[case]
             if isolated.cases.get(case) == "passed":
                 if not isolated.unavailable:
                     self.observe_unstable(round_record, case, isolated, suite)
@@ -1157,6 +1290,61 @@ class _Feedback:
     @staticmethod
     def has_helper(failures) -> bool:
         return any(origin != f["file"] for f in failures for origin in _failure_origins(f))
+
+    @staticmethod
+    def original_order(suite, observations):
+        return {case: observations[case] for case in suite.setup_order if case in observations} | observations
+
+    def displaced_setup_cases(self, record, suite, owner):
+        # If a later probe consumed the remainder, a displaced earlier case
+        # cannot be checked on the original tree. The owner can still receive
+        # the evidence, but its edit cannot complete the usual verification.
+        if not suite.setup_order:
+            return set()
+        last = next((run["case"] for run in reversed(record["runs"]) if run["purpose"] == "isolate"), None)
+        earlier = set()
+        for case in suite.setup_order:
+            if case == last:
+                break
+            if case in suite.grouped_setup and case not in record["screened"]:
+                earlier.add(case)
+        return {f["case"] for f in suite.failures
+                if f["case"] in earlier and self.owner({"origin": f["file"]}) == owner}
+
+    def candidate_unstable(self, record, suite, owner, unstable, setup_failure):
+        # A later pass is evidence for verification, not a retroactive
+        # request or a new qualification for the last-round helper return.
+        setup = None
+        if setup_failure is None:
+            recipients = {owner}
+        else:
+            setup = owner, setup_failure["origin"], _failure_fingerprint(setup_failure)
+            # On resume an earlier representative may now fail in a different
+            # phase. Its owner's actual decline still covers verification of
+            # fresh passes for this setup, even if it cannot qualify the return.
+            recipients = {
+                recipient for recipient, _, sent in self.declined_observations(record, self.interrupted_owners())
+                if setup == _observed_setup(sent) and self.owner({"origin": sent["file"]}) == recipient
+            }
+            if not recipients and setup_failure["case"] not in suite.grouped_setup:
+                return unstable
+            recipients.update(self.owner({"origin": obs["file"]}) for obs in unstable.values())
+            reports = Counter(f["case"] for f in suite.failures)
+        fresh = {
+            obs["case"]: obs for obs in record.get("unstable_observations", ())
+            if obs["failed_in"] == suite.run_label and obs["passed_in"].endswith("(isolate)")
+        }
+        checks = {}
+        for failure in suite.failures:
+            case = failure["case"]
+            key = self.shared_setup_key(suite, failure, reports) if setup else suite.grouped_setup.get(case)
+            if not key or (setup is not None and key != setup):
+                continue
+            obs = fresh.get(case)
+            if (obs and obs.get("failure_owner") == key[0] and obs["file"] == failure["file"]
+                    and self.owner({"origin": obs["file"]}) in recipients):
+                checks[case] = obs
+        return checks | unstable if setup else self.original_order(suite, unstable | checks)
 
     def integrity_problem(self, before, after, unstable_files: set[str], *, shared_setup=False) -> str | None:
         for rel in sorted(before.keys() | after.keys()):
@@ -1203,12 +1391,15 @@ class _Feedback:
             for f in suite.failures
         )
 
-    def change_problem(self, outputs, before, after, unstable, *, shared_setup=False) -> str | None:
+    def scope_problem(self, outputs, before, after) -> str | None:
         outside = [rel for rel, new in _writes(before, after).items() if not self.allowed_change(
             Path(rel), outputs, before.get(rel), new
         )]
         if outside:
             return f"write outside declared outputs: {', '.join(sorted(outside))}"
+        return None
+
+    def change_problem(self, before, after, unstable, *, shared_setup=False) -> str | None:
         preserves = getattr(self.adapter, "preserves_case_assertions", None)
         if preserves is not None:
             for case, observation in unstable.items():
@@ -1244,13 +1435,12 @@ class _Feedback:
         return reason
 
     def isolate(self, round_record, case, purpose, target, deadline):
-        exceeded = "candidate isolation exceeded the test time budget"
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return None, exceeded
+            return None, _ISOLATION_TIMEOUT
         result = self.run_tests(round_record, purpose, case, remaining, target=target)
         if result.timed_out:
-            return None, exceeded
+            return None, _ISOLATION_TIMEOUT
         if result.unavailable or result.cases[case] == "skipped":
             return None, f"candidate could not verify {case}"
         return result, None
@@ -1271,7 +1461,7 @@ class _Feedback:
             return "candidate suite could not complete"
         if observed.collection_errors.keys() - baseline.collection_errors.keys():
             return "candidate introduced collection errors"
-        for case in attempt.get("unstable_cases", ()):
+        for case in _unstable_checks(attempt):
             if observed.cases.get(case) != "passed":
                 return f"{_UNSTABLE_REASON}: {case}"
         if attempt.get("shared_setup"):
@@ -1290,7 +1480,7 @@ class _Feedback:
     def assess(self, record, attempt, suite, failures, target, isolated_failures):
         owner = attempt["owner"]
         body = attempt["recipient"] == "body"
-        unstable = attempt.get("unstable_cases", {})
+        unstable = _unstable_checks(attempt)
         before = self.target
         keys = {_failure_key(f) for f in failures}
         case_ids = list(dict.fromkeys(f["case"] for f in failures))
@@ -1379,7 +1569,7 @@ class _Feedback:
     def reject(self, attempt, reason, candidate, *, suite, scope, regression, isolated_failures):
         attempt.update(decision="rejected", reason=reason, verdict="gate rejected")
         if candidate is not None:
-            cases = {f["case"] for f in attempt["returned_failures"]} | attempt.get("unstable_cases", {}).keys()
+            cases = {f["case"] for f in attempt["returned_failures"]} | set(_unstable_checks(attempt))
             sections = defaultdict(dict)
             for failure in (*candidate.failures, *isolated_failures):
                 if failure["case"] in cases:
@@ -1568,7 +1758,7 @@ class _Feedback:
         return True
 
     def attempt(self, round_record, task, failures, suite, unstable, *, body=False, handoff=False,
-                setup_failure=None):
+                setup_failure=None, complete_screen=None):
         owner = task.task_id
         before = self.target
         self.snapshot.restore(before)
@@ -1651,9 +1841,22 @@ class _Feedback:
                         # Capture the actual write result before any rollback.
                         attempt["no_changes"] = True
                 if evaluate and reason is None and claim is None:
-                    reason = self.change_problem(
-                        scope, before, proposed, unstable, shared_setup=setup_failure is not None,
-                    )
+                    reason = self.scope_problem(scope, before, proposed)
+                    if reason is None and complete_screen:
+                        # The proposal is captured. Ordinary isolation still
+                        # starts from self.target, before this edit.
+                        reason = complete_screen()
+                    if reason is None and (complete_screen or setup_failure is not None):
+                        checks = self.candidate_unstable(round_record, suite, owner, unstable, setup_failure)
+                        if checks.keys() != unstable.keys():
+                            attempt["unstable_checks"] = list(checks)
+                            unstable = checks
+                            # Assertion protection can reject before assess updates the count.
+                            attempt["before"] = self.count(suite, owner, case_ids, unstable)
+                    if reason is None:
+                        reason = self.change_problem(
+                            before, proposed, unstable, shared_setup=setup_failure is not None,
+                        )
                     if reason is None and body and self.test_tree_paths(proposed) != protected:
                         reason = "test-tree symbolic link targets changed"
                     if reason is None:
@@ -1698,6 +1901,7 @@ class _Feedback:
                 accepted = "returned tests passed" if verdict == "fixed" else "failure fingerprint advanced"
             attempt.update(decision="accepted", reason=accepted, verdict=verdict)
             round_record["screened"].clear()
+            self.forget_setup_passes()
             suite = candidate
         self.finish_attempt(attempt, before, previous_target)
         if setup_failure is not None and not dirty:
@@ -1728,6 +1932,7 @@ class _Feedback:
         else:
             record["kept_attempt"] = index
             self.target = target
+            self.forget_setup_passes()
             attempt.update(decision="accepted", reason="unstable tests passed the suite and isolated checks",
                            verdict="fixed")
             suite = None if saved else checked
@@ -1744,7 +1949,7 @@ class _Feedback:
                  if entry is not None and stat.S_ISREG(entry.mode)},
                 self.config,
             )
-        for case in attempt.get("unstable_cases", ()):
+        for case in _unstable_checks(attempt):
             self.pending_unstable.pop(case, None)
         summary = (
             f"{owner}: {attempt['decision']} · {attempt['reason']} · "
@@ -2005,8 +2210,102 @@ class _Feedback:
         return _Suite(unavailable=problem) if problem else self.run_tests(record, "suite after reprovisioning")
 
     def after_helper_decision(self, record, *, target=None):
-        record["screened"].clear()
+        # Accepted edits already cleared the old diagnoses. A no-change
+        # rerun at the deadline still needs them for restart accounting.
+        if target is not None or not record.get("isolation_time_exhausted"):
+            record["screened"].clear()
         return self.run_tests(record, "suite after helper decision", target=target)
+
+    def completed_isolates(self, record, suite):
+        # A restart or mandatory rerun can reorder or omit failures. Use
+        # the order at the deadline only while its diagnoses still apply.
+        if (not record.get("isolation_time_exhausted") or suite.grouped_setup or not record["screened"]
+                or not any("setup_origin" in obs for obs in record.get("unstable_observations", ()))):
+            return set()
+        if saved := record.get("grouped_setup"):
+            suite.setup_order = record["setup_order"]
+            reports = Counter(f["case"] for f in suite.failures)
+            for failure in suite.failures:
+                case = failure["case"]
+                if case not in saved:
+                    continue
+                key = self.shared_setup_key(suite, failure, reports)
+                path = failure["file"]
+                if key and saved[case] == [path, self.owner({"origin": path}), *key]:
+                    suite.grouped_setup[case] = key
+        return {(case, origin, phase) for case, (signature, _) in record["screened"].items()
+                for origin, phase in signature}
+
+    def record_isolation_deadline(self, record, suite, pending, limited):
+        if record["isolated_seconds"] < self.timeout:
+            return
+        key = next(iter(pending))
+        for other, group in pending.items():
+            if other != key and other not in suite.deferred:
+                limited.update(f["case"] for f in group)
+        for group in suite.deferred.values():
+            limited.update(f["case"] for f in group)
+        if limited:
+            record["cases_outside_isolation_budget"] = sorted(limited)
+        if suite.grouped_setup and not record.get("isolation_time_exhausted"):
+            # Keep the original window separate from the completed probes.
+            # The last isolate can have overtaken an earlier case in it.
+            record["setup_order"] = suite.setup_order
+            record["grouped_setup"] = {
+                f["case"]: [f["file"], self.owner({"origin": f["file"]}), *suite.grouped_setup[f["case"]]]
+                for f in suite.failures if f["case"] in suite.grouped_setup
+            }
+        record["isolation_time_exhausted"] = True
+        self.emit("isolation time budget exhausted")
+
+    def screen_related(self, record, suite, pending, limited, related):
+        # Only the last helper in the queue can have an outstanding window.
+        # Consume these cases once, saving any reproductions for its own turn.
+        (helper, remaining), = suite.deferred.items()
+        suite.deferred[helper] = [f for f in remaining if f["case"] not in related]
+        selected = [f for f in remaining if f["case"] in related]
+        failures, problem = self.screen(record, helper[0], suite, selected, limited)
+        suite.deferred_reproductions.extend(failures)
+        self.record_isolation_deadline(record, suite, pending, limited)
+        return problem
+
+    def before_dispatch(self, record, suite, pending, limited, owner, observations):
+        # An owner can be ready for a different failure while a whole file
+        # still lacks a passing isolate. Do not spend its only turn before
+        # it can actually receive that file's first pass for this setup.
+        (remaining,) = suite.deferred.values()
+        related = {
+            f["case"]: (suite.grouped_setup[f["case"]], f["file"]) for f in remaining
+            if self.owner({"origin": f["file"]}) == owner
+        }
+        if not related:
+            return set(), None
+        # Resolve possible displacement at the original twenty-case limit.
+        if len(observations.keys() | related.keys()) > _MAX_ISOLATED_CASES:
+            return set(), self.screen_related(record, suite, pending, limited, related)
+        # Revisit the old passes in this window before using the owner's
+        # turn. A current reproduction belongs to the helper first.
+        refresh = related.keys() & suite.refresh_setup
+        represented = {
+            (suite.grouped_setup[case], obs["file"]) for case, obs in observations.items()
+            if case in suite.grouped_setup and obs["failed_in"] == suite.run_label
+        }
+        later = set()
+        for case, group in related.items():
+            if not refresh and group in represented:
+                later.add(case)
+                continue
+            refresh.discard(case)
+            problem = self.screen_related(record, suite, pending, limited, {case})
+            if problem or record.get("isolation_time_exhausted"):
+                return set(), problem
+            if self.pending_unstable.get(case, {}).get("failed_in") == suite.run_label:
+                represented.add(group)
+        return later, None
+
+    def interrupted_owners(self):
+        return {a["owner"] for r in self.state["rounds"] for a in r["attempts"]
+                if a.get("interrupted") and not a.get("declined_handoff")}
 
     def run(self, rounds: int) -> None:
         for index in range(rounds):
@@ -2043,25 +2342,33 @@ class _Feedback:
             if suite is None:
                 suite = self.run_tests(record, f"round {index + 1} suite")
             resumed_suite = suite if resumed else None
+            previous = self.state["rounds"][index - 1] if index else None
+            if previous and (previous.get("environment_before") != record.get("environment_before")
+                             or any(a["decision"] == "accepted" for r in (previous, record) for a in r["attempts"])
+                             or any(run["purpose"] == "suite after reprovisioning"
+                                    for r in (previous, record) for run in r.get("runs", ()))):
+                previous = None
+            self.forget_setup_passes(suite, previous)
             handled = {(a["owner"], a.get("recipient", "test")) for a in record["attempts"]
                        if not a.get("interrupted") and not a.get("declined_handoff")}
-            interrupted = {a["owner"] for r in self.state["rounds"] for a in r["attempts"]
-                           if a.get("interrupted") and not a.get("declined_handoff")}
+            interrupted = self.interrupted_owners()
             body_attempted = defaultdict(set)
             for attempt in record["attempts"]:
                 if attempt.get("recipient") == "body":
                     body_attempted[attempt["owner"]].update(self.returned_cases(attempt))
             limited = set(record.get("cases_outside_isolation_budget", ()))
             unreproduced = set()
+            waiting = {}
             isolation_problem = None
             while not suite.unavailable and not rechecking:
+                deferred = suite.deferred
                 claims = self.valid_routes(suite, self.claim_routes(record))
                 body_groups = self.body_groups(suite, [*self.valid_routes(suite, prior_routes), *claims])
                 redirected = {_failure_key(f) for failures in body_groups.values() for f in failures}
                 claimed_cases = {(claim["owner"], claim["case"], claim["fingerprint"]) for claim in claims}
                 claimed_body, other_body = {}, {}
                 for owner, failures in sorted(body_groups.items()):
-                    if owner in interrupted:
+                    if owner in interrupted or (owner, "body") in unreproduced:
                         continue
                     claimed = [f for f in failures if (
                         (owner, f["case"], _failure_fingerprint(f)) in claimed_cases
@@ -2072,17 +2379,43 @@ class _Feedback:
                     elif (owner, "body") not in handled:
                         other_body[owner, "body"] = failures
                 pending = dict(claimed_body)
-                pending.update({
-                    (owner, "test"): [f for f in failures if _failure_key(f) not in redirected]
-                    for owner, failures in self.owner_groups(suite) if owner not in interrupted
-                    and any(_failure_key(f) not in redirected for f in failures)
-                })
-                for owner in sorted(self.unstable_groups()):
-                    if (owner, "test") not in handled:
-                        pending.setdefault((owner, "test"), [])
+                for owner, failures in self.owner_groups(suite):
+                    key = owner, "test"
+                    if owner in interrupted or key in handled or key in unreproduced:
+                        continue
+                    if key in deferred:
+                        if suite.deferred_reproductions or waiting:
+                            pending[key] = deferred[key]
+                    elif owned := [f for f in failures if _failure_key(f) not in redirected]:
+                        pending[key] = owned
+                observations = self.unstable_groups()
+                # A helper may own tests too. Finish its split window before
+                # spending its sole turn, but let distinct failures run first.
+                for key in deferred:
+                    if key[0] in observations:
+                        pending[key] = deferred[key]
+                prior_isolates = self.completed_isolates(record, suite)
+                for owner in sorted(observations):
+                    key = owner, "test"
+                    new_pass = observations[owner].keys() & suite.grouped_setup.keys()
+                    if key not in handled and (key not in unreproduced or new_pass or prior_isolates):
+                        pending.setdefault(key, [])
                 pending.update(other_body)
-                pending = {key: failures for key, failures in pending.items()
-                           if (key not in handled or key in claimed_body) and key not in unreproduced}
+                # Otherwise the repeated diagnoses follow all ordinary work.
+                pending.update(deferred)
+                grouped = bool(suite.grouped_setup or waiting or prior_isolates)
+                if grouped and record.get("isolation_time_exhausted"):
+                    if prior_isolates:
+                        limited.update(f["case"] for group in pending.values() for f in group
+                                       if _failure_key(f) not in prior_isolates)
+                    # The deadline prevents new diagnoses, not the delivery
+                    # of a pass or reproduction we have already observed.
+                    pending = {
+                        key: group if key in waiting else [] for key, group in pending.items()
+                        if key[1] == "test" and (
+                            key in waiting or key[0] in observations or key in deferred and suite.deferred_reproductions
+                        )
+                    }
                 if not pending:
                     handoff = self.next_declined_failure(record, suite, interrupted)
                     if handoff is not None:
@@ -2106,17 +2439,61 @@ class _Feedback:
                         break
                     continue
 
-                (owner, recipient), owned = next(iter(pending.items()))
+                key, owned = next(iter(pending.items()))
+                owner, recipient = key
                 body = recipient == "body"
-                failures, isolation_problem = self.screen(record, owner, suite, owned, limited, body=body)
-                time_exhausted = record["isolated_seconds"] >= self.timeout
-                if time_exhausted:
-                    limited.update(f["case"] for key, group in pending.items() if key != (owner, recipient) for f in group)
-                    record["isolation_time_exhausted"] = True
-                    self.emit("isolation time budget exhausted")
+                # A second helper can force a suite rerun even after a
+                # rejection. Never leave an earlier window open across it.
+                finishing = key in deferred
+                defer = not body and not finishing and self.has_helper(owned) and not any(
+                    other != key and other[1] == "test" and self.has_helper(group)
+                    for other, group in pending.items()
+                )
+                earlier = waiting.pop(key, None)
+                if earlier and earlier[0] == list(map(_test_claim_key, owned)):
+                    failures = earlier[1]
+                else:
+                    failures, isolation_problem = self.screen(
+                        record, owner, suite, owned, limited, body=body, defer=defer, sole=len(pending) == 1,
+                    )
+                if finishing:
+                    del deferred[key]
+                    failures = suite.deferred_reproductions + failures
+                    suite.deferred_reproductions = []
+                if not (grouped and record.get("isolation_time_exhausted")):
+                    self.record_isolation_deadline(record, suite, pending, limited)
                 if isolation_problem:
                     break
+                if key in deferred:
+                    continue
                 own_observations = {} if body else self.unstable_groups().get(owner, {})
+                related = set()
+                if not body and deferred and (failures or own_observations):
+                    if self.has_helper(failures):
+                        # A second origin may appear only in isolation. Close
+                        # the first window before the mandatory suite rerun.
+                        (helper, remaining), = deferred.items()
+                        if not record.get("isolation_time_exhausted"):
+                            isolation_problem = self.screen_related(
+                                record, suite, pending, limited, {f["case"] for f in remaining},
+                            )
+                        if not suite.deferred_reproductions and helper[0] not in self.unstable_groups():
+                            del deferred[helper]
+                            unreproduced.add(helper)
+                    elif not record.get("isolation_time_exhausted"):
+                        related, isolation_problem = self.before_dispatch(
+                            record, suite, pending, limited, owner, own_observations,
+                        )
+                    if isolation_problem:
+                        break
+                    if suite.deferred_reproductions or (deferred and self.has_helper(failures)):
+                        # The earlier helper gets the first decision. Keep
+                        # this diagnosis only while the work is unchanged.
+                        waiting[key] = list(map(_test_claim_key, owned)), failures
+                        continue
+                    own_observations = self.unstable_groups().get(owner, {})
+                if suite.setup_order:
+                    own_observations = self.original_order(suite, own_observations)
                 unstable = dict(list(own_observations.items())[:_MAX_ISOLATED_CASES])
                 failures = [failure for failure in failures if failure["case"] not in own_observations]
                 if failures or unstable:
@@ -2124,16 +2501,33 @@ class _Feedback:
                     if body:
                         body_attempted[owner].update(failure["case"] for failure in failures)
                     args = (record, self.tasks_by_id[owner], failures, suite, unstable)
-                    suite, dirty = self.attempt(*args, body=True) if body else self.attempt(*args)
+                    if not body and record.get("isolation_time_exhausted"):
+                        related = self.displaced_setup_cases(record, suite, owner)
+                    if related:
+                        def complete_screen():
+                            nonlocal isolation_problem
+                            if record.get("isolation_time_exhausted"):
+                                return _ISOLATION_TIMEOUT
+                            isolation_problem = self.screen_related(record, suite, pending, limited, related)
+                            return isolation_problem
+
+                        suite, dirty = self.attempt(*args, complete_screen=complete_screen)
+                    else:
+                        suite, dirty = self.attempt(*args, body=True) if body else self.attempt(*args)
                     if dirty or record["attempts"][-1]["decision"] == "accepted":
                         unreproduced.clear()
+                        waiting.clear()
                     if dirty:
                         suite = self.reprovision(record)
+                        isolation_problem = None
                     elif not body and self.has_helper(failures):
                         suite = self.after_helper_decision(record)
+                        self.forget_setup_passes(suite)
                 else:
-                    unreproduced.add((owner, recipient))
-                if time_exhausted:
+                    unreproduced.add(key)
+                if isolation_problem or (record.get("isolation_time_exhausted") and not (
+                    suite.grouped_setup or grouped
+                )):
                     break
             routes = [route for attempt in record["attempts"] for route in attempt.get("stalled_routes", ())]
             stop = bool(suite.unavailable) or not (
