@@ -1289,6 +1289,7 @@ class Implementer:
         skip_generation = _skip_generation_enabled(design_context.content)
         dependency_coverage = _DependencyArtifactCoverage() if select_command is not None else None
         disk_edits = [] if select_command is not None else None
+        draft_edits: list[tuple[int, int, str]] = []
         # Snapshot coverage while building the prompt, before an agent can
         # change disk state (file-writing capture restores its baseline later).
         base_prompt = _build_implementation_prompt(
@@ -1310,6 +1311,7 @@ class Implementer:
             existing_output_coverage=existing_output_coverage,
             dependency_coverage=dependency_coverage,
             disk_edits=disk_edits,
+            draft_edits=draft_edits,
             disk_feedback=disk_feedback,
             **({"rederivation": rederivation} if rederivation is not None else {}),
         )
@@ -1318,11 +1320,11 @@ class Implementer:
         if select_command is not None and dependency_coverage is not None:
             resolved_ai_command, one_shot = select_command(existing_output_coverage, dependency_coverage)
             if not one_shot and disk_edits:
-                # Project context is prepended. Edit only the instructions
-                # marked by the builder, leaving all quoted input intact.
-                prefix_length = len(prompt) - len(base_prompt)
-                for start, end, replacement in reversed(disk_edits):
-                    prompt = prompt[:prefix_length + start] + replacement + prompt[prefix_length + end:]
+                draft_edits.extend(disk_edits)
+        # Keep the original prompt, including project context, as overwrite
+        # evidence. Only the model sees the additional draft instructions.
+        one_shot_prompt = prompt if one_shot and not self._from_verification else None
+        prompt = _apply_prompt_edits(prompt, draft_edits, len(prompt) - len(base_prompt))
         invocation_options: dict[str, Any] = {}
         write_options: dict[str, Any] = {}
         if self._single_attempt:
@@ -1395,7 +1397,7 @@ class Implementer:
                 root_artifact_patterns=_root_artifact_patterns_from_config(self.config),
                 test_root=_test_root_from_config(self.config),
                 existing_output_coverage=existing_output_coverage,
-                one_shot_prompt=prompt if one_shot and not self._from_verification else None,
+                one_shot_prompt=one_shot_prompt,
                 **write_options,
             )
         except (ImplementSyntaxGateError, _IncompleteExistingOutputError):
@@ -2257,6 +2259,146 @@ def _step_output_owner_candidates(project_root: Path, spec: ImplementSpec) -> li
     # Ownership is order-stable on ties. Give the current task priority so a
     # shared output stays visible even if a sibling was listed first.
     return [current, *(task for task in tasks if task is not current)]
+
+
+def _test_reference_path(project_root: Path, output: str) -> Path | None:
+    """Use the same in-project identity for declarations and rendered artifacts."""
+    try:
+        return resolve_project_path(project_root, output.strip().replace("\\", "/"))
+    except RuntimeError:  # A symlink loop has no unambiguous target.
+        return None
+
+
+def _test_reference_id(target: Path) -> Path | tuple[int, int]:
+    """An existing file can have several names. A future file has only its path."""
+    return _existing_output_file_id(target) or target
+
+
+def _direct_test_references(
+    project_root: Path, spec: ImplementSpec, config: dict[str, Any],
+    tasks: list[ImplementTaskRef], design_context: DesignContext,
+) -> tuple[list[str], dict[Path | tuple[int, int], str]]:
+    """Return consumer titles and producer paths for one unambiguous test assignment."""
+    from codd.dag.builder import _glob_pattern_to_regex
+    from codd.greenfield.pipeline import _KIND_TEST, _declared_output_is_file_path, _is_bare_directory_decl
+    from codd.greenfield.test_rederivation import _declared_owner_rank
+    from codd.path_safety import iter_project_glob
+
+    project_root = project_root.resolve()
+
+    def design_path(ref: str) -> Path | None:
+        if ref == design_context.node_id:
+            ref = design_context.path.as_posix()
+        return _test_reference_path(project_root, ref)
+
+    design = design_path(spec.design_node)
+    expected = set(spec.expected_outputs)
+    matches = [
+        task for task in tasks
+        if set(task.expected_outputs) == expected and design_path(task.design_node) == design
+    ]
+    if design is None or len(matches) != 1:
+        return [], {}
+    current = matches[0]
+    if (current.title.strip(), current.description.strip()) != (spec.task_title, spec.task_description):
+        return [], {}
+
+    test_roots, _ = _configured_scan_roots(config)
+
+    # A second declaration can give a hard link a different role, even when
+    # that task belongs to another design or is not itself a dependency.
+    targets: dict[str, Path] = {}
+    identities: dict[str, Path | tuple[int, int]] = {}
+    other_roles: set[Path | tuple[int, int]] = set()
+    for path in dict.fromkeys(output for task in tasks for output in task.expected_outputs):
+        target = _test_reference_path(project_root, path)
+        if target is None:
+            continue
+        targets[path] = target
+        identities[path] = _test_reference_id(target)
+        if _declared_output_is_file_path(path) or is_glob_decl(path) or target.is_file():
+            resolved = target.relative_to(project_root).as_posix()
+            if any(_assigned_output_kinds([name], config, None) != {_KIND_TEST} for name in {path, resolved}):
+                other_roles.add(identities[path])
+
+    def test_outputs(task: ImplementTaskRef) -> list[str]:
+        # A set of known kinds alone loses unclassified files. Keep the role
+        # classifier's exclusions under test roots, but never infer a test role
+        # for an unknown file elsewhere or for a link to a different role.
+        outputs = []
+        for path in task.expected_outputs:
+            if path not in targets:
+                return []
+            if ":" in path or path.endswith("/") or _is_bare_directory_decl(path):
+                continue
+            kinds = _assigned_output_kinds([path], config, None)
+            if kinds == {_KIND_TEST}:
+                if identities[path] not in other_roles:
+                    outputs.append(path)
+            elif kinds or not _path_under_any_root(_norm_scan_path(path), test_roots):
+                return []
+        return outputs
+
+    if not test_outputs(current):
+        return [], {}
+    owned = {targets[path] for path in current.expected_outputs}
+    declared_ids = {identities[path] for path in current.expected_outputs}
+    # Declared matches include patterns and directory prefixes, even before a
+    # file exists. Existing files can also be aliases via links.
+    owned_ids = declared_ids.copy()
+    patterns = []
+    unexamined_subdirs = set()
+    if current.dependencies:
+        for output in current.expected_outputs:
+            target = targets[output]
+            if is_glob_decl(output):
+                pattern = target.relative_to(project_root).as_posix()
+                patterns.append(_glob_pattern_to_regex(pattern))
+                owned_ids.update(map(_test_reference_id, iter_project_glob(project_root, pattern)))
+            elif target != project_root and target.is_dir():
+                # Inspect only named directories. An unexamined subtree can
+                # contain another name for an existing file outside the scope.
+                members = iter_project_glob(project_root, (target / "*").as_posix())
+                owned_ids.update(map(_test_reference_id, members))
+                unexamined_subdirs.update(member for member in members if member.is_dir() and member not in owned)
+    consumers: list[str] = []
+    producers: dict[Path | tuple[int, int], str] = {}
+    for peer in tasks:
+        if peer is current:
+            continue
+        consumer = current.task_id in peer.dependencies
+        producer = peer.task_id in current.dependencies
+        if (
+            {identities.get(path) for path in peer.expected_outputs} == declared_ids
+            and design_path(peer.design_node) == design
+        ):
+            return [], {}
+        if not (consumer or producer):
+            continue
+        outputs = test_outputs(peer)
+        if not outputs:
+            continue
+        if consumer and peer.title.strip():
+            consumers.append(peer.title)
+        if not producer:
+            continue
+        for path in outputs:
+            if not _declared_output_is_file_path(path):
+                continue
+            target = targets[path]
+            identity = identities[path]
+            relative = target.relative_to(project_root).as_posix()
+            if (
+                identity in owned_ids
+                or (unexamined_subdirs and not isinstance(identity, Path))
+                or _declared_owner_rank(current, _norm_scan_path(path))
+                or _declared_owner_rank(current, relative)
+                or any(pattern.match(relative) for pattern in patterns)
+                or any(parent in owned or parent in unexamined_subdirs for parent in target.parents)
+            ):
+                continue
+            producers.setdefault(identity, path)
+    return _ordered_unique(consumers), producers
 
 
 def _render_existing_expected_output_content(
@@ -3559,6 +3701,7 @@ def _select_dependency_artifact_outputs(
     *,
     match_outputs: bool = False,
     anticipated_files: frozenset[Path] = frozenset(),
+    draft_tasks: list[ImplementTaskRef] | None = None,
 ) -> _DependencyArtifactSelection:
     """Select producer declarations before reading the selected files from disk."""
     from codd.llm.plan_deriver import iter_derived_task_records
@@ -3620,6 +3763,14 @@ def _select_dependency_artifact_outputs(
                 for o in _normalize_declared_test_outputs(list(task.expected_outputs), config)
                 if str(o).strip()
             ]
+            if draft_tasks is not None and task.id not in outputs_by_id:
+                from codd.greenfield.pipeline import ImplementTaskRef
+
+                draft_tasks.append(ImplementTaskRef(
+                    task.id, _canonical(task.source_design_doc), source="derived",
+                    expected_outputs=tuple(normalized_outputs), dependencies=tuple(task.dependencies),
+                    title=task.title, description=task.description,
+                ))
             deps_by_id.setdefault(task.id, list(task.dependencies))
             outputs_by_id.setdefault(task.id, normalized_outputs)
             # Identify THIS task: same design node AND an expected-output overlap
@@ -3727,12 +3878,17 @@ def _dependency_artifact_files_context(
     *, coverage: _DependencyArtifactCoverage | None = None,
     full_prompt_files: set[Path] | None = None,
     withhold: Callable[[str], bool] | None = None,
+    draft_tasks: list[ImplementTaskRef] | None = None,
+    test_reference_offsets: dict[Path | tuple[int, int], int] | None = None,
 ) -> str | None:
     """On-disk content of the files this task's producers wrote — the binding
     import contract (PART 2).
 
     ``withhold`` (a test re-derivation) names the producer files it selects by
     path only — no content and no signature.
+
+    For test drafts, keep the approved assignments and the positions of
+    rendered files so the caller can add context without reloading the plan.
 
     THREE UNIONED producer sources, rendered under a TWO-TIER budget (Fable5 S3
     Root B ruling adds the observed-import source + the distance-1 signature floor
@@ -3765,6 +3921,7 @@ def _dependency_artifact_files_context(
 
     selected = _select_dependency_artifact_outputs(
         project_root, config, dependency_documents, spec, match_outputs=coverage is not None,
+        draft_tasks=draft_tasks,
     )
     tier2 = selected.tier2
 
@@ -3794,6 +3951,15 @@ def _dependency_artifact_files_context(
     tier1_sections, tier1_used = _render_tier1_dependency_artifacts(
         project_root, tier1_files, limit, incomplete=incomplete_tier1,
     )
+    # Record label positions in the unmodified context, including path-only
+    # entries. Neither the artifact budget nor the file blocks include labels.
+    if draft_tasks and test_reference_offsets is not None:
+        offset = sum(len(section) + 2 for section in withheld_sections)
+        for (path, _), section in zip(tier1_files, tier1_sections):
+            target = _test_reference_path(project_root, path)
+            if target is not None:
+                test_reference_offsets.setdefault(_test_reference_id(target), offset)
+            offset += len(section) + 2  # Joined by a blank line below.
     tier1_sections = [*withheld_sections, *tier1_sections]
     if expanded_paths:
         tier2 = [path for path in tier2 if project_root / path not in expanded_paths]
@@ -4030,6 +4196,19 @@ def _test_writing_guidance(
     return guidance
 
 
+def _apply_prompt_edits(prompt: str, edits: list[tuple[int, int, str]], prefix_length: int = 0) -> str:
+    """Apply the builder's insertions and disk instructions without searching quoted text."""
+    if not edits:
+        return prompt
+    parts = []
+    cursor = 0
+    for start, end, text in sorted(edits, key=lambda edit: edit[:2]):
+        parts.extend((prompt[cursor:prefix_length + start], text))
+        cursor = prefix_length + end
+    parts.append(prompt[cursor:])
+    return "".join(parts)
+
+
 def _build_implementation_prompt(
     *,
     config: dict[str, Any],
@@ -4050,6 +4229,7 @@ def _build_implementation_prompt(
     existing_output_coverage: _ExistingOutputCoverage | None = None,
     dependency_coverage: _DependencyArtifactCoverage | None = None,
     disk_edits: list[tuple[int, int, str]] | None = None,
+    draft_edits: list[tuple[int, int, str]] | None = None,
     disk_feedback: str | None = None,
     rederivation: _RederivationScope | None = None,
 ) -> str:
@@ -4118,6 +4298,14 @@ def _build_implementation_prompt(
             disk_edits.append((start, start + len(text) + 1, disk_text + "\n" if disk_text else ""))
         lines.append(text)
 
+    # Offsets in the original prompt, shared with delivery-format edits. Direct
+    # callers want the model prompt; generation defers insertion until routing.
+    additions = [] if draft_edits is None else draft_edits
+
+    def add_draft_guidance(*text: str, offset: int = 0) -> None:
+        start = sum(len(line) + 1 for line in lines) + offset
+        additions.append((start, start, "\n".join(text) + "\n"))
+
     has_task = bool(spec.task_title or spec.task_description)
     if has_task:
         # A design document commonly backs SEVERAL separate derived tasks (its
@@ -4166,6 +4354,9 @@ def _build_implementation_prompt(
     # Node IDs alone do not specify files. The output path can be the only
     # place to implement the declared symbol.
     assigned_paths = assigned and not test_feedback and any(":" not in out for out in declared_deliverables)
+    draft = assigned_paths and feedback is None
+    draft_tasks: list[ImplementTaskRef] | None = None
+    reference_start = 0
     extra_output_files = assigned_paths and any(
         path not in declared_deliverables and _declared_output_is_file_path(path) for path in spec.output_paths
     )
@@ -4222,6 +4413,11 @@ def _build_implementation_prompt(
                 "and add no undeclared files. "
                 "Honor declarations of files, directories and patterns as given."
             )
+        # Keep references beside the assignment, using the approved plan read
+        # later for dependency artifacts. Configured targets take precedence.
+        if draft and assigned_kinds == {_KIND_TEST} and not _configured_output_path_groups(config):
+            draft_tasks = []
+            reference_start = sum(len(line) + 1 for line in lines)
     lines.extend(
         [
             "",
@@ -4235,6 +4431,14 @@ def _build_implementation_prompt(
             "- For UI files or user-facing strings, write production user copy only; never surface design rationale, test/demo/sample labels, implementation assumptions, TODOs, internal process, or environment notes as visible text.",
         ]
     )
+    if draft and _KIND_SOURCE in assigned_kinds:
+        add_draft_guidance(
+            "- Within your scope, align sender and receiver policies and defaults so required information "
+            "reaches its verifier without weakening validation, authentication or confidentiality.",
+            "- If an early return could lose the result, finish receiving or safely dispose of ordinary finite "
+            "input within deadlines and safety limits. Preserve early rejection of invalid or oversized input, "
+            "streaming, intentional cancellation and handoff.",
+        )
     if _KIND_SOURCE in assigned_kinds and e2e_modality == "browser":
         lines.append(
             "- When a browser client handles a finite, non-streaming response itself, read any body to completion "
@@ -4448,6 +4652,21 @@ def _build_implementation_prompt(
         lines.extend(_test_writing_guidance(None).splitlines())
 
     if _KIND_TEST in assigned_kinds:
+        if draft:
+            add_draft_guidance(
+                "- Share reading logic only within this assignment when tests need the same observation. "
+                "Return actual values and their associations so callers assert directly against expectations "
+                "derived independently from the design.",
+                "- Keep each subject's channel, nested items, field boundaries, links and counts distinct. "
+                "Search relative to the selected item without reselecting its parent, joining adjacent values "
+                "or substituting another item's data unless the design requires it.",
+                "- Fail on missing or ambiguous required matches and forbidden duplicates. Preserve exact "
+                "comparisons where specified.",
+                "- The restriction on full scans applies only to checks on specific fields or items. "
+                "For whole-output constraints, including prohibitions, check the entire output as designed.",
+                "- Verify the actual target state within the original deadline and keep explicit failures. "
+                "Never base the number of actions solely on an item count or other proxy.",
+            )
         lines.append(
             "- Set up observation before triggering measured work, including in new execution contexts as they "
             "start. Verify readiness before waiting for the same operation's actual completion. "
@@ -4465,6 +4684,14 @@ def _build_implementation_prompt(
                 "cancellation and handoff as designed, without failing on an expected interruption. "
                 "Keep status and body assertions and the specified measurement boundaries without substituting "
                 "another request or reading on the application's behalf."
+            )
+        if draft:
+            add_draft_guidance(
+                "- Let helpers and callers select setup per case for permissions, side effects, history, "
+                "contention, load and subsequent observations. Satisfy all other preconditions when proving a rejection.",
+                "- Compute each reusable immutable input once on demand per run only if supplying it independently "
+                "preserves the evidence. When unsure, prepare separately. Keep required uniqueness, "
+                "authentication and the measured path per case.",
             )
         lines.extend([
             "- You may reuse only invariant parts of expensive setup when the design permits and cases stay isolated. "
@@ -4628,15 +4855,49 @@ def _build_implementation_prompt(
             )
         lines.append(existing_files_context)
 
+    test_reference_offsets: dict[Path | tuple[int, int], int] = {}
     dependency_artifact_context = (
         _dependency_artifact_files_context(
             project_root, config, dependency_documents, spec, coverage=dependency_coverage,
             full_prompt_files=full_prompt_files,
+            draft_tasks=draft_tasks,
+            test_reference_offsets=test_reference_offsets,
             **({"withhold": withhold} if withhold is not None else {}),
         )
         if project_root is not None
         else None
     )
+    reference_offsets = []
+    if draft_tasks and project_root is not None:
+        consumers, producers = _direct_test_references(project_root, spec, config, draft_tasks, design_context)
+        # A resolved file absent from the direct artifact blocks may already
+        # appear in steps or output context. Only name genuinely missing files.
+        missing = []
+        for identity, path in producers.items():
+            if identity in test_reference_offsets:
+                reference_offsets.append(test_reference_offsets[identity])
+            elif isinstance(identity, Path):
+                missing.append(path)
+        references = []
+        if reference_offsets or missing:
+            references.append(
+                "- Verify calls against the actual test dependencies or their signatures. If only names or "
+                "paths are shown, consult the files where accessible and never guess a call."
+            )
+        if consumers:
+            references.extend([
+                "",
+                "Test tasks that directly depend on this task (titles for context only, outside your scope):",
+                *(f"- {json.dumps(title, ensure_ascii=False)}" for title in consumers),
+            ])
+        if references:
+            additions.append((reference_start, reference_start, "\n".join(references) + "\n"))
+        for path in sorted(missing):
+            add_draft_guidance(
+                "",
+                "Direct test dependency (read-only declaration, no artifact shown): "
+                f"{json.dumps(path, ensure_ascii=False)}",
+            )
     if dependency_artifact_context:
         lines.extend(
             [
@@ -4646,9 +4907,11 @@ def _build_implementation_prompt(
                 "- These dependency files already exist. WHEN YOU IMPORT FROM THEM, bind to their exported symbols, signatures, and module paths VERBATIM — do not re-declare, rename, or invent members not present in them.",
                 "- Identifier spellings bind to these producer files; BEHAVIORAL requirements bind to the design documents. If the design demands a distinction these files do not express, follow the DESIGN and let the mismatch surface — do not silently conform to a wrong artifact.",
                 "",
-                dependency_artifact_context,
             ]
         )
+        for offset in reference_offsets:
+            add_draft_guidance("Direct test dependency (read-only reference)", offset=offset)
+        lines.append(dependency_artifact_context)
 
     lines.extend(["", "Dependency documents:"])
     for document in dependency_documents:
@@ -4722,7 +4985,8 @@ def _build_implementation_prompt(
             add_output_instruction(feedback.rstrip(), disk_feedback.rstrip())
         lines.extend(["--- END REVIEW FEEDBACK ---", ""])
 
-    return "\n".join(lines).rstrip() + "\n"
+    prompt = "\n".join(lines).rstrip() + "\n"
+    return _apply_prompt_edits(prompt, additions) if draft_edits is None else prompt
 
 
 def _spec_targets_tests(spec: ImplementSpec, config: dict[str, Any]) -> bool:
