@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import re
+from functools import cache
 from importlib.util import find_spec
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator
 
 from codd.parsing._shared import (
+    JS_TS_SOURCE_EXTENSIONS,
     PrismaSchemaInfo,
     RegexExtractor,
     SqlSchemaInfo,
@@ -15,6 +18,7 @@ from codd.parsing._shared import (
     _normalize_ws,
     _route_from_decorator,
     _split_csv,
+    js_ts_source_candidate_paths,
 )
 from codd.parsing.python_ast import _python_stdlib, _record_python_import
 
@@ -86,6 +90,87 @@ class TreeSitterExtractor:
         except Exception:
             return self._fallback.extract_symbols(content, file_path)
         return self._fallback.extract_symbols(content, file_path)
+
+    def extract_call_declarations(
+        self, content: str, path: Path, resolve_origin: Callable[[Iterable[Path]], Path | None], roots: set[Path],
+    ) -> tuple[dict[tuple[str, str], str | None], dict[str, tuple[Path, str]]]:
+        """Named function exports and explicit, relative named re-exports only."""
+        from codd.parsing.regex_strategies import language_extensions
+
+        # The registry identifies the parser's family. The shared resolver also
+        # covers module variants beyond the registered scanning extensions.
+        if (
+            path.suffix not in JS_TS_SOURCE_EXTENSIONS
+            or language_extensions(self.language).isdisjoint(JS_TS_SOURCE_EXTENSIONS)
+        ):
+            return {}, {}
+        tree = self._parse(content)
+        if tree.has_error:
+            return {}, {}
+        data = content.encode()
+
+        @cache
+        def origin(source: str) -> Path | None:
+            if not source.startswith(("./", "../")) or "\\" in source:
+                return None
+            base = Path(os.path.normpath(path.parent / source))
+            if not any(base.is_relative_to(root) for root in roots):
+                return None
+            candidates = js_ts_source_candidate_paths(source, path, JS_TS_SOURCE_EXTENSIONS)
+            # The shared resolver follows links. A redirected specifier
+            # cannot justify displaying a different file's declaration.
+            target = resolve_origin(candidates) if candidates[0] == base else None
+            # The first candidate is verbatim, even for an unrelated file
+            # type. It can veto a match, but cannot supply a JS/TS export.
+            return target if target is not None and target.suffix in JS_TS_SOURCE_EXTENSIONS else None
+
+        calls = {}
+        forwarded = {}
+        seen = set()
+        for statement in tree.named_children:
+            if statement.type != "export_statement" or any(c.type in {"type", "default"} for c in statement.children):
+                continue
+            declaration = statement.child_by_field_name("declaration")
+            if declaration is not None:
+                name = _field_text(data, declaration, "name")
+                if name in seen:
+                    return {}, {}
+                if name:
+                    seen.add(name)
+                body = declaration.child_by_field_name("body")
+                if name and declaration.type == "function_declaration" and body is not None:
+                    if any(
+                        _header_includes_work(node)
+                        for child in declaration.named_children if child.start_byte < body.start_byte
+                        for node in _iter_named_nodes(child)
+                    ):
+                        calls["", name] = None
+                        continue
+                    calls["", name] = data[declaration.start_byte:body.start_byte].decode().strip()
+                continue
+
+            source = _field_text(data, statement, "source")[1:-1]
+            for clause in statement.named_children:
+                if clause.type != "export_clause":
+                    continue
+                for item in clause.named_children:
+                    if item.type != "export_specifier" or any(c.type == "type" for c in item.children):
+                        continue
+                    original = _field_text(data, item, "name")
+                    public = _field_text(data, item, "alias") or original
+                    if public in seen:
+                        return {}, {}
+                    seen.add(public)
+                    if not (original.isidentifier() and public.isidentifier()):
+                        continue
+                    target = origin(source)
+                    if target is not None:
+                        forwarded[public] = target, original
+        if calls:
+            for name in _module_assignment_targets(tree, data):
+                if ("", name) in calls:
+                    calls["", name] = None
+        return calls, forwarded
 
     def extract_imports(
         self,
@@ -207,6 +292,95 @@ def _iter_named_nodes(node: Any):
     for child in getattr(node, "named_children", []):
         yield from _iter_named_nodes(child)
 
+
+def _header_includes_work(node: Any) -> bool:
+    """Keep qualified names and signed numbers, omit embedded computations."""
+    if node.type == "unary_expression":
+        return node.children[0].type not in {"+", "-"} or node.child_by_field_name("argument").type != "number"
+    if node.type.endswith("_expression"):
+        return node.type not in {"member_expression", "parenthesized_expression"}
+    return node.type in {
+        "comment", "arrow_function", "statement_block", "class_body", "template_substitution",
+        "computed_property_name", "spread_element",
+    }
+
+
+def _binding_names(node: Any, data: bytes) -> Iterator[str]:
+    """Follow only binding positions, excluding keys, default values and property mutations."""
+    if node is None:
+        return
+    if node.type in {"identifier", "shorthand_property_identifier_pattern"}:
+        yield _node_text(data, node)
+    elif node.type in {"assignment_pattern", "object_assignment_pattern"}:
+        yield from _binding_names(node.child_by_field_name("left"), data)
+    elif node.type == "pair_pattern":
+        yield from _binding_names(node.child_by_field_name("value"), data)
+    elif node.type in {"required_parameter", "optional_parameter"}:
+        yield from _binding_names(node.child_by_field_name("pattern"), data)
+    elif node.type in {
+        "object_pattern", "array_pattern", "rest_pattern", "formal_parameters",
+        "parenthesized_expression", "as_expression", "non_null_expression", "type_assertion",
+    }:
+        for child in node.named_children:
+            yield from _binding_names(child, data)
+
+
+def _module_assignment_targets(tree: Any, data: bytes) -> Iterator[str]:
+    """A closure can write an export. Only a binding in its enclosing scopes shields it."""
+    functions = {
+        "function_declaration", "function_expression", "generator_function_declaration",
+        "generator_function", "arrow_function", "method_definition",
+    }
+    locals_by_scope: dict[Any, set[str]] = {}
+    writes = []
+
+    def bind(scope: Any, pattern: Any, *, function_scoped: bool = False) -> None:
+        if function_scoped:
+            while scope != tree and scope.type not in functions:
+                scope = scope.parent
+            if scope != tree:
+                scope = scope.child_by_field_name("body")
+        if scope == tree:
+            writes.append(pattern)
+        else:
+            locals_by_scope.setdefault(scope, set()).update(_binding_names(pattern, data))
+
+    for node in _iter_named_nodes(tree):
+        if node.type in {"assignment_expression", "augmented_assignment_expression"}:
+            writes.append(node.child_by_field_name("left"))
+        elif node.type == "update_expression":
+            writes.append(node.child_by_field_name("argument"))
+        elif node.type == "for_in_statement":  # both for-in and for-of
+            target = node.child_by_field_name("left")
+            kind = node.child_by_field_name("kind")
+            if kind is None:
+                writes.append(target)
+            else:
+                bind(node, target, function_scoped=kind.type == "var")
+        elif node.type == "variable_declarator":
+            declaration = node.parent
+            bind(declaration.parent, node.child_by_field_name("name"),
+                 function_scoped=declaration.type == "variable_declaration")
+        elif node.type in functions:
+            bind(node, node.child_by_field_name("parameters") or node.child_by_field_name("parameter"))
+            if node.type in {"function_expression", "generator_function"}:
+                bind(node, node.child_by_field_name("name"))
+            elif node.type.endswith("_declaration") and node.parent.type == "statement_block":
+                bind(node.parent, node.child_by_field_name("name"))
+        elif node.type == "catch_clause":
+            bind(node, node.child_by_field_name("parameter"))
+
+    for target in writes:
+        for name in _binding_names(target, data):
+            scope = target.parent
+            while scope != tree:
+                if name in locals_by_scope.get(scope, ()):
+                    break
+                scope = scope.parent
+            else:
+                yield name
+
+
 def _strip_wrapping(text: str, opening: str, closing: str) -> str:
     stripped = text.strip()
     if stripped.startswith(opening) and stripped.endswith(closing):
@@ -265,11 +439,6 @@ def _unwrap_value_node(node: Any) -> Any:
     return node
 
 def _resolve_js_import(import_path: str, file_path: Path, src_dir: Path, language: str) -> Path | None:
-    from codd.parsing._shared import (
-        JS_TS_SOURCE_EXTENSIONS,
-        js_ts_source_candidate_paths,
-    )
-
     for candidate in js_ts_source_candidate_paths(
         import_path, file_path, JS_TS_SOURCE_EXTENSIONS
     ):

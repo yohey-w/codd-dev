@@ -42,6 +42,13 @@ material implementation task is implied but not explicit, state that inference
 in the description. Do not add recommendations from an assumed technology
 stack.
 
+Implementation and test tasks must not edit upstream designs, harness-owned
+configuration or verification commands, or require those edits for completion.
+Have one implementation task declare and fill each used launch placeholder.
+Preserve its callable name and signature for registration by the harness and
+propagate the result. Exercise each required public invocation and automatic
+trigger as specified, without substitutes or changes to live schedules.
+
 Derive only what this run can produce by writing and executing its own
 outputs. A verdict that only a person can give — a review, an observation made
 by looking at, listening to, or using the product, an approval — is not such an

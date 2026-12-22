@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from pathlib import Path
 
@@ -69,6 +69,152 @@ def _venv_bin_dir(venv_dir: Path) -> Path:
 
 def _venv_interpreter(venv_dir: Path) -> Path:
     return _venv_bin_dir(venv_dir) / ("python.exe" if os.name == "nt" else "python")
+
+
+_PYTHON_LAUNCHER = re.compile(r"(?:pythonw?(?:\d+(?:\.\d+)*t?)?|py)(?:\.exe)?", re.I)
+_DYNAMIC_LAUNCH = re.compile(r"[$`*?\[]")
+
+
+def _python_target(args: Iterator[str]) -> tuple[str | None, str | None]:
+    """Return the -m module or the script operand, excluding application arguments."""
+    for arg in args:
+        if arg.startswith("-m"):
+            return arg[2:] or next(args, ""), None
+        if arg.startswith("-c") or arg == "-":
+            break
+        if arg == "--":
+            return None, next(args, None)
+        if not arg.startswith("-"):
+            return None, arg
+        if arg in {"-W", "-X"}:
+            next(args, None)
+    return None, None
+
+
+def matches_module_launch(invocation: str, package: str) -> bool:
+    """An explicit module launch must still target the scaffold's __main__."""
+    if "-m" not in invocation:
+        return True
+    args = shlex.shlex(invocation, posix=True)
+    args.whitespace_split = True
+    if not _PYTHON_LAUNCHER.fullmatch(Path(next(args, "")).name):
+        return True
+    module, _ = _python_target(args)
+    return module is None or module in {package, f"{package}.__main__"}
+
+
+def _launch_uses_script(argv: list[str], key: str, on_path: bool) -> bool:
+    """Look only at launch positions. A wrapper can change cwd before a relative launch."""
+    wrapper = False
+    args = iter(argv)
+    for word in args:
+        if wrapper and word.startswith("-"):
+            if word in {"-C", "--chdir", "-u", "--unset", "-a", "--argv0"}:
+                next(args, None)
+            elif word in {"-S", "--split-string"}:
+                return _launch_uses_script([*shlex.split(next(args, "")), *args], key, on_path)
+            elif word == "--":
+                wrapper = False
+            continue
+        if re.match(r"[A-Za-z_][A-Za-z_0-9]*=", word):
+            on_path |= word.startswith("PATH=")
+            continue
+        if _DYNAMIC_LAUNCH.search(word):
+            return True  # The executable is not fixed. Never expand it here.
+        basename = Path(word).name
+        executable = basename.casefold()
+        if executable == key and (on_path or word != basename):
+            return True
+        if executable in {"command", "exec", "env", "time", "!"}:
+            wrapper = True
+            continue
+        if _PYTHON_LAUNCHER.fullmatch(executable):
+            _, script = _python_target(args)
+            return bool(script and (_DYNAMIC_LAUNCH.search(script) or Path(script).name.casefold() == key))
+        if executable in {"sh", "bash", "dash", "zsh"}:
+            for option in args:
+                if not option.startswith("-"):
+                    break
+                if "c" in option:
+                    return _command_uses_script(next(args, ""), key, on_path=on_path)
+        break
+    return False
+
+
+def _command_uses_script(command: str, key: str, *, on_path: bool = True) -> bool:
+    """Inspect the shell's command list without running it or expanding values."""
+    from codd.repair.verify_runner import _shell_word_end
+
+    command = command.replace("\\\n", "")
+    argv = []
+    i = 0
+    while i < len(command):
+        if command[i] in ";&|()\n":
+            if _launch_uses_script(argv, key, on_path):
+                return True
+            # A shell prefix can change the search path for the next launch.
+            if argv and (argv[0] in {".", "source"} or any(w.startswith("PATH=") for w in argv)):
+                on_path = True
+            argv = []
+            i += 1
+            continue
+        end = _shell_word_end(command, i)
+        if end == i:  # whitespace or a redirection adjacent to a word
+            i += 1
+            continue
+        raw = command[i:end]
+        # A substitution can itself run a command. Variables in ordinary
+        # arguments and environment values do not select an executable.
+        if ("$(" in raw or "`" in raw) and not re.fullmatch(r"(?:[\w.-]+=)?'[^']*'", raw):
+            return True
+        argv.extend(shlex.split(raw))
+        i = end
+    return _launch_uses_script(argv, key, on_path)
+
+
+def available_script_name(project_root: Path, profile: LayoutProfile, config: dict, name: str) -> bool:
+    """Keep a new console script from shadowing the interpreter, installer or test commands."""
+    from codd.path_safety import resolve_project_path
+    from codd.repair.verify_runner import _resolve_typecheck_command
+    from codd.test_detection import _explicit_test_command
+
+    if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?", name):
+        return False
+    key = name.casefold()
+    stem = key.split(".", 1)[0]
+    if (stem in {profile.runner.casefold(), "py", "activate", "deactivate"}
+            or re.fullmatch(r"(?:pythonw?|pip)[0-9]*t?", stem) or shutil.which(name)):
+        return False
+    for section in ("verify", "fix"):
+        settings = config.get(section) or {}
+        if not isinstance(settings, Mapping):
+            return False
+        if any(not isinstance(settings.get(field) or "", str) for field in ("test_command", "typecheck_command")):
+            return False
+    commands = (_explicit_test_command(config), _resolve_typecheck_command(config))
+    if any(command and _command_uses_script(command, key) for command in commands):
+        return False
+    scripts = resolve_project_path(project_root, _venv_bin_dir(Path(".venv")))
+    if scripts is None:
+        return False
+    # Unlike VerifyRunner, the implementation loop and E2E inherit PATH.
+    # The former runs split argv even when verify.typecheck_command overrides
+    # its command in the normal verifier. E2E runs the selected shell commands.
+    on_path = any(Path(os.path.abspath(project_root / path)) == scripts for path in os.get_exec_path())
+    typecheck = config.get("typecheck")
+    if isinstance(typecheck, Mapping) and typecheck.get("enabled") and (post := typecheck.get("command")):
+        if not isinstance(post, str) or _launch_uses_script(shlex.split(post), key, on_path):
+            return False
+    verify = config.get("verify") or {}
+    ci = verify.get("e2e_ci_command") or verify.get("e2e_command")
+    deploy = verify.get("e2e_deploy_command")
+    if ci or deploy:
+        for command in (verify.get("e2e_setup_command"), ci, deploy):
+            if command and (not isinstance(command, str) or _command_uses_script(command, key, on_path=on_path)):
+                return False
+    return not scripts.is_dir() or all(
+        path.name.casefold() not in {key, key + ".exe"} for path in scripts.iterdir()
+    )
 
 
 def _pip_install_argv(interpreter: Path, *args: str) -> list[str]:
@@ -538,21 +684,23 @@ def _build_python_env(
     cached_digest = ""
     state_path = state_root / _ENV_PROVISION_STATE_RELPATH
     dynamic = metadata.get("dynamic")
-    declares_dependencies = bool(metadata.get("dependencies")) or (
-        isinstance(dynamic, list) and "dependencies" in dynamic
+    # Editable installs expose source edits immediately, but changing console
+    # scripts requires a fresh install even for a dependency-free package.
+    requires_install = bool(metadata.get("dependencies") or metadata.get("scripts")) or (
+        isinstance(dynamic, list) and ("dependencies" in dynamic or "scripts" in dynamic)
     )
-    if imports or declares_dependencies:
+    if imports or requires_install:
         digest = hashlib.sha256(manifest.encode("utf-8")).hexdigest()
-        try:
-            state = json.loads(state_path.read_text(encoding="utf-8"))
-            cached_digest = state.get("manifest_digest", "") if isinstance(state, dict) else ""
-        except (OSError, ValueError):
-            pass
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        cached_digest = state.get("manifest_digest", "") if isinstance(state, dict) else ""
+    except (OSError, ValueError):
+        pass
 
     current_manifest = cached_digest == digest
     # Reuse older venvs for projects with only first-party imports without
     # accepting external dependencies from unverifiable installed metadata.
-    legacy_env = not cached_digest and not declares_dependencies
+    legacy_env = not cached_digest and not requires_install
     if interpreter.exists() and (current_manifest or legacy_env) and _probe_python_env(
         interpreter, profile, distribution, source_root, imports, trust_declarations=current_manifest,
     ).ok:

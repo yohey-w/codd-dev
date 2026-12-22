@@ -2636,6 +2636,20 @@ def resolve_layout_profile(
     return profile
 
 
+def resolve_configured_layout(config: dict[str, Any], project_root: Path | None) -> LayoutProfile | None:
+    """Resolve the layout shown to designers, before any implementation-stage overrides."""
+    project = config.get("project") if isinstance(config.get("project"), dict) else {}
+    scan = config.get("scan") if isinstance(config.get("scan"), dict) else {}
+    return resolve_layout_profile(
+        language=project.get("language"),
+        project_name=project.get("name"),
+        source_dirs=scan.get("source_dirs"),
+        test_dirs=scan.get("test_dirs"),
+        config=config,
+        project_root=project_root,
+    )
+
+
 def harness_owned_output_paths(
     config: Any = None,
     *,
@@ -2972,6 +2986,52 @@ def _scaffold_generic_template(
     )
 
 
+def render_console_entry_guidance(language: str | None) -> str:
+    """Explain the installed target only for a scaffold with a known entry function."""
+    if _legacy_realizer_id(language, "scaffolder") != _SCAFFOLDER_PY_SRC_PACKAGE:
+        return ""
+    return (
+        "In a new manifest the harness can register one unambiguous public command. For that command, "
+        "require the implementation to expose an importable zero-argument `main()` returning the exit status "
+        "in the listed launch placeholder. Importing it must not start the program. Route any required "
+        "module launch through the same function."
+    )
+
+
+def _python_console_script(project_root: Path, profile: LayoutProfile, entry: str) -> str:
+    """Bind a single explicit public name to the callable in our own new placeholder."""
+    import keyword
+
+    from codd.generator import declared_public_command
+    from codd.languages.adapters.env_python import available_script_name, matches_module_launch
+
+    if (profile.install_mode != "editable" or not profile.package_name.isidentifier()
+            or keyword.iskeyword(profile.package_name)):
+        return ""
+    surfaces = [s for s in profile.optional_surfaces if s.id == RUNNABLE_ENTRYPOINT_SURFACE_ID]
+    if (len(surfaces) != 1 or surfaces[0].paths != (entry,)
+            or entry not in profile.optional_surface_placeholder_paths()):
+        return ""
+    if any((project_root / file).exists() for file in (_PYPROJECT_FILENAME, "setup.cfg", "setup.py")):
+        return ""
+    try:
+        config = load_project_config(project_root)
+        designed = resolve_configured_layout(config, project_root)
+        if (designed is None or designed.package_name != profile.package_name
+                or entry not in designed.optional_surface_placeholder_paths()):
+            return ""
+        name = declared_public_command(
+            project_root, config, matches_invocation=lambda call: matches_module_launch(call, profile.package_name),
+        )
+        if not name or not available_script_name(project_root, profile, config, name):
+            return ""
+    except (OSError, ValueError, RuntimeError, TypeError, yaml.YAMLError):
+        # Ambiguous or unreadable design/configuration: keep the normal module
+        # launch path. Verification still has to exercise the requested command.
+        return ""
+    return f'[project.scripts]\n"{name}" = "{profile.package_name}.__main__:main"\n\n'
+
+
 def _scaffold_python(project_root: Path, profile: LayoutProfile) -> ScaffoldResult:
     created: list[str] = []
     skipped: list[str] = []
@@ -2986,14 +3046,20 @@ def _scaffold_python(project_root: Path, profile: LayoutProfile) -> ScaffoldResu
         created.append(rel)
 
     package_dir = profile.package_root
+    entry = f"{package_dir}/__main__.py"
+    console_script = ""
     # __init__ makes <source_root>/<package_name> an importable package; __main__
     # gives ``python -m <package_name>`` an entry point. Both package-relative.
     if profile.requires_package_init:
+        # Resolve before creating __init__: otherwise package discovery would
+        # mistake the new directory for evidence of the original design layout.
+        if not (project_root / entry).exists():
+            console_script = _python_console_script(project_root, profile, entry)
         _ensure_file(f"{package_dir}/__init__.py", _SCAFFOLD_INIT_DOC)
         _excluded = {p for rel in profile.excluded_surface_paths() if (p := _norm_rel(rel))}
-        if _norm_rel(f"{package_dir}/__main__.py") not in _excluded:
+        if _norm_rel(entry) not in _excluded:
             _ensure_file(
-                f"{package_dir}/__main__.py",
+                entry,
                 (
                     '"""Console entry point (scaffolded by codd greenfield)."""\n\n'
                     "def main() -> int:\n"
@@ -3008,6 +3074,7 @@ def _scaffold_python(project_root: Path, profile: LayoutProfile) -> ScaffoldResu
     runner_result = _ensure_python_test_runner(
         project_root,
         profile=profile,
+        console_script=console_script if entry in created else "",
     )
     if runner_result.action in ("created", "augmented") and runner_result.path is not None:
         created.append(_PYPROJECT_FILENAME)
@@ -3545,6 +3612,7 @@ def _ensure_python_test_runner(
     project_root: Path,
     *,
     profile: LayoutProfile,
+    console_script: str = "",
 ) -> EnsureTestRunnerResult:
     """Ensure a RUNNABLE pyproject: harness-owned PACKAGING + a pytest section.
 
@@ -3621,7 +3689,7 @@ def _ensure_python_test_runner(
         )
 
     pyproject.write_text(
-        _python_packaging_metadata(profile, backend=_BACKEND_SETUPTOOLS) + "\n" + section,
+        _python_packaging_metadata(profile, backend=_BACKEND_SETUPTOOLS) + "\n" + console_script + section,
         encoding="utf-8",
     )
     return EnsureTestRunnerResult(
