@@ -29,6 +29,7 @@ from codd.config import load_project_config
 from codd.design_consistency import (
     BEHAVIOR_ANCHOR_ID,
     BehaviorCase,
+    BehaviorContract,
     BehaviorReference,
     CONTRACT_GUIDANCE,
     DesignConsistencyError,
@@ -36,6 +37,7 @@ from codd.design_consistency import (
     _body_lines,
     _contract_blocks,
     _depends_on,
+    _planned_spec_owners,
     StrictDesignLoader,
     behavior_anchor_ids,
     behavior_prose_lines,
@@ -66,13 +68,14 @@ from codd.project_types import (
     can_provision_test_packages,
     effective_e2e_modality,
     load_capabilities,
-    resolve_layout_profile,
+    render_console_entry_guidance,
+    resolve_configured_layout,
     resolve_project_type,
     validate_declared_test_environment,
 )
 from codd.requirement_appendix import protect_requirement_appendix, with_requirement_appendix
 from codd.requirement_reconciliation import discover_requirement_docs, requirement_reconciliation_settings
-from codd.requirements_meta import normalize_operation_flow, ui_pattern_choices
+from codd.requirements_meta import normalize_operation_flow, operation_flow_operations, ui_pattern_choices
 from codd.test_environment import (
     EnvironmentDocumentRole,
     MissingTestEnvironment,
@@ -287,16 +290,7 @@ def _resolve_generation_capabilities(
     # e2e-modality prompt branch (test-strategy meta-prompt, test-code prompt, and the
     # implement prompt) without touching them.
     try:
-        project = config.get("project") if isinstance(config.get("project"), dict) else {}
-        scan = config.get("scan") if isinstance(config.get("scan"), dict) else {}
-        profile = resolve_layout_profile(
-            language=project.get("language") if isinstance(project, dict) else None,
-            project_name=project.get("name") if isinstance(project, dict) else None,
-            source_dirs=scan.get("source_dirs") if isinstance(scan, dict) else None,
-            test_dirs=scan.get("test_dirs") if isinstance(scan, dict) else None,
-            config=config,
-            project_root=project_root,
-        )
+        profile = resolve_configured_layout(config, project_root)
         effective = effective_e2e_modality(capabilities, profile)
         if effective != capabilities.e2e_modality:
             capabilities = replace(capabilities, e2e_modality=effective)
@@ -347,21 +341,10 @@ def _resolve_layout_placement_contract(
     if project_root is None or not isinstance(config, dict):
         return ""
     try:
-        from codd.project_types import (
-            render_layout_placement_contract,
-            resolve_layout_profile,
-        )
+        from codd.project_types import render_layout_placement_contract
 
         project = config.get("project") if isinstance(config.get("project"), dict) else {}
-        scan = config.get("scan") if isinstance(config.get("scan"), dict) else {}
-        profile = resolve_layout_profile(
-            language=project.get("language") if isinstance(project, dict) else None,
-            project_name=project.get("name") if isinstance(project, dict) else None,
-            source_dirs=scan.get("source_dirs") if isinstance(scan, dict) else None,
-            test_dirs=scan.get("test_dirs") if isinstance(scan, dict) else None,
-            config=config,
-            project_root=project_root,
-        )
+        profile = resolve_configured_layout(config, project_root)
         placement = render_layout_placement_contract(profile)
         # NAMESPACE- and MODULE-SPECIFIER-coherence contracts (both profile-
         # declared) ride the same pre-rendered string: the design docs are where
@@ -642,6 +625,14 @@ def _build_test_doc_block(
         is_canonical = is_canonical_vb_doc(node_id=node_id, output_path=output_path)
     head = _TEST_DOC_CANONICAL_VB_HEAD if is_canonical else _TEST_DOC_REFERENCE_VB_HEAD
     lines = _within_requirements_vb_head(head) if is_canonical and within_requirements else list(head)
+    if is_canonical and within_requirements:
+        lines.append(
+            "- Exercise each required public invocation by its specified name from this installation. "
+            "Observe real startup, processing, "
+            "outputs and any required load and elapsed time. For automatic execution, observe the actual trigger "
+            "and its effects together. Use an isolated local trigger only where the choice is open. Never substitute "
+            "a manual call or simulation, change live schedules or count unavailable evidence as a pass."
+        )
 
     harness = resolve_e2e_harness(
         project_language=project_language, capabilities=capabilities
@@ -972,6 +963,18 @@ _RECONCILIATION_GUIDANCE = (
 )
 
 
+_OWNED_OPERATION_GUIDANCE = (
+    "Where you own how to perform an upstream operation, give its minimum executable form once, including "
+    "direct invocation, input or selection, authorization and denial, transitions and outputs as applicable. "
+    "Decide details left to this owner without adding requirements. Respect explicit constraints and deliberate "
+    "omissions. Cite other owners. "
+    "Never invent upstream support or defer essential design choices to implementation or tests. "
+    "Keep specified environments, external triggers, inputs, load and timing. Where setup is open, choose what "
+    "this run can prepare in isolation for real execution, including required automatic triggers. A schedule or "
+    "procedure alone does not imply an existing deployment, credentials, resident service or specific tool."
+)
+
+
 def _verification_guidance(omit_verification_conditions: bool, doc_type: str) -> str:
     if not omit_verification_conditions:
         return _VERIFICATION_CONDITION_GUIDANCE
@@ -1170,6 +1173,8 @@ class _DesignRewrite:
             context += f"\n\nRequirement documents:\n{requirements}"
         context = with_requirement_appendix(context, project_root)
         verification = _verification_guidance(omit_verification_conditions, _infer_doc_type(artifact.output))
+        if is_behavior_owner_document(artifact.output):
+            verification += "\n" + _OWNED_OPERATION_GUIDANCE
         guidance = _RECONCILIATION_GUIDANCE + verification
         # Select each earlier-wave issue separately when it overlaps a pair.
         # Only the request for the full proposal uses the union of the scopes.
@@ -2408,6 +2413,132 @@ def _behavior_case_catalog(
     return catalog
 
 
+def _public_case_owner(project_root: Path, artifact: WaveArtifact) -> BehaviorContract | None:
+    """Read the planned owner's declaration, retaining older documents without a node id."""
+    path = resolve_project_path(project_root, artifact.output)
+    if path is None or not path.is_file():
+        return None
+    text = path.read_text(encoding="utf-8")
+    document = parse_frontmatter(text, yaml_loader=StrictDesignLoader)
+    if document.error or any(
+        "node_id" in metadata and metadata["node_id"] != artifact.node_id
+        for metadata in (document.mapping, codd_block(document.mapping) or {})
+    ):
+        return None
+    contract = validate_document_role(artifact, text, required=False, operation_flow_owner_elsewhere=True)
+    return contract if contract and not contract.operations and not contract.unresolved else None
+
+
+def _has_public_case(
+    project_root: Path, artifacts: list[WaveArtifact], owner: WaveArtifact, contract: BehaviorContract, name: str,
+) -> bool:
+    """Use an owned success, a cited dependency, or a later owner applying this flow."""
+    ordered = sorted(artifacts, key=lambda item: item.wave)
+    rank = {item.output: i for i, item in enumerate(ordered)}
+    dependencies = {item.node_id: [edge["id"] for edge in item.depends_on] for item in ordered}
+    if len(rank) != len(ordered) or len(dependencies) != len(ordered):
+        return False
+    sources = _planned_spec_owners(ordered)
+    successes: set[tuple[str, str]] = set()
+    references = [case for case in contract.cases if isinstance(case, BehaviorReference)]
+    cited = {case.spec for case in references}
+    accepted = {(case.spec, case.target_id) for case in references if case.outcome == "accept"}
+    for item in ordered:
+        if not is_behavior_owner_document(item.output):
+            continue
+        earlier = rank[item.output] < rank[owner.output]
+        if item is owner:
+            evidence = contract
+        else:
+            if earlier:
+                if not accepted or (item.behavior_owners is not None and cited.isdisjoint(item.behavior_owners)):
+                    continue
+                source, consumer = item, owner
+            else:
+                # A later specification must be assigned and depend on the
+                # flow. A forward reference cannot establish that relationship.
+                if not item.behavior_owners or not cited.isdisjoint(item.behavior_owners):
+                    continue
+                source, consumer = owner, item
+            if (not _depends_on(consumer.node_id, source.node_id, dependencies)
+                    or _depends_on(source.node_id, consumer.node_id, dependencies)):
+                continue
+            evidence = _public_case_owner(project_root, item)
+            if not evidence:
+                continue
+        # Legacy plans can omit behavior_owners. Two declarations of the
+        # same specification cannot be distinguished by a case_ref alone.
+        for spec in evidence.owns:
+            sources.setdefault(spec, set()).add(item.output)
+        for case in evidence.cases:
+            if not isinstance(case, BehaviorCase) or case.outcome != "accept" or case.key[0] != name:
+                continue
+            if earlier and (case.spec, case.case_id) not in accepted:
+                continue
+            if case.spec in evidence.owns:
+                successes.add((case.spec, item.output))
+    return any(sources[spec] == {output} for spec, output in successes)
+
+
+def _public_entry_name(flow: object) -> str | None:
+    """Use the same explicit name for the dependent specification and the scaffold."""
+    names = set()
+    for operation in operation_flow_operations(flow):
+        if "entry_point" not in operation:
+            continue
+        name, invocation = operation["entry_point"], operation.get("invocation")
+        if not isinstance(name, str) or not isinstance(invocation, str):
+            return None
+        if invocation.split(maxsplit=1)[:1] != [name] or re.search(r"[\x00\r\n;&`]|\s\||\$\(", invocation):
+            return None
+        names.add(name)
+    return names.pop() if len(names) == 1 else None
+
+
+def declared_public_command(
+    project_root: Path, config: dict[str, Any], *, matches_invocation: Callable[[str], bool] | None = None,
+) -> str | None:
+    """Read a single installed name corroborated by a public case in its owning design."""
+    if design_consistency_disabled(config) or not config.get("wave_config"):
+        return None
+    artifacts = _load_wave_artifacts(config)
+    owners = [artifact for artifact in artifacts if artifact.owns_operation_flow]
+    if len(owners) != 1 or not is_behavior_owner_document(owners[0].output):
+        return None
+    if _resolve_generation_capabilities(config, project_root).e2e_modality != "cli":
+        return None
+    owner = owners[0]
+    path = resolve_project_path(project_root, owner.output)
+    if path is None or not path.is_file():
+        return None
+    text = path.read_text(encoding="utf-8")
+    document = parse_frontmatter(text, yaml_loader=StrictDesignLoader)
+    declaration = design_operation_flow(document, strict=True)
+    if (not declaration or (codd_block(document.mapping) or {}).get("node_id") != owner.node_id
+            or document.mapping.get("node_id", owner.node_id) != owner.node_id):
+        return None
+    flow, fence = declaration
+    if not flow or not fence:
+        return None
+    # A nested YAML example is not an instruction to install a command.
+    line = document.body.count("\n", 0, fence.start()) + 1
+    if not any(n == line and opening for n, _, opening in _body_lines(document.body)):
+        return None
+    name = _public_entry_name(flow)
+    if not name:
+        return None
+    if matches_invocation:
+        for operation in flow["operations"]:
+            call = operation.get("invocation")
+            if "entry_point" not in operation and isinstance(call, str) and not matches_invocation(call):
+                return None
+    # entry_point is also used for non-command operations.
+    contract = validate_document_role(owner, text, required=False)
+    if not contract or contract.unresolved:
+        return None
+    return name if _has_public_case(project_root, artifacts, owner, contract, name) else None
+
+
 def _insert_extracted_anchors(source: str, placements: Any) -> str:
     """Insert tags at AI-selected lines in the original, without copying any prose."""
     if not isinstance(placements, dict) or placements.keys() != {"anchors"} or not isinstance(placements["anchors"], dict):
@@ -3326,6 +3457,11 @@ def _build_generation_prompt(
     within_requirements = bool(artifact.required_artifact_scope or behavior_contract)
     if doc_type != "test" and within_requirements:
         lines.append(_WITHIN_REQUIREMENTS_GUIDANCE)
+        if is_behavior_owner_document(artifact.output) and (
+            artifact.behavior_owners or artifact.owns_operation_flow or artifact.owns_actor_facing
+            or artifact.required_artifact_scope
+        ):
+            lines.append(_OWNED_OPERATION_GUIDANCE)
     lines.extend([
         _verification_guidance(omit_verification_conditions, doc_type),
         "Use concrete tool names, framework names, services, table names, endpoints, thresholds, counts, and timelines wherever applicable.",
@@ -3349,6 +3485,15 @@ def _build_generation_prompt(
 
     if behavior_contract:
         lines.extend(["", CONTRACT_GUIDANCE])
+        if is_canonical_vb_doc(artifact.node_id, artifact.output) or sum(
+            is_behavior_owner_document(doc.path.as_posix()) for doc in dependency_documents
+        ) >= 2:
+            lines.append(
+                "If one design promises an operation that another design's defined interface cannot express, "
+                "report the actual conflict in `unresolved` between those two design paths. Anchor the report here "
+                "without substituting the reporting document for either party. An omission alone is no conflict. "
+                "Keep required coverage and never assign design edits to implementation or tests."
+            )
         if not is_behavior_owner_document(artifact.output):
             lines.append("Emit owns: {}. This document applies or tests upstream specifications. VB ids are separate.")
         elif artifact.behavior_owners is not None:
@@ -3387,8 +3532,31 @@ def _build_generation_prompt(
         )
     if behavior_contract and artifact.owns_operation_flow is True:
         lines.append("You own the assigned operational model. Emit operation_flow for the operations assigned here.")
+        if capabilities.e2e_modality == "cli":
+            lines.append(
+                "Only for a required installed command, set `entry_point` to its exact bare public name and "
+                "start `invocation` with that name. Use it as the `surface` of a successful case you own, or "
+                "cite an earlier dependency's case via `case_ref`. If a later document owns the case, leave it "
+                "there without a copy or forward reference. Keep other required launch forms distinct. "
+                "For runtime-only launches use `invocation` alone. Never infer publication from the project name."
+            )
+            if layout_placement and (entry := render_console_entry_guidance(project_language)):
+                lines.append(entry)
     elif reference_operation_flow:
         lines.append("Apply the operation_flow in its owning document. Cite its operation ids. Do not emit operation_flow here.")
+        # The flow owner may be scheduled later. Only use a name supplied in
+        # this prompt's design dependencies, including legacy metadata.
+        if capabilities.e2e_modality == "cli" and artifact.behavior_owners:
+            for doc, text in dependency_texts:
+                if not is_behavior_owner_document(doc.path.as_posix()):
+                    continue
+                metadata = codd_block(parse_frontmatter(text).mapping, fallback_top_level=True) or {}
+                if _public_entry_name(metadata.get("operation_flow")):
+                    lines.append(
+                        "For a successful installed-command case your specification owns, use the exact `entry_point` "
+                        "from the upstream operation as its `surface`."
+                    )
+                    break
 
     lines.extend(
         [

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, defaultdict, deque
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import cache
 import hashlib
 import json
 import logging
@@ -12,6 +13,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import sys
 import time
 import warnings
@@ -50,6 +52,8 @@ import unicodedata
 if TYPE_CHECKING:
     from codd.greenfield.implement_test_feedback import DeclaredOutputs
     from codd.greenfield.pipeline import ImplementTaskRef
+    from codd.llm.plan_deriver import DerivedTask
+    from codd.project_types import LayoutProfile
     from codd.scanner import DocumentReferenceIndex
 
 
@@ -2274,9 +2278,78 @@ def _test_reference_id(target: Path) -> Path | tuple[int, int]:
     return _existing_output_file_id(target) or target
 
 
+def _draft_assignment(
+    project_root: Path, spec: ImplementSpec,
+    draft: _DraftDependencies, design_context: DesignContext,
+) -> ImplementTaskRef | None:
+    """Identify the approved assignment independently of the broader routing paths."""
+    from codd.reference_resolution import ReferenceResolutionError, resolve_document_ref
+
+    design = _test_reference_path(project_root, design_context.path.as_posix())
+    index = draft.design_index
+    if design is None or index is None:
+        return None
+
+    @cache
+    def same_design(ref: str) -> bool | None:
+        if ref == spec.design_node:
+            return True  # Already resolved when loading this design.
+        if ref and ref == design_context.node_id:
+            # An exact path can load a document outside the indexed roots.
+            # Its own ID is evidence unless the index also names another file.
+            if any(
+                _test_reference_path(project_root, entry.path.as_posix()) != design
+                for entry in index.by_node_id.get(ref, ())
+            ):
+                return None
+            return True
+        try:
+            binding = resolve_document_ref(
+                ref, project_root=project_root, index=index, producer=None, ref_kind="source_design_doc",
+            )
+        except ReferenceResolutionError as error:
+            # An ambiguous reference that could denote this design, or an
+            # invalid spelling of its own path, cannot disambiguate owners.
+            if any(_test_reference_path(project_root, p) == design for p in (*error.candidates, ref)):
+                return None
+            return False
+        except (OSError, RuntimeError, ValueError):
+            return None
+        target = _test_reference_path(project_root, binding.canonical_path or "")
+        return target == design if target is not None else None
+
+    # Use the same in-project paths and file identities for assignment,
+    # direct labels and the optional declaration supplement.
+    for output in dict.fromkeys(name for task in draft.tasks for name in task.expected_outputs):
+        target = _test_reference_path(project_root, output)
+        if target is not None:
+            draft.targets[output] = target
+            draft.identities[output] = _test_reference_id(target)
+
+    expected = set(spec.expected_outputs)
+    owned = set(map(draft.identities.get, expected))
+    if None in owned:
+        return None
+    current = None
+    for task in draft.tasks:
+        exact = set(task.expected_outputs) == expected
+        if not exact and set(map(draft.identities.get, task.expected_outputs)) != owned:
+            continue
+        match = same_design(task.design_node)
+        if match is False:
+            continue
+        if match is None or not exact or (current is not None and current != task):
+            return None
+        current = task
+    if current is None or current.task_id in draft.ambiguous_ids:
+        return None
+    if (current.title.strip(), current.description.strip()) != (spec.task_title, spec.task_description):
+        return None
+    return current
+
+
 def _direct_test_references(
-    project_root: Path, spec: ImplementSpec, config: dict[str, Any],
-    tasks: list[ImplementTaskRef], design_context: DesignContext,
+    project_root: Path, current: ImplementTaskRef, config: dict[str, Any], draft: _DraftDependencies,
 ) -> tuple[list[str], dict[Path | tuple[int, int], str]]:
     """Return consumer titles and producer paths for one unambiguous test assignment."""
     from codd.dag.builder import _glob_pattern_to_regex
@@ -2285,37 +2358,13 @@ def _direct_test_references(
     from codd.path_safety import iter_project_glob
 
     project_root = project_root.resolve()
-
-    def design_path(ref: str) -> Path | None:
-        if ref == design_context.node_id:
-            ref = design_context.path.as_posix()
-        return _test_reference_path(project_root, ref)
-
-    design = design_path(spec.design_node)
-    expected = set(spec.expected_outputs)
-    matches = [
-        task for task in tasks
-        if set(task.expected_outputs) == expected and design_path(task.design_node) == design
-    ]
-    if design is None or len(matches) != 1:
-        return [], {}
-    current = matches[0]
-    if (current.title.strip(), current.description.strip()) != (spec.task_title, spec.task_description):
-        return [], {}
-
     test_roots, _ = _configured_scan_roots(config)
 
     # A second declaration can give a hard link a different role, even when
     # that task belongs to another design or is not itself a dependency.
-    targets: dict[str, Path] = {}
-    identities: dict[str, Path | tuple[int, int]] = {}
+    targets, identities = draft.targets, draft.identities
     other_roles: set[Path | tuple[int, int]] = set()
-    for path in dict.fromkeys(output for task in tasks for output in task.expected_outputs):
-        target = _test_reference_path(project_root, path)
-        if target is None:
-            continue
-        targets[path] = target
-        identities[path] = _test_reference_id(target)
+    for path, target in targets.items():
         if _declared_output_is_file_path(path) or is_glob_decl(path) or target.is_file():
             resolved = target.relative_to(project_root).as_posix()
             if any(_assigned_output_kinds([name], config, None) != {_KIND_TEST} for name in {path, resolved}):
@@ -2363,16 +2412,11 @@ def _direct_test_references(
                 unexamined_subdirs.update(member for member in members if member.is_dir() and member not in owned)
     consumers: list[str] = []
     producers: dict[Path | tuple[int, int], str] = {}
-    for peer in tasks:
-        if peer is current:
+    for peer in draft.tasks:
+        if peer.task_id == current.task_id or peer.task_id in draft.ambiguous_ids:
             continue
         consumer = current.task_id in peer.dependencies
         producer = peer.task_id in current.dependencies
-        if (
-            {identities.get(path) for path in peer.expected_outputs} == declared_ids
-            and design_path(peer.design_node) == design
-        ):
-            return [], {}
         if not (consumer or producer):
             continue
         outputs = test_outputs(peer)
@@ -3381,7 +3425,9 @@ def _withheld_dependency_entry(path_text: str) -> str:
     return f"--- DEPENDENCY ARTIFACT {path_text} ({_WITHHELD_FROM_REDERIVATION}) ---"
 
 
-def _tier1_signature_entry(project_root: Path, path_text: str) -> str:
+def _tier1_signature_entry(
+    project_root: Path, path_text: str, *, signed: set[str] | None = None,
+) -> str:
     """Render ONE distance-1 (Tier-1) producer at the SIGNATURE FLOOR.
 
     The Fable5 S3 Root B invariant: a consumer prompt ALWAYS carries its distance-1
@@ -3403,6 +3449,8 @@ def _tier1_signature_entry(project_root: Path, path_text: str) -> str:
     except Exception:  # pragma: no cover - defensive: never fail the prompt build
         signature = None
     if signature:
+        if signed is not None:
+            signed.add(path_text)
         return (
             f"--- DEPENDENCY ARTIFACT {path_text} "
             f"(distance-1 producer — signature surface, full content exceeded budget) ---\n"
@@ -3423,7 +3471,7 @@ def _tier1_signature_entry(project_root: Path, path_text: str) -> str:
 
 def _render_tier1_dependency_artifacts(
     project_root: Path, files: list[tuple[str, str]], budget: int,
-    *, incomplete: set[str] | None = None,
+    *, incomplete: set[str] | None = None, signed: set[str] | None = None,
 ) -> tuple[list[str], int]:
     """Render Tier-1 (distance-1) producer files under the SIGNATURE-FLOOR invariant.
 
@@ -3448,7 +3496,7 @@ def _render_tier1_dependency_artifacts(
 
     if incomplete is not None:
         incomplete.update(text for text, _ in files)
-    sections = [_tier1_signature_entry(project_root, text) for text, _content in files]
+    sections = [_tier1_signature_entry(project_root, text, signed=signed) for text, _content in files]
     used = sum(len(section) for section in sections)
     LOGGER.info(
         "PART-2 budget: distance-1 producer surface degraded to signature "
@@ -3638,12 +3686,226 @@ def _read_dependency_artifacts(
             omissions.add(text)
 
 
+@dataclass
+class _DraftDependencies:
+    """Reuse the plan and readable files from the ordinary rendering pass, never as coverage."""
+    tasks: list[ImplementTaskRef] = field(default_factory=list)
+    design_index: DocumentReferenceIndex | None = None
+    ambiguous_ids: set[str] = field(default_factory=set)
+    targets: dict[str, Path] = field(default_factory=dict)
+    identities: dict[str, Path | tuple[int, int]] = field(default_factory=dict)
+    offsets: dict[Path | tuple[int, int], int] = field(default_factory=dict)
+    near: dict[str, str] = field(default_factory=dict)
+    distant: dict[str, str] = field(default_factory=dict)
+    omitted: set[str] = field(default_factory=set)
+    signed: set[str] = field(default_factory=set)
+    remaining: int = 0
+
+
+def _draft_call_declarations(
+    root: Path, config: dict[str, Any], current: ImplementTaskRef, draft: _DraftDependencies,
+    test_references: dict[Path | tuple[int, int], str], layout: LayoutProfile | None,
+    *, output_context: Iterable[Path] = (),
+) -> str:
+    """Fill gaps in a draft using only the selected producers' public declarations."""
+    from codd.greenfield.pipeline import _KIND_TEST, _declared_output_is_file_path
+    from codd.greenfield.test_rederivation import _declared_owner_rank
+    from codd.languages import resolve_language_profile
+    from codd.parsing import get_extractor
+
+    if draft.remaining <= 0 or draft.omitted <= draft.signed or not draft.near:
+        return ""
+    # Duplicate records preserve a known direct relationship, but a new
+    # declaration still requires a single approval at each end.
+    if draft.tasks.count(current) != 1:
+        return ""
+    try:
+        if layout is not None:
+            language = layout.language
+        else:
+            profile = resolve_language_profile(config)
+            if profile is None:
+                return ""
+            language = profile.identity.id
+        extract = getattr(get_extractor(language), "extract_call_declarations", None)
+    except Exception:  # Optional parser unavailable. Keep the original context.
+        return ""
+    if extract is None:
+        return ""
+
+    if any(
+        _declared_output_is_file_path(path) and not _assigned_output_kinds([path], config, None)
+        for path in current.expected_outputs
+    ):
+        return ""
+    root = root.resolve()
+    test_dirs, source_dirs = _configured_scan_roots(config)
+    roots = {root, *(root / name for name in [*source_dirs, *test_dirs])}
+    if layout is not None:
+        roots.update((root / layout.source_root, root / layout.test_root))
+    # Aliases may rule out a header, never authorize a new source of one.
+    reserved = {_test_reference_path(root, path.as_posix()) for path in output_context}
+    reserved.update(draft.targets[name] for name in current.expected_outputs)
+    reserved.update(target for name, target in draft.targets.items() if target != root / name)
+    # Keep all declared alternatives in the resolver's candidate set, even
+    # when an unreadable or competing declaration cannot supply a header.
+    owners: dict[Path, list[ImplementTaskRef]] = defaultdict(list)
+    for task in draft.tasks:
+        for output in task.expected_outputs:
+            if _declared_output_is_file_path(output):
+                owners[root / output].append(task)
+    excluded = scan_exclude_patterns(config)
+
+    def in_scope(path: Path) -> bool:
+        return (
+            path.is_relative_to(root)
+            and not any(p.startswith(".") for p in path.relative_to(root).parts)
+            and not should_skip_path(path, root, exclude_patterns=excluded)
+        )
+
+    files: dict[Path, str] = {}
+    direct: dict[Path, ImplementTaskRef] = {}
+    roles: dict[Path, set[str]] = {}
+    for name, content in {**draft.near, **draft.distant}.items():
+        path = root / name
+        if (
+            name in draft.signed or len(owners.get(path, ())) != 1 or not in_scope(path)
+            or path in reserved or _declared_owner_rank(current, _norm_scan_path(name))
+        ):
+            continue
+        [producer] = owners[path]
+        # A producer can also own documentation. Require a unique role for
+        # the producer and the selected file itself, ignoring ancillary docs.
+        kinds = _assigned_output_kinds(list(producer.expected_outputs), config, None)
+        if (
+            producer.task_id in draft.ambiguous_ids or len(kinds) != 1
+            or _assigned_output_kinds([name], config, None) != kinds
+        ):
+            continue
+        try:
+            if path.resolve() != path or path.stat().st_nlink != 1:
+                continue
+        except (OSError, RuntimeError):
+            continue
+        files[path] = content
+        roles[path] = kinds
+        if name in draft.near and producer.task_id in current.dependencies:
+            if _KIND_TEST not in kinds or _test_reference_id(path) in test_references:
+                direct[path] = producer
+
+    omitted = {root / name for name in draft.omitted}
+    facades = [path for path in direct if path not in omitted]
+
+    @cache
+    def unlinked_parent(parent: Path) -> bool:
+        return resolve_project_path(root, parent) == parent
+
+    @cache
+    def competing_file(path: Path) -> bool:
+        # Unselected paths can only veto a match. Never open them or follow
+        # a link to inspect its target. Unknown paths cannot prove uniqueness.
+        if not in_scope(path) or not unlinked_parent(path.parent):
+            return True
+        try:
+            return not stat.S_ISDIR(path.lstat().st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
+            return True
+
+    def resolve_origin(candidates: Iterable[Path]) -> Path | None:
+        if not facades:  # Comparing helper members does not need any module lookup.
+            return None
+        paths = tuple(dict.fromkeys(candidates))
+        declared = [p for p in paths if p in owners]
+        if len(declared) != 1 or declared[0] not in files:
+            return None
+        [origin] = declared
+        if any(competing_file(p) for p in paths if p != origin):
+            return None
+        return origin
+
+    @cache
+    def declarations(path: Path) -> tuple[dict[tuple[str, str], str | None], dict[str, tuple[Path, str]]]:
+        try:
+            return extract(files[path], path, resolve_origin, roots)
+        except Exception:  # A missing parser or an undecidable surface leaves the original block intact.
+            return {}, {}
+
+    groups: dict[Path, list[str]] = defaultdict(list)
+    # A same-named member on a different receiver is not evidence of how
+    # to call the test helper. Show the difference only for a unique pair.
+    helpers = [p for p in direct if p in omitted and _KIND_TEST in roles[p]]
+    if helpers:
+        hidden, visible = defaultdict(list), defaultdict(list)
+        for path in files:
+            if path in omitted and path not in helpers:
+                continue
+            index = hidden if path in omitted else visible
+            for (receiver, name), header in declarations(path)[0].items():
+                index[name].append((path, receiver, header))
+        for key, entries in hidden.items():
+            if len(entries) != 1 or len(visible[key]) != 1:
+                continue
+            [(path, receiver, header)] = entries
+            [(other, owner, shown)] = visible[key]
+            if not header or not shown or header == shown or owners[other][0].task_id not in direct[path].dependencies:
+                continue
+            groups[path].append(
+                f"- {path.relative_to(root)} {receiver} :: {header} "
+                f"(same name in {other.relative_to(root)} {owner})"
+            )
+
+    for facade in facades:
+        for public, (path, original) in declarations(facade)[1].items():
+            visited = {facade}
+            while path in files and path not in visited and roles[path] == roles[facade]:
+                visited.add(path)
+                calls, forwards = declarations(path)
+                header = calls.get(("", original))
+                if header and path in omitted:
+                    groups[path].append(
+                        f"- {facade.relative_to(root)} :: {public} from {path.relative_to(root)} :: {header}"
+                    )
+                if original not in forwards:
+                    break
+                path, original = forwards[original]
+
+    return _fit_draft_declarations(groups, draft.remaining)
+
+
+def _fit_draft_declarations(groups: dict[Path, list[str]], remaining: int) -> str:
+    """Rotate through origins so a large first module cannot crowd out smaller ones."""
+    from codd.implement_oracle_scope import _SIGNATURE_SURFACE_MAX_BYTES
+
+    # Charge complete lines, including provenance, to both caps.
+    heading = "Dependency declarations for calls only (read-only, derive expectations from the design):"
+    remaining -= len(heading) + 2
+    used = Counter()
+    lines = []
+    pending = deque((path, iter(entries)) for path, entries in groups.items())
+    while pending and remaining > 0:
+        path, entries = pending.popleft()
+        line = next(entries, None)
+        if line is None:
+            continue
+        characters = len(line) + 1
+        byte_count = len(line.encode("utf-8")) + 1
+        if characters <= remaining and used[path] + byte_count <= _SIGNATURE_SURFACE_MAX_BYTES:
+            lines.append(line)
+            remaining -= characters
+            used[path] += byte_count
+        pending.append((path, entries))
+    return "\n".join([heading, *lines]) if lines else ""
+
+
 def _render_dependency_artifact_files(
     project_root: Path,
     output_paths: list[str],
     budget: int = DEPENDENCY_ARTIFACT_FILES_PROMPT_LIMIT,
     *, incomplete: set[str] | None = None,
     withhold: Callable[[str], bool] | None = None,
+    draft: _DraftDependencies | None = None,
 ) -> str | None:
     """Render producer files' on-disk content as budget-capped prompt blocks.
 
@@ -3670,11 +3932,20 @@ def _render_dependency_artifact_files(
             # name list). Spend the remaining budget so subsequent files degrade
             # too.
             sections.append(_dependency_artifact_degraded_entry(project_root, text))
+            if draft is not None:
+                draft.omitted.add(text)
+                draft.remaining -= len(sections[-1])
+                # Only a fully shown direct facade can lead to a hidden origin.
+                if draft.remaining > 0 and not draft.omitted.issuperset(draft.near):
+                    draft.distant[text] = content
             if incomplete is not None:
                 incomplete.add(text)
             budget = 0
             continue
         budget -= len(content)
+        if draft is not None:
+            draft.remaining -= len(content)
+            draft.distant[text] = content
         sections.append(
             f"--- BEGIN DEPENDENCY ARTIFACT {text} ---\n{content.rstrip()}\n--- END DEPENDENCY ARTIFACT {text} ---"
         )
@@ -3701,19 +3972,24 @@ def _select_dependency_artifact_outputs(
     *,
     match_outputs: bool = False,
     anticipated_files: frozenset[Path] = frozenset(),
-    draft_tasks: list[ImplementTaskRef] | None = None,
+    draft: _DraftDependencies | None = None,
 ) -> _DependencyArtifactSelection:
     """Select producer declarations before reading the selected files from disk."""
     from codd.llm.plan_deriver import iter_derived_task_records
+    from codd.scanner import build_document_reference_index
 
-    node_paths = build_document_node_path_map(project_root, config)
+    index = build_document_reference_index(project_root, config)
+    if draft is not None:
+        draft.design_index = index
 
     def _canonical(ref: Any) -> str:
         text = str(ref or "").strip()
         if not text:
             return ""
-        mapped = node_paths.get(text)
-        return mapped.as_posix() if mapped is not None else text
+        # Keep build_document_node_path_map's last-entry rule for routing.
+        # Only draft ownership uses the full index, including collisions.
+        entries = index.by_node_id.get(text)
+        return entries[-1].path.as_posix() if entries else text
 
     # The producer design nodes we want files for, keyed by BOTH their raw refs
     # (node id + rel path) and their canonicalized path, so a task that names its
@@ -3753,6 +4029,7 @@ def _select_dependency_artifact_outputs(
     )
     matched_task = False
 
+    approved: dict[str, DerivedTask] = {}
     plan_records = iter_derived_task_records(project_root)
     for _cache_path, record in plan_records:
         for task in record.tasks:
@@ -3763,13 +4040,17 @@ def _select_dependency_artifact_outputs(
                 for o in _normalize_declared_test_outputs(list(task.expected_outputs), config)
                 if str(o).strip()
             ]
-            if draft_tasks is not None and task.id not in outputs_by_id:
+            if draft is not None:
                 from codd.greenfield.pipeline import ImplementTaskRef
 
-                draft_tasks.append(ImplementTaskRef(
-                    task.id, _canonical(task.source_design_doc), source="derived",
+                # Preserve every claim, including later outputs of conflicting
+                # IDs. The routing graph below keeps its original first entry.
+                if approved.setdefault(task.id, task) != task:
+                    draft.ambiguous_ids.add(task.id)
+                draft.tasks.append(ImplementTaskRef(
+                    task.id, str(task.source_design_doc or "").strip(), source="derived",
                     expected_outputs=tuple(normalized_outputs), dependencies=tuple(task.dependencies),
-                    title=task.title, description=task.description,
+                    title=task.title, description=task.description, test_kinds=tuple(task.test_kinds),
                 ))
             deps_by_id.setdefault(task.id, list(task.dependencies))
             outputs_by_id.setdefault(task.id, normalized_outputs)
@@ -3878,8 +4159,7 @@ def _dependency_artifact_files_context(
     *, coverage: _DependencyArtifactCoverage | None = None,
     full_prompt_files: set[Path] | None = None,
     withhold: Callable[[str], bool] | None = None,
-    draft_tasks: list[ImplementTaskRef] | None = None,
-    test_reference_offsets: dict[Path | tuple[int, int], int] | None = None,
+    draft: _DraftDependencies | None = None,
 ) -> str | None:
     """On-disk content of the files this task's producers wrote — the binding
     import contract (PART 2).
@@ -3887,8 +4167,8 @@ def _dependency_artifact_files_context(
     ``withhold`` (a test re-derivation) names the producer files it selects by
     path only — no content and no signature.
 
-    For test drafts, keep the approved assignments and the positions of
-    rendered files so the caller can add context without reloading the plan.
+    For drafts keep the approved assignments, file positions and unused
+    budget so the caller can add context without reloading the plan or files.
 
     THREE UNIONED producer sources, rendered under a TWO-TIER budget (Fable5 S3
     Root B ruling adds the observed-import source + the distance-1 signature floor
@@ -3921,7 +4201,7 @@ def _dependency_artifact_files_context(
 
     selected = _select_dependency_artifact_outputs(
         project_root, config, dependency_documents, spec, match_outputs=coverage is not None,
-        draft_tasks=draft_tasks,
+        draft=draft,
     )
     tier2 = selected.tier2
 
@@ -3929,7 +4209,7 @@ def _dependency_artifact_files_context(
     # overflow but NEVER below (with telemetry); Tier-2 gets the remaining budget
     # under the existing full→names→paths ladder. Byte-identical to the shipped
     # single-ladder path when Tier-1 is empty (edge-less/no-observed shape).
-    track_full_content = coverage is not None or full_prompt_files is not None
+    track_full_content = coverage is not None or full_prompt_files is not None or draft is not None
     incomplete_tier1 = set() if track_full_content else None
     incomplete_tier2 = set() if track_full_content else None
     limit = _dependency_artifact_files_prompt_limit(config)
@@ -3950,15 +4230,19 @@ def _dependency_artifact_files_context(
             incomplete_tier1.update(withheld)
     tier1_sections, tier1_used = _render_tier1_dependency_artifacts(
         project_root, tier1_files, limit, incomplete=incomplete_tier1,
+        signed=draft.signed if draft is not None else None,
     )
     # Record label positions in the unmodified context, including path-only
     # entries. Neither the artifact budget nor the file blocks include labels.
-    if draft_tasks and test_reference_offsets is not None:
+    if draft is not None and draft.tasks:
+        draft.near.update(tier1_files)
+        draft.omitted.update(incomplete_tier1 or ())
+        draft.remaining = limit - tier1_used
         offset = sum(len(section) + 2 for section in withheld_sections)
         for (path, _), section in zip(tier1_files, tier1_sections):
             target = _test_reference_path(project_root, path)
             if target is not None:
-                test_reference_offsets.setdefault(_test_reference_id(target), offset)
+                draft.offsets.setdefault(_test_reference_id(target), offset)
             offset += len(section) + 2  # Joined by a blank line below.
     tier1_sections = [*withheld_sections, *tier1_sections]
     if expanded_paths:
@@ -3966,6 +4250,7 @@ def _dependency_artifact_files_context(
     remaining = max(0, limit - tier1_used)
     tier2_block = _render_dependency_artifact_files(
         project_root, tier2, remaining, incomplete=incomplete_tier2,
+        draft=draft if draft is not None and draft.near and draft.remaining > 0 else None,
         **({"withhold": withhold} if withhold is not None else {}),
     )
 
@@ -4355,7 +4640,7 @@ def _build_implementation_prompt(
     # place to implement the declared symbol.
     assigned_paths = assigned and not test_feedback and any(":" not in out for out in declared_deliverables)
     draft = assigned_paths and feedback is None
-    draft_tasks: list[ImplementTaskRef] | None = None
+    draft_dependencies = None
     reference_start = 0
     extra_output_files = assigned_paths and any(
         path not in declared_deliverables and _declared_output_is_file_path(path) for path in spec.output_paths
@@ -4415,8 +4700,8 @@ def _build_implementation_prompt(
             )
         # Keep references beside the assignment, using the approved plan read
         # later for dependency artifacts. Configured targets take precedence.
-        if draft and assigned_kinds == {_KIND_TEST} and not _configured_output_path_groups(config):
-            draft_tasks = []
+        if draft and len(assigned_kinds) == 1 and not _configured_output_path_groups(config):
+            draft_dependencies = _DraftDependencies()
             reference_start = sum(len(line) + 1 for line in lines)
     lines.extend(
         [
@@ -4433,8 +4718,13 @@ def _build_implementation_prompt(
     )
     if draft and _KIND_SOURCE in assigned_kinds:
         add_draft_guidance(
-            "- Within your scope, align sender and receiver policies and defaults so required information "
-            "reaches its verifier without weakening validation, authentication or confidentiality.",
+            "- Trace a normal operation through the next request or read. Apply the actual sender and receiver "
+            "policies and defaults. Compare what survives filtering with what the next verifier requires. "
+            "Within your scope, ensure permitted data reaches it without weakening validation, authentication or confidentiality.",
+            "- For a handled failure, roll back the whole failed unit as required and prevent unintended side "
+            "effects. Give the caller a visible, distinguishable failure, separate from success, overload and "
+            "unhandled errors. Preserve specified responses, permissions and secrecy. Do not invent a fixed "
+            "response value when the design leaves it open.",
             "- If an early return could lose the result, finish receiving or safely dispose of ordinary finite "
             "input within deadlines and safety limits. Preserve early rejection of invalid or oversized input, "
             "streaming, intentional cancellation and handoff.",
@@ -4488,6 +4778,7 @@ def _build_implementation_prompt(
     # path-relative stack (TS). Applies to BOTH source and test tasks (source-under-
     # package for source, package-absolute imports for tests). Skipped when
     # project_root is unavailable (DI/standalone callers).
+    layout_profile = None
     if project_root is not None:
         try:
             from codd.import_coherence import render_import_coherence_contract
@@ -4651,6 +4942,29 @@ def _build_implementation_prompt(
         # Preserve the existing test-design guidance for an explicitly source-only task.
         lines.extend(_test_writing_guidance(None).splitlines())
 
+    if _KIND_TEST in assigned_kinds or rederivation is not None:
+        add_draft_guidance(
+            "- Read the public result as received after transport or conversion. Use logical lines for line "
+            "content and exact bytes when specified. Match by role and owning record. A heading can hold a value. "
+            "Resolve the effective destination using action-specific overrides of parent defaults. "
+            "Do not assume unspecified wording, position or the first match.",
+            "- Include setup's own contributions in expected sets and counts. Choose distinguishable inputs "
+            "and compare whole fields when an old value can occur inside a new one. After a transition check "
+            "what persisted and verify required retention before restoring missing inputs. Keep all specified boundaries and comparisons.",
+            "- Observe without changing the calls being measured. Surface observer and worker errors even while waiting. "
+            "An action can return before its effect, and another object may emit the notification. Correlate "
+            "the event with this operation and prove the effect on the required target. Wait within the original "
+            "time limits, then run every original assertion. Preserve failure paths even when fixing timing.",
+        )
+        if not draft:
+            add_draft_guidance(
+                "- Derive expectations independently from the design. Fail on missing or ambiguous observations. "
+                "Keep whole-output prohibitions over the entire result.",
+            )
+        if rederivation is not None:
+            add_draft_guidance(
+                "- Isolate each case's state and confirm observation is active before triggering the operation.",
+            )
     if _KIND_TEST in assigned_kinds:
         if draft:
             add_draft_guidance(
@@ -4855,27 +5169,30 @@ def _build_implementation_prompt(
             )
         lines.append(existing_files_context)
 
-    test_reference_offsets: dict[Path | tuple[int, int], int] = {}
     dependency_artifact_context = (
         _dependency_artifact_files_context(
             project_root, config, dependency_documents, spec, coverage=dependency_coverage,
             full_prompt_files=full_prompt_files,
-            draft_tasks=draft_tasks,
-            test_reference_offsets=test_reference_offsets,
+            draft=draft_dependencies,
             **({"withhold": withhold} if withhold is not None else {}),
         )
         if project_root is not None
         else None
     )
     reference_offsets = []
-    if draft_tasks and project_root is not None:
-        consumers, producers = _direct_test_references(project_root, spec, config, draft_tasks, design_context)
+    producers = {}
+    current = (
+        _draft_assignment(project_root, spec, draft_dependencies, design_context)
+        if draft_dependencies and project_root is not None else None
+    )
+    if current and draft_dependencies and project_root is not None and assigned_kinds == {_KIND_TEST}:
+        consumers, producers = _direct_test_references(project_root, current, config, draft_dependencies)
         # A resolved file absent from the direct artifact blocks may already
         # appear in steps or output context. Only name genuinely missing files.
         missing = []
         for identity, path in producers.items():
-            if identity in test_reference_offsets:
-                reference_offsets.append(test_reference_offsets[identity])
+            if identity in draft_dependencies.offsets:
+                reference_offsets.append(draft_dependencies.offsets[identity])
             elif isinstance(identity, Path):
                 missing.append(path)
         references = []
@@ -4886,6 +5203,8 @@ def _build_implementation_prompt(
             )
         if consumers:
             references.extend([
+                "- Within your declared outputs, provide shared observations once for the callers below, "
+                "from capture through extraction of the values each needs. Leave their scenario checks to them.",
                 "",
                 "Test tasks that directly depend on this task (titles for context only, outside your scope):",
                 *(f"- {json.dumps(title, ensure_ascii=False)}" for title in consumers),
@@ -4912,6 +5231,18 @@ def _build_implementation_prompt(
         for offset in reference_offsets:
             add_draft_guidance("Direct test dependency (read-only reference)", offset=offset)
         lines.append(dependency_artifact_context)
+        if current and draft_dependencies and project_root is not None:
+            # An output or a file already covered by the step context has its
+            # own visibility rules. Never supplement it through dependencies.
+            output_context = {project_root / name for name in spec.output_paths}
+            if impl_steps_context:
+                output_context.update(impl_steps_context.existing_files.by_path)
+            declarations = _draft_call_declarations(
+                project_root, config, current, draft_dependencies, producers, layout_profile,
+                output_context=output_context,
+            )
+            if declarations:
+                add_draft_guidance("", declarations)
 
     lines.extend(["", "Dependency documents:"])
     for document in dependency_documents:
