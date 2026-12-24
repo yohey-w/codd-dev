@@ -30,7 +30,12 @@ can obtain by exercising the system.
 Define `dependencies` precisely: dependencies = every task whose expected_outputs
 this task's own outputs will import, include, or invoke at build/run time —
 including the in-process entrypoint or harness surface a test file drives — not
-merely tasks it conceptually verifies or follows.
+merely tasks it conceptually verifies or follows. Also list the task that
+defines any stored table, file or message format this task reads or writes
+directly without importing it, unless the documents already fix every name and
+format in it. The defining task is the dependency, never the reverse.
+Dependencies must not form a cycle: where both directions apply, keep only the
+import.
 
 Apply the V-model:
 - requirement layer tasks focus on acceptance evidence.
