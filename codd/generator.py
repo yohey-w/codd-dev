@@ -633,6 +633,14 @@ def _build_test_doc_block(
             "and its effects together. Use an isolated local trigger only where the choice is open. Never substitute "
             "a manual call or simulation, change live schedules or count unavailable evidence as a pass."
         )
+        lines.append(
+            "- Plan every check to be runnable on any date and at any time. Reach a trigger that follows a clock or "
+            "calendar through the timing input its design provides. Prove date and calendar boundaries by giving "
+            "chosen moments to the product's own rule, as its design names it, and confirm in the triggered run that "
+            "the launch uses that rule. "
+            "Wait for a particular real date or time only when a requirement demands that observation. "
+            "An operating schedule alone does not."
+        )
 
     harness = resolve_e2e_harness(
         project_language=project_language, capabilities=capabilities
@@ -971,7 +979,13 @@ _OWNED_OPERATION_GUIDANCE = (
     "Never invent upstream support or defer essential design choices to implementation or tests. "
     "Keep specified environments, external triggers, inputs, load and timing. Where setup is open, choose what "
     "this run can prepare in isolation for real execution, including required automatic triggers. A schedule or "
-    "procedure alone does not imply an existing deployment, credentials, resident service or specific tool."
+    "procedure alone does not imply an existing deployment, credentials, resident service or specific tool. "
+    "When the automatic trigger you provide follows a clock or calendar, keep its specified time as the default "
+    "and let the same launch take that timing as input, so that an isolated run started at any moment reaches the "
+    "real trigger within minutes through the same decision, launch, arguments and completion. Where that launch "
+    "derives a date or period from the current moment, name the rule that does so and let it take that moment as "
+    "input. These inputs make the operation executable and are not added features. Omit them only where an explicit "
+    "constraint forbids them."
 )
 
 
