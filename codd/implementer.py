@@ -4724,8 +4724,7 @@ def _build_implementation_prompt(
             "- For a handled failure, roll back the whole failed unit as required and prevent unintended side "
             "effects. Give the caller a visible, distinguishable failure, separate from success, overload and "
             "unhandled errors. Preserve specified responses, permissions and secrecy. Do not invent a fixed "
-            "response value when the design leaves it open. Follow a specified message to the text the caller "
-            "finally receives, because wrapping or converting an error can change it.",
+            "response value when the design leaves it open.",
             "- If an early return could lose the result, finish receiving or safely dispose of ordinary finite "
             "input within deadlines and safety limits. Preserve early rejection of invalid or oversized input, "
             "streaming, intentional cancellation and handoff.",
@@ -4949,11 +4948,6 @@ def _build_implementation_prompt(
             "content and exact bytes when specified. Match by role and owning record. A heading can hold a value. "
             "Resolve the effective destination using action-specific overrides of parent defaults. "
             "Do not assume unspecified wording, position or the first match.",
-            "- A name alone does not identify an item. One name can label the control a person operates, a hidden "
-            "value that another action carries, and a container's own property that a child with the same name hides. "
-            "Select by kind, purpose and owner as well, even when the name looks unique. Each read can create new "
-            "objects, so relate items within one read or compare their values. Read a specified message, link or "
-            "stored state from the place and scope in which its user receives it.",
             "- Include setup's own contributions in expected sets and counts. Choose distinguishable inputs "
             "and compare whole fields when an old value can occur inside a new one. After a transition check "
             "what persisted and verify required retention before restoring missing inputs. Keep all specified boundaries and comparisons.",
