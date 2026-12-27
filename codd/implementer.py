@@ -2103,6 +2103,9 @@ class _ImplementationStepsContext:
     existing_files: _ExistingStepFiles
     cited_design_paths: list[str]
     existing_blocks: list[str] = field(default_factory=list)
+    source_steps: list[Any] = field(default_factory=list)
+    design_docs: list[str] = field(default_factory=list)
+    assigned_sources: dict[str, tuple[str, list[str]]] = field(default_factory=dict)
 
 
 _STEP_DESIGN_FILES_PROMPT_LIMIT_CHARS = 128 * 1024
@@ -2151,7 +2154,7 @@ def _implementation_steps_context(
 ) -> _ImplementationStepsContext | None:
     from codd.llm.impl_step_deriver import render_impl_steps_for_prompt
 
-    steps = _load_or_derive_implementation_steps(
+    steps, design_docs = _load_or_derive_implementation_steps(
         config, spec, dependency_documents, project_root, **({"derive": False} if not derive else {}),
     )
     explicit = _filter_layer1_impl_steps([step for step in steps if not step.inferred], config)
@@ -2192,23 +2195,42 @@ def _implementation_steps_context(
     cited_design_paths = _find_step_design_citations(
         (step.source_design_section for step in explicit + implicit), known_design_paths, project_root,
     )
-    return _ImplementationStepsContext("\n".join(lines), existing_files, cited_design_paths, existing_blocks)
+    context = _ImplementationStepsContext("\n".join(lines), existing_files, cited_design_paths, existing_blocks)
+    if derive and withhold is None and design_docs and explicit and spec.expected_outputs:
+        counts = Counter(step.id for step in explicit + implicit)
+        context.source_steps = [
+            step for step in explicit
+            if step.approved and counts[step.id] == 1 and re.search(r"§|\s\d+\.\d+", step.source_design_section)
+        ]
+        context.design_docs = design_docs
+    return context
 
 
 def _cited_step_design_context(
-    project_root: Path, citations: list[str], full_prompt_files: set[Path],
-) -> tuple[list[str], bool]:
+    project_root: Path, steps: _ImplementationStepsContext, full_prompt_files: set[Path],
+    sources: dict[str, tuple[str, list[str]]],
+) -> tuple[list[str], list[str], bool]:
     """Carry whole cited designs independently of the producer-artifact budget."""
     project_root = project_root.resolve()
+    if not steps.cited_design_paths and not steps.assigned_sources:
+        return [], [], False
     shown_paths = {path.resolve() for path in full_prompt_files}
     shown_file_ids = {_existing_output_file_id(path) for path in shown_paths}
     shown_file_ids.discard(None)
     budget = _STEP_DESIGN_FILES_PROMPT_LIMIT_CHARS
     blocks: list[str] = []
+    additions: list[str] = []
     incomplete = False
-    for citation in citations:
+    # All original citations (including inferred steps) have first claim on
+    # the budget. Only new material goes into the model-only prompt edits.
+    for citation in [*steps.cited_design_paths, *steps.assigned_sources]:
+        # A retry must still have the original registration and assignment.
+        binding = steps.assigned_sources.get(citation)
+        if binding and sources.get(citation) != binding:
+            incomplete = True
+            continue
         path = resolve_project_path(project_root, citation)
-        if path is None or not path.is_file():
+        if path is None or not path.is_file() or (binding and path != project_root / citation):
             incomplete = True
             continue
         file_id = _existing_output_file_id(path)
@@ -2234,13 +2256,18 @@ def _cited_step_design_context(
         if file_id is not None:
             shown_file_ids.add(file_id)
         relative_path = path.relative_to(project_root).as_posix()
-        blocks.extend([
+        destination = blocks
+        if binding:
+            destination = additions
+            ids = ", ".join(binding[1])
+            destination.append(f"Read-only design source for implementation steps [{ids}] — {relative_path}")
+        destination.extend([
             f"--- BEGIN STEP DESIGN SOURCE {relative_path} ---",
             content.removesuffix("\n"),
             f"--- END STEP DESIGN SOURCE {relative_path} ---",
             "",
         ])
-    return blocks, incomplete
+    return blocks, additions, incomplete
 
 
 def _step_output_owner_candidates(project_root: Path, spec: ImplementSpec) -> list[ImplementTaskRef]:
@@ -2346,6 +2373,201 @@ def _draft_assignment(
     if (current.title.strip(), current.description.strip()) != (spec.task_title, spec.task_description):
         return None
     return current
+
+
+def _step_is_assigned(
+    step: Any, root: Path, draft: _DraftDependencies, owns: Callable[[str], bool],
+) -> bool:
+    """A hint can fill a descriptive output field, never override a path."""
+    from codd.greenfield.pipeline import _declared_output_is_file_path
+
+    outputs = [name.strip() for name in step.expected_outputs if name.strip()]
+    hint = step.target_path_hint
+    if any(name in draft.targets for name in outputs):
+        return (not hint or hint in outputs) and all(map(owns, outputs))
+    if not hint or not owns(hint):
+        return False
+    for name in outputs:
+        if re.search(r"[/\\]|:(?!\s)", name) or is_glob_decl(name):
+            return False
+        # A decimal is not a suffix. A dotted word followed by prose need
+        # not be a filename, but an actual file or declaration takes priority.
+        text = re.sub(r"(?<=\d)\.(?=\d)", "", name)
+        if _declared_output_is_file_path(text) or ("." in text and not re.search(r"\s", text)):
+            return False
+        words = {name, *(word.strip("\"'`(),:") for word in name.split())}
+        if any(
+            _norm_scan_path(raw) in words or target.name in words or name in target.relative_to(root).parts
+            for raw, target in draft.targets.items()
+        ):
+            return False
+        if any((root / word).exists() for word in words - {"", ".", ".."} if word == name or "." in word):
+            return False
+    return True
+
+
+def _step_output_glob_matches(path: Path, pattern: Path) -> bool:
+    """Match Path.glob segments even for future files, without walking the project."""
+    from fnmatch import fnmatchcase
+
+    @cache
+    def matches(candidate: Path, glob: Path) -> bool:
+        if not glob.parts:
+            return not candidate.parts
+        if glob.name == "**":
+            return matches(candidate, glob.parent) or (bool(candidate.parts) and matches(candidate.parent, glob))
+        return (
+            bool(candidate.parts) and (candidate.name == glob.name or fnmatchcase(candidate.name, glob.name))
+            and matches(candidate.parent, glob.parent)
+        )
+
+    return matches(path, pattern)
+
+
+def _step_section_references(
+    section: str, stems: dict[str, str], formal: dict[str, str], names: re.Pattern[str],
+) -> list[str]:
+    """Consume whole registered names before treating punctuation as a boundary."""
+    references: list[tuple[str, bool]] = []
+    documents: set[str] = set()
+    join = r"\s*[-–—~〜～/、,，]\s*"
+    number = r"\d+(?:\.\d+)+"
+    numbers = rf"{number}(?:{join}{number})*"
+    marked = rf"\d+(?:\.\d+)*(?:{join}§?\s*\d+(?:\.\d+)*)*"
+    separator = r"[,，、;；|｜／\n]|\s+[/&+＋]\s+"
+    # Compact slash and plus can separate complete citations, but cannot
+    # start a new one inside an arbitrary path or query string.
+    suffix = re.compile(
+        rf"(?:\s*§\s*(?P<title>{marked}|[^/+,，、;；＋|｜／\n]+?)|\s+{numbers})"
+        rf"(?:。|\.(?=\s|$)|\s*[/+＋]|(?<=\d)\s+(?=\S+\s*§)|(?=\s*(?:{separator}|$)))"
+    )
+    section = re.sub(r"\b[\w+.-]+://\S+", "/", section)
+    end = 0
+    for match in names.finditer(section):
+        prefix = section[end:match.start()]
+        if match.start() < end or (prefix.strip() and not re.search(rf"(?:{separator})\s*$", prefix)):
+            continue
+        name = match[2]
+        tail = suffix.match(section, match.end())
+        if name in formal and (tail or re.match(rf"(?:#\S+)?\s*(?:{separator}|$)", section[match.end():])):
+            documents.add(formal[name])
+        elif name in stems and tail and (not tail["title"] or re.search(r"[^\W_]", tail["title"])):
+            documents.add(stems[name])
+            references.append((stems[name], bool(tail["title"])))
+        else:
+            continue
+        end = tail.end() if tail else match.end()
+    # A single dotted number may just be a version. Repetition of the
+    # same document, even by its full filename, is not corroboration.
+    return _ordered_unique([path for path, explicit in references if explicit or len(documents) > 1])
+
+
+def _assigned_step_sources(
+    root: Path, steps: _ImplementationStepsContext, current: ImplementTaskRef, draft: _DraftDependencies,
+    config: dict[str, Any],
+) -> dict[str, tuple[str, list[str]]]:
+    """Bind abbreviated citations to this assignment using the already loaded plan and index."""
+    from codd.greenfield.pipeline import _declared_output_is_file_path
+    from codd.greenfield.test_rederivation import _declared_owner_rank
+
+    index = draft.design_index
+    if index is None or sum(task.task_id == current.task_id for task in draft.tasks) != 1:
+        return {}
+
+    @cache
+    def unshared(name: str, output: bool) -> bool:
+        path = Path(name)
+        if path.is_absolute() or name != path.as_posix() or ".." in path.parts:
+            return False
+        target = draft.targets.get(name) if output else _test_reference_path(root, name)
+        if target != root / name:
+            return False
+        # Another hard-link name can be under a directory or glob without
+        # appearing in the plan. Never enumerate those trees to find it.
+        try:
+            info = target.stat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return False
+        except FileNotFoundError:
+            pass  # Future output, or a missing source for the existing fallback.
+        except OSError:
+            return False
+        for peer in draft.tasks:
+            if output and peer is current:
+                if sum(draft.targets.get(other) == target for other in current.expected_outputs) != 1:
+                    return False
+                continue
+            if _declared_owner_rank(peer, name):
+                return False
+            for other in peer.expected_outputs:
+                claim = draft.targets.get(other)
+                if claim is None:
+                    continue
+                if claim == target or claim in target.parents:
+                    return False
+                if is_glob_decl(other) and _step_output_glob_matches(path, claim.relative_to(root)):
+                    return False
+        return True
+
+    def owns(name: str) -> bool:
+        return name in current.expected_outputs and _declared_output_is_file_path(name) and unshared(name, True)
+
+    assigned = [step for step in steps.source_steps if _step_is_assigned(step, root, draft, owns)]
+    if not assigned:
+        return {}
+
+    # The index deliberately keeps only the first wave entry for an ID.
+    # Recover competing declarations from the config, not a second scan.
+    by_name = {key: {entry.path.as_posix() for entry in entries} for key, entries in index.by_node_id.items()}
+    try:
+        artifacts = generator_module._load_wave_artifacts(config)
+    except ValueError:
+        artifacts = []  # Same as build_document_reference_index.
+    for artifact in artifacts:
+        by_name.setdefault(artifact.node_id, set()).add(Path(artifact.output).as_posix())
+    conflicts = {path for paths in by_name.values() if len(paths) > 1 for path in paths}
+
+    # Intersecting first would hide a stale or newly introduced namesake.
+    original = set(steps.design_docs)
+    for path in original | index.by_path.keys() | conflicts:
+        by_name.setdefault(Path(path).stem, set()).add(path)
+        by_name.setdefault(Path(path).name, set()).add(path)
+    stems = {}
+    for path in (original & index.by_path.keys()) - conflicts:
+        entry = index.by_path[path]
+        stem = entry.path.stem
+        if entry.path.suffix and by_name[stem] == {path}:
+            stems[stem] = path
+
+    # An existing literal citation can corroborate a number in the same
+    # field, but it must never be reclassified or rendered a second time.
+    formal = {path: path for path in steps.cited_design_paths}
+    for path in steps.cited_design_paths:
+        formal[f"./{path}"] = path
+        name = Path(path).name
+        if {entry.path.as_posix() for entry in index.by_basename.get(name, ())} == {path}:
+            formal[name] = path
+    # Include ineligible names so their suffixes cannot become citations.
+    literals = sorted(by_name.keys() | formal.keys(), key=len, reverse=True)
+    names = re.compile(r"""(["'`]?)(%s)\1""" % "|".join(map(re.escape, literals)))
+    excluded = scan_exclude_patterns(config)
+    sources: dict[str, tuple[str, list[str]]] = {}
+    for step in assigned:
+        for path in _step_section_references(step.source_design_section, stems, formal, names):
+            entry = index.by_path[path]
+            if (
+                path in formal or any(part.startswith(".") for part in entry.path.parts)
+                or should_skip_path(entry.path, exclude_patterns=excluded)
+                or any(
+                    matches_exclude_pattern(parent.as_posix() + suffix, pattern)
+                    for parent in entry.path.parents if parent.parts
+                    for pattern in excluded for suffix in ("", "/")
+                )
+                or not unshared(path, False)
+            ):
+                continue
+            sources.setdefault(path, (entry.node_id, []))[1].append(step.id)
+    return sources
 
 
 def _direct_test_references(
@@ -2531,7 +2753,7 @@ def _load_or_derive_implementation_steps(
     *,
     derive: bool = True,
     cache_dir: Path | None = None,
-) -> list[Any]:
+) -> tuple[list[Any], list[str]]:
     from codd.deployment.providers.ai_command import SubprocessAiCommand
     from codd.llm.best_practice_augmenter import SubprocessAiCommandBestPracticeAugmenter
     from codd.llm.impl_step_deriver import (
@@ -2550,13 +2772,19 @@ def _load_or_derive_implementation_steps(
     cache_path = impl_step_cache_path(spec, context)
     record = read_impl_step_cache(cache_path)
     steps = list(record.steps) if record is not None else []
+
+    def loaded() -> tuple[list[Any], list[str]]:
+        # Cache filenames are slugged. A filename match alone cannot attest
+        # which documents were supplied to these explicit steps.
+        return steps, record.design_docs if record and record.task_id == spec.task_id else []
+
     if not derive:
-        return steps
+        return loaded()
     prepared_reads = _prepared_step_reads.get()
     if prepared_reads is not None:
         _prepared_step_reads.set(prepared_reads + 1)
         if prepared_reads == 0:
-            return steps
+            return loaded()
     explicit = [step for step in steps if not step.inferred]
     implicit = [step for step in steps if step.inferred]
     nodes = _dependency_documents_as_nodes(dependency_documents)
@@ -2616,7 +2844,7 @@ def _load_or_derive_implementation_steps(
             )
             steps = merged
 
-    return steps
+    return loaded()
 
 
 def _dependency_documents_as_nodes(dependency_documents: list[DependencyDocument]):
@@ -5103,8 +5331,19 @@ def _build_implementation_prompt(
             lines.append(f"{index}. Targets: {targets or '(no explicit targets)'}")
             lines.append(f"   Reason: {reason}")
 
+    # Reuse the dependency pass even for a task whose output kinds don't
+    # warrant test references or call declarations. Keep those rules intact.
+    plan = draft_dependencies
+    bind_sources = bool(
+        impl_steps_context and (impl_steps_context.assigned_sources or (draft and impl_steps_context.source_steps))
+        and not _configured_output_path_groups(config)
+    )
+    if bind_sources and plan is None:
+        plan = _DraftDependencies()
     full_prompt_files = None
-    if project_root is not None and impl_steps_context and impl_steps_context.cited_design_paths:
+    if project_root is not None and impl_steps_context and (
+        impl_steps_context.cited_design_paths or bind_sources or impl_steps_context.assigned_sources
+    ):
         full_prompt_files = {
             project_root / design_context.path,
             *(project_root / document.path for document in dependency_documents),
@@ -5173,7 +5412,7 @@ def _build_implementation_prompt(
         _dependency_artifact_files_context(
             project_root, config, dependency_documents, spec, coverage=dependency_coverage,
             full_prompt_files=full_prompt_files,
-            draft=draft_dependencies,
+            draft=plan,
             **({"withhold": withhold} if withhold is not None else {}),
         )
         if project_root is not None
@@ -5182,9 +5421,14 @@ def _build_implementation_prompt(
     reference_offsets = []
     producers = {}
     current = (
-        _draft_assignment(project_root, spec, draft_dependencies, design_context)
-        if draft_dependencies and project_root is not None else None
+        _draft_assignment(project_root, spec, plan, design_context)
+        if plan and project_root is not None else None
     )
+    sources = {}
+    if bind_sources and plan and impl_steps_context and current and project_root is not None:
+        sources = _assigned_step_sources(project_root, impl_steps_context, current, plan, config)
+        if not impl_steps_context.assigned_sources:
+            impl_steps_context.assigned_sources = sources
     if current and draft_dependencies and project_root is not None and assigned_kinds == {_KIND_TEST}:
         consumers, producers = _direct_test_references(project_root, current, config, draft_dependencies)
         # A resolved file absent from the direct artifact blocks may already
@@ -5256,11 +5500,15 @@ def _build_implementation_prompt(
         )
 
     if project_root is not None and impl_steps_context and full_prompt_files is not None:
-        blocks, incomplete_sources = _cited_step_design_context(
-            project_root, impl_steps_context.cited_design_paths, full_prompt_files,
+        blocks, extra_sources, incomplete_sources = _cited_step_design_context(
+            project_root, impl_steps_context, full_prompt_files, sources,
         )
         if blocks:
             lines.extend(["", "Design documents cited by implementation steps:", *blocks])
+        if extra_sources:
+            if not blocks:
+                add_draft_guidance("", "Design documents cited by implementation steps:")
+            add_draft_guidance(*extra_sources)
         if dependency_coverage is not None:
             dependency_coverage.incomplete_step_sources = incomplete_sources
 
